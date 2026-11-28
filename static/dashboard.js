@@ -1554,7 +1554,7 @@ function attachDualPaneCrosshair(chartId, verticalColor = 'rgba(148, 163, 184, 0
     const y1Top = fl.yaxis._offset;
     const y1Bot = y1Top + fl.yaxis._length;
 
-    const lowerAxis = (fl.yaxis3 && typeof fl.yaxis3._offset === 'number' && typeof fl.yaxis3._length === 'number')
+    const lowerAxis = (fl.yaxis3 && !fl.yaxis3.overlaying && typeof fl.yaxis3._offset === 'number' && typeof fl.yaxis3._length === 'number')
       ? fl.yaxis3
       : ((fl.yaxis2 && !fl.yaxis2.overlaying && typeof fl.yaxis2._offset === 'number' && typeof fl.yaxis2._length === 'number')
           ? fl.yaxis2
