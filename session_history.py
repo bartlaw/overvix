@@ -24,6 +24,12 @@ from fair_vix_engine import (
     compute_fair_vix_asset_model,
     evaluate_live_fair_vix,
 )
+from calendar_artifact_engine import (
+    fit_calendar_vix_effect,
+    estimate_calendar_adjustment,
+    evaluate_overvix_confirmation,
+    compute_overnight_intraday_split,
+)
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), 'data', 'sessions')
 os.makedirs(CACHE_DIR, exist_ok=True)
@@ -237,6 +243,55 @@ def harmonize_session_payload(
             payload['term_structure']['regime'] = "BACKWARDATION" if is_inverted else ("FLATTENING" if is_flattening else "CONTANGO")
         else:
             is_inverted = payload.get('term_structure', {}).get('is_inverted', False)
+
+        # Calendar Artifact Shield & VIX3M Replay Confirmation
+        if 'overvix' in payload:
+            cal_params = fit_calendar_vix_effect(prior_daily)
+            prior_date_str = str(prior_daily.index[-1])[:10]
+            cal_adj = estimate_calendar_adjustment(target_date, prior_date_str, prior_vix, cal_params)
+            vix3m_pt_chg = round(off_vix3m - prior_vix3m, 2) if off_vix3m is not None else None
+            ov_conf = evaluate_overvix_confirmation(
+                raw_residual_pts=residual_pts,
+                expected_vix_pt=expected_vix_pt,
+                vix_pt_change=final_y,
+                calendar_adj=cal_adj,
+                threshold_pts=thresh,
+                vx30_metrics=None,
+                vix3m_pt_change=vix3m_pt_chg,
+                beta_vix3m=cal_params.get('beta_vix3m', 0.55),
+                is_backwardation=is_inverted,
+            )
+            payload['overvix']['raw_residual_pts'] = round(residual_pts, 2)
+            payload['overvix']['clean_residual_pts'] = ov_conf['clean_residual_pts']
+            payload['overvix']['calendar_effect_pts'] = ov_conf['calendar_effect_pts']
+            payload['overvix']['cal_mode'] = 'raw'
+            payload['overvix']['calendar'] = cal_adj
+            payload['overvix']['confirmation'] = ov_conf
+
+            trail_ov = payload['overvix'].get('intraday_trail') or {}
+            spot_arr = trail_ov.get('spot_raw') or []
+            vol_arr = trail_ov.get('vol_raw') or []
+            times_arr = trail_ov.get('times') or []
+            open_spx = float(spot_arr[0]) if spot_arr and spot_arr[0] is not None else None
+            open_vix = float(vol_arr[0]) if vol_arr and vol_arr[0] is not None else None
+            open_time = str(times_arr[0])[-5:] if times_arr else "09:30"
+            if (open_spx is None or open_vix is None) and df_daily_ohlc is not None and not df_daily_ohlc.empty and target_date in df_daily_ohlc.index:
+                ohlc_row = df_daily_ohlc.loc[target_date]
+                if open_spx is None and 'spx_open' in df_daily_ohlc.columns and pd.notna(ohlc_row['spx_open']):
+                    open_spx = float(ohlc_row['spx_open'])
+                if open_vix is None and 'vix_open' in df_daily_ohlc.columns and pd.notna(ohlc_row['vix_open']):
+                    open_vix = float(ohlc_row['vix_open'])
+            payload['overvix']['split'] = compute_overnight_intraday_split(
+                prior_spx=prior_spx,
+                prior_vix=prior_vix,
+                open_spx=open_spx,
+                open_vix=open_vix,
+                curr_spx=final_spx,
+                curr_vix=final_vix,
+                slope=slope,
+                intercept=intercept,
+                open_time=open_time,
+            )
 
         # Update confluence
         is_dual_alert = is_overvixed and is_inverted

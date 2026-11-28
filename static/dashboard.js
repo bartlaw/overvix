@@ -9,6 +9,7 @@ let lastInversionSignal = false;
 let currentSpxThreshold = 2.0;
 let currentNdxThreshold = 2.5;
 let currentThreshold = 2.0;
+let currentOvCalMode = 'raw'; // 'raw' | 'calendar_clean'
 let currentTimeframe = '1D'; // '1D', '5D', '1Y'
 let spotVolClickAction = 'anchor'; // 'anchor' | 'load'
 let currentCorrMode = 'dual'; // 'dual', 'corr_only'
@@ -16,6 +17,9 @@ let isVolInverted = true; // Invert volatility axis on correlation overlay for l
 let isBetaScaled = true;  // Beta-locked scale mode (1% Spot = |Slope| pts Vol)
 let isVixHighsMarked = true; // Mark distinct VIX new highs on correlation overlay
 let currentAssetPair = 'SPX'; // 'SPX' | 'NDX'
+let tsChartMode = 'ts'; // 'ts' (9D/30D/90D Term Structure) | 'vvix' (Vol-of-Vol Monitor)
+let showVix9dOnChart = true; // Overlay VIX9D (9d) & 9D/30D ratio in Term Structure mode
+let lastTsChartSig = ''; // Tracks active trace layout in #term-structure-chart for safe live WS restyle
 
 // Historical Mode State
 let currentViewMode = 'live'; // 'live' | 'historical'
@@ -734,11 +738,13 @@ const btnSaveSettings = document.getElementById('btn-save-settings');
 btnSettings.addEventListener('click', () => {
   const inputSpx = document.getElementById('input-spx-threshold');
   const inputNdx = document.getElementById('input-ndx-threshold');
+  const selOvCalMode = document.getElementById('select-ov-cal-mode');
   const selVrpMode = document.getElementById('select-vrp-mode');
   const inpVrpFixed = document.getElementById('input-vrp-fixed');
   const selFvBlend = document.getElementById('select-fv-blend');
   if (inputSpx) inputSpx.value = currentSpxThreshold;
   if (inputNdx) inputNdx.value = currentNdxThreshold;
+  if (selOvCalMode) selOvCalMode.value = currentOvCalMode;
   if (selVrpMode) selVrpMode.value = currentVrpMode;
   if (inpVrpFixed) inpVrpFixed.value = currentVrpFixedPts;
   if (selFvBlend) selFvBlend.value = currentFvBlend;
@@ -752,6 +758,8 @@ btnCancelSettings.addEventListener('click', () => modalSettings.classList.add('h
 btnSaveSettings.addEventListener('click', async () => {
   const spxThresh = parseFloat(document.getElementById('input-spx-threshold').value) || currentSpxThreshold;
   const ndxThresh = parseFloat(document.getElementById('input-ndx-threshold').value) || currentNdxThreshold;
+  const ovCalModeEl = document.getElementById('select-ov-cal-mode');
+  const ovCalMode = ovCalModeEl ? ovCalModeEl.value : currentOvCalMode;
   const win = parseInt(document.getElementById('input-window').value, 10);
   const interval = parseFloat(document.getElementById('input-interval').value);
   const vrpModeEl = document.getElementById('select-vrp-mode');
@@ -768,6 +776,7 @@ btnSaveSettings.addEventListener('click', async () => {
       body: JSON.stringify({ 
         spx_threshold: spxThresh,
         ndx_threshold: ndxThresh,
+        overvix_cal_mode: ovCalMode,
         window: win, 
         interval: interval,
         vrp_mode: vrpMode,
@@ -778,6 +787,7 @@ btnSaveSettings.addEventListener('click', async () => {
     if (res.ok) {
       currentSpxThreshold = spxThresh;
       currentNdxThreshold = ndxThresh;
+      currentOvCalMode = ovCalMode;
       currentVrpMode = vrpMode;
       currentVrpFixedPts = isNaN(vrpFixed) ? 4.0 : vrpFixed;
       currentFvBlend = fvBlend;
@@ -992,6 +1002,17 @@ function updateSkewCardVisibilityForAsset(isNdx) {
   const cardTs = document.getElementById('card-term-structure');
   const popTs = document.getElementById('popover-vix-futures');
   const btnTsInfo = document.getElementById('btn-ts-info');
+  const cardOv = document.getElementById('card-overvix-residual');
+  const popOv = document.getElementById('popover-overvix-shield');
+  const btnOvInfo = document.getElementById('btn-ov-info');
+  const tagOvConf = document.getElementById('tag-ov-confirm');
+  const subOvArt = document.getElementById('lbl-ov-artifact-sub');
+  const tagFut = document.getElementById('tag-futures-regime');
+  const lblFutSpreads = document.getElementById('lbl-futures-spreads');
+  const stripVix9d = document.getElementById('strip-vix9d-pill');
+  const stripVvix = document.getElementById('strip-vvix-pill');
+  const tsModeGroup = document.getElementById('ts-mode-group');
+  const btnToggle9d = document.getElementById('btn-toggle-vix9d');
 
   if (isNdx) {
     if (cardCor1m) cardCor1m.classList.add('hidden');
@@ -1001,9 +1022,20 @@ function updateSkewCardVisibilityForAsset(isNdx) {
     if (popRr4m) popRr4m.classList.add('hidden');
     if (popTs) popTs.classList.add('hidden');
     if (btnTsInfo) btnTsInfo.classList.add('hidden');
+    if (tagFut) tagFut.classList.add('hidden');
+    if (lblFutSpreads) lblFutSpreads.classList.add('hidden');
+    if (stripVix9d) stripVix9d.classList.add('hidden');
+    if (stripVvix) stripVvix.classList.add('hidden');
+    if (tsModeGroup) tsModeGroup.classList.add('hidden');
+    if (btnToggle9d) btnToggle9d.classList.add('hidden');
     if (cardTs) cardTs.classList.remove('cursor-pointer');
+    if (popOv) popOv.classList.add('hidden');
+    if (btnOvInfo) btnOvInfo.classList.add('hidden');
+    if (tagOvConf) tagOvConf.classList.add('hidden');
+    if (subOvArt) subOvArt.classList.add('hidden');
+    if (cardOv) cardOv.classList.remove('cursor-pointer');
     if (gridEl) {
-      gridEl.classList.remove('lg:grid-cols-8', 'lg:grid-cols-6');
+      gridEl.classList.remove('xl:grid-cols-8', 'lg:grid-cols-8', 'lg:grid-cols-6', 'lg:grid-cols-5');
       gridEl.classList.add('lg:grid-cols-5');
     }
   } else {
@@ -1011,10 +1043,19 @@ function updateSkewCardVisibilityForAsset(isNdx) {
     if (cardRr25) cardRr25.classList.remove('hidden');
     if (cardRr4m) cardRr4m.classList.remove('hidden');
     if (btnTsInfo) btnTsInfo.classList.remove('hidden');
+    if (tagFut) tagFut.classList.remove('hidden');
+    if (lblFutSpreads) lblFutSpreads.classList.remove('hidden');
+    if (stripVix9d) stripVix9d.classList.remove('hidden');
+    if (stripVvix) stripVvix.classList.remove('hidden');
+    if (tsModeGroup) tsModeGroup.classList.remove('hidden');
+    if (btnToggle9d) btnToggle9d.classList.toggle('hidden', tsChartMode !== 'ts');
     if (cardTs) cardTs.classList.add('cursor-pointer');
+    if (btnOvInfo) btnOvInfo.classList.remove('hidden');
+    if (subOvArt) subOvArt.classList.remove('hidden');
+    if (cardOv) cardOv.classList.add('cursor-pointer');
     if (gridEl) {
-      gridEl.classList.remove('lg:grid-cols-5', 'lg:grid-cols-6');
-      gridEl.classList.add('lg:grid-cols-8');
+      gridEl.classList.remove('lg:grid-cols-5', 'lg:grid-cols-6', 'lg:grid-cols-8');
+      gridEl.classList.add('xl:grid-cols-8');
     }
   }
 }
@@ -1022,6 +1063,56 @@ function updateSkewCardVisibilityForAsset(isNdx) {
 function setupAssetSwitcher() {
   if (btnAssetSpx) btnAssetSpx.addEventListener('click', () => switchAssetPair('SPX'));
   if (btnAssetNdx) btnAssetNdx.addEventListener('click', () => switchAssetPair('NDX'));
+}
+
+function syncTsHeaderUI() {
+  const isNdx = (currentAssetPair === 'NDX');
+  const tsTitle = document.getElementById('ts-title');
+  const tsSub = document.getElementById('ts-sub');
+  const tsModeGroup = document.getElementById('ts-mode-group');
+  const btnCurve = document.getElementById('btn-ts-mode-curve');
+  const btnVvix = document.getElementById('btn-ts-mode-vvix');
+  const btnToggle9d = document.getElementById('btn-toggle-vix9d');
+  const stripVix9d = document.getElementById('strip-vix9d-pill');
+  const stripVvix = document.getElementById('strip-vvix-pill');
+
+  if (isNdx) {
+    if (tsModeGroup) tsModeGroup.classList.add('hidden');
+    if (btnToggle9d) btnToggle9d.classList.add('hidden');
+    if (tsTitle) tsTitle.textContent = "Tech Vol Premium (VXN vs VIX Spread & Ratio)";
+    if (tsSub) tsSub.textContent = "Tech Vol Spread (VXN - VIX) & Skew Ratio Monitor";
+    return;
+  }
+
+  if (tsModeGroup) tsModeGroup.classList.remove('hidden');
+  if (tsChartMode === 'vvix') {
+    if (tsTitle) tsTitle.textContent = "VVIX Vol-of-Vol & VVIX / VIX Ratio";
+    if (tsSub) tsSub.textContent = "Cboe VVIX Volatility-of-Volatility Index & VIX Overlay";
+    if (btnCurve) btnCurve.className = "px-2 py-0.5 rounded-md text-[10px] font-semibold text-slate-400 hover:text-cyan-300 transition whitespace-nowrap";
+    if (btnVvix) btnVvix.className = "px-2 py-0.5 rounded-md text-[10px] font-semibold bg-violet-500 text-white shadow-sm transition whitespace-nowrap";
+    if (btnToggle9d) btnToggle9d.classList.add('hidden');
+    if (stripVvix) stripVvix.classList.add('ring-1', 'ring-violet-400/80');
+  } else {
+    if (tsTitle) tsTitle.textContent = "Volatility Term Structure (VIX / VIX3M)";
+    if (tsSub) tsSub.textContent = "9D / 30D / 90D Term Structure & Inversion Monitor";
+    if (btnCurve) btnCurve.className = "px-2 py-0.5 rounded-md text-[10px] font-semibold bg-cyan-500 text-black shadow-sm transition whitespace-nowrap";
+    if (btnVvix) btnVvix.className = "px-2 py-0.5 rounded-md text-[10px] font-semibold text-slate-400 hover:text-violet-300 transition whitespace-nowrap";
+    if (btnToggle9d) {
+      btnToggle9d.classList.remove('hidden');
+      btnToggle9d.className = showVix9dOnChart
+        ? "px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-pink-950/80 text-pink-300 border border-pink-700/70 hover:bg-pink-900/70 transition whitespace-nowrap"
+        : "px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-slate-900 text-slate-400 border border-slate-700 hover:text-pink-300 transition whitespace-nowrap";
+      btnToggle9d.textContent = showVix9dOnChart ? "+ 9D ✓" : "+ 9D";
+    }
+    if (stripVvix) stripVvix.classList.remove('ring-1', 'ring-violet-400/80');
+  }
+  if (stripVix9d) {
+    if (showVix9dOnChart && tsChartMode === 'ts') {
+      stripVix9d.classList.add('ring-1', 'ring-pink-400/60');
+    } else {
+      stripVix9d.classList.remove('ring-1', 'ring-pink-400/60');
+    }
+  }
 }
 
 function switchAssetPair(pair) {
@@ -1039,10 +1130,7 @@ function switchAssetPair(pair) {
     const spSub = document.getElementById('spotvol-sub');
     if (spSub) spSub.textContent = `SPX % vs VIX Point Move with +${currentSpxThreshold.toFixed(1)} pt Threshold & Intraday Path`;
 
-    const tsTitle = document.getElementById('ts-title');
-    if (tsTitle) tsTitle.textContent = "Volatility Term Structure (VIX / VIX3M)";
-    const tsSub = document.getElementById('ts-sub');
-    if (tsSub) tsSub.textContent = "30-Day vs. 90-Day Volatility Ratio & Inversion Monitor";
+    syncTsHeaderUI();
 
     const corrTitle = document.getElementById('corr-title');
     if (corrTitle) corrTitle.textContent = "SPX & VIX Spot-Vol & Overvix Residual Monitor";
@@ -1058,10 +1146,7 @@ function switchAssetPair(pair) {
     const spSub = document.getElementById('spotvol-sub');
     if (spSub) spSub.textContent = `NDX % vs VXN Point Move with +${currentNdxThreshold.toFixed(1)} pt Threshold & Intraday Path`;
 
-    const tsTitle = document.getElementById('ts-title');
-    if (tsTitle) tsTitle.textContent = "Tech Vol Premium (VXN vs VIX Spread & Ratio)";
-    const tsSub = document.getElementById('ts-sub');
-    if (tsSub) tsSub.textContent = "Tech Vol Spread (VXN - VIX) & Skew Ratio Monitor";
+    syncTsHeaderUI();
 
     const corrTitle = document.getElementById('corr-title');
     if (corrTitle) corrTitle.textContent = "NDX & VXN Spot-Vol & Over-VXN Residual Monitor";
@@ -2250,17 +2335,21 @@ function highlightAnchorScroll() {
   }
 }
 
-// Helper functions to build customdata for Term Structure & Tech Vol charts
-function buildTsCustomdata(times, vix, vix3m, ratio) {
+// Helper functions to build customdata for Term Structure, VVIX & Tech Vol charts
+function buildTsCustomdata(times, vix, vix3m, ratio, vix9d = [], ratio9d = []) {
   return times.map((t, i) => {
     const v = vix[i];
     const v3m = vix3m[i];
     const r = ratio[i];
+    const v9 = Array.isArray(vix9d) ? vix9d[i] : null;
+    const r9 = Array.isArray(ratio9d) ? ratio9d[i] : null;
     const v3mStr = (typeof v3m === 'number' && !isNaN(v3m)) ? v3m.toFixed(2) : '-';
     const ratioStr = (typeof r === 'number' && !isNaN(r)) ? r.toFixed(4) : '-';
     const spread = (typeof v === 'number' && typeof v3m === 'number' && !isNaN(v) && !isNaN(v3m)) ? (v - v3m) : null;
     const spreadStr = (spread !== null) ? (spread >= 0 ? `+${spread.toFixed(2)} pts` : `${spread.toFixed(2)} pts`) : '-';
-    
+    const v9dStr = (typeof v9 === 'number' && !isNaN(v9)) ? v9.toFixed(2) : '-';
+    const ratio9dStr = (typeof r9 === 'number' && !isNaN(r9)) ? r9.toFixed(4) : '-';
+
     let regimeBadge = '';
     if (typeof r === 'number' && !isNaN(r)) {
       if (r >= 1.00) {
@@ -2271,8 +2360,36 @@ function buildTsCustomdata(times, vix, vix3m, ratio) {
         regimeBadge = "  <span style='color:#10B981;font-weight:bold'>🟢 Contango (&lt;0.90)</span>";
       }
     }
+    const shortLine = (v9dStr !== '-')
+      ? `<br>VIX9D (9d): <b>${v9dStr}</b> · 9D/30D: <b>${ratio9dStr}</b>`
+      : '';
 
-    return [v3mStr, ratioStr, spreadStr, regimeBadge];
+    return [v3mStr, ratioStr, spreadStr, regimeBadge, shortLine];
+  });
+}
+
+function buildVvixCustomdata(times, vvix, vix, vvixRatio) {
+  return times.map((t, i) => {
+    const vv = vvix[i];
+    const v = vix[i];
+    const r = Array.isArray(vvixRatio) ? vvixRatio[i] : null;
+    const vStr = (typeof v === 'number' && !isNaN(v)) ? v.toFixed(2) : '-';
+    const rStr = (typeof r === 'number' && !isNaN(r)) ? `${r.toFixed(3)}x` : '-';
+
+    let regimeBadge = '';
+    if (typeof vv === 'number' && !isNaN(vv)) {
+      if (vv >= 120.0) {
+        regimeBadge = "  <span style='color:#EF4444;font-weight:bold'>🚨 Extreme VVIX (≥120)</span>";
+      } else if (vv >= 105.0) {
+        regimeBadge = "  <span style='color:#F59E0B;font-weight:bold'>⚠️ Elevated VVIX (105–120)</span>";
+      } else if (vv < 85.0) {
+        regimeBadge = "  <span style='color:#38BDF8;font-weight:bold'>🟦 Calm VVIX (&lt;85)</span>";
+      } else {
+        regimeBadge = "  <span style='color:#10B981;font-weight:bold'>🟢 Normal VVIX (85–105)</span>";
+      }
+    }
+
+    return [vStr, rStr, regimeBadge];
   });
 }
 
@@ -2439,21 +2556,172 @@ function renderTechVolChart(tf = currentTimeframe) {
 
 function renderTermStructureChart(tf = '1D') {
   if (currentAssetPair === 'NDX') {
+    lastTsChartSig = 'ndx';
     renderTechVolChart(tf);
     return;
   }
   const conf = TF_CONFIG[tf] || TF_CONFIG['1D'];
-  const data = cachedTs[tf] || cachedTs['1D'];
+  const data = cachedTs[tf] || cachedTs['1D'] || {};
   const times = data.times || [];
   const vix = data.vix || [];
   const vix3m = data.vix3m || [];
   const ratio = data.ratio || [];
+  const vix9d = data.vix9d || [];
+  const ratio9d = data.ratio_9d_30d || [];
+  const vvix = data.vvix || [];
+  const vvixRatio = data.vvix_vix_ratio || [];
 
   const dStart = times.length > 0 ? times[0] : null;
   const dEnd = times.length > 0 ? times[times.length - 1] : null;
   const hasValidDates = Boolean(dStart && dEnd);
   const timeHoverFmt = conf.timeHoverFmt;
-  const tsCustomdata = buildTsCustomdata(times, vix, vix3m, ratio);
+  const xTitle = conf.xTitle;
+  const rangebreaks = buildRangebreaksWithHolidays(times, conf.rangebreaks || []);
+
+  if (tsChartMode === 'vvix') {
+    lastTsChartSig = 'vvix';
+    const vvCustomdata = buildVvixCustomdata(times, vvix, vix, vvixRatio);
+
+    const traceVVIX = {
+      x: times,
+      y: vvix,
+      customdata: vvCustomdata,
+      name: 'VVIX (Vol-of-Vol)',
+      mode: 'lines',
+      connectgaps: false,
+      line: { color: '#C084FC', width: 2 },
+      xaxis: 'x',
+      yaxis: 'y',
+      hovertemplate:
+        `<b>%{x|${timeHoverFmt}}</b>%{customdata[2]}<br>` +
+        `VVIX: <b>%{y:.2f}</b> · VIX (30d): <b>%{customdata[0]}</b> · VVIX/VIX: <b>%{customdata[1]}</b><extra></extra>`
+    };
+
+    const traceVixOverlay = {
+      x: times,
+      y: vix,
+      name: 'VIX (30d R)',
+      mode: 'lines',
+      line: { color: '#00E5FF', width: 1.2, dash: 'dot' },
+      opacity: 0.78,
+      xaxis: 'x',
+      yaxis: 'y3',
+      hoverinfo: 'skip'
+    };
+
+    const traceVvixRatio = {
+      x: times,
+      y: vvixRatio,
+      name: 'VVIX / VIX',
+      mode: 'lines',
+      connectgaps: false,
+      line: { color: '#F59E0B', width: 1.8 },
+      xaxis: 'x',
+      yaxis: 'y2',
+      hoverinfo: 'skip'
+    };
+
+    const traceElevated = {
+      x: hasValidDates ? [dStart, dEnd] : [],
+      y: hasValidDates ? [105.0, 105.0] : [],
+      mode: 'lines',
+      name: 'Elevated (105)',
+      line: { color: '#F59E0B', width: 1, dash: 'dot' },
+      xaxis: 'x',
+      yaxis: 'y',
+      hoverinfo: 'skip'
+    };
+
+    const traceExtreme = {
+      x: hasValidDates ? [dStart, dEnd] : [],
+      y: hasValidDates ? [120.0, 120.0] : [],
+      mode: 'lines',
+      name: 'Extreme (120)',
+      line: { color: '#EF4444', width: 1.5, dash: 'dash' },
+      xaxis: 'x',
+      yaxis: 'y',
+      hoverinfo: 'skip'
+    };
+
+    const traceCalm = {
+      x: hasValidDates ? [dStart, dEnd] : [],
+      y: hasValidDates ? [85.0, 85.0] : [],
+      mode: 'lines',
+      name: 'Calm (85)',
+      line: { color: '#38BDF8', width: 1, dash: 'dot' },
+      xaxis: 'x',
+      yaxis: 'y',
+      hoverinfo: 'skip'
+    };
+
+    const vvLayout = {
+      paper_bgcolor: 'transparent',
+      plot_bgcolor: 'transparent',
+      autosize: true,
+      hovermode: 'x',
+      dragmode: false,
+      hoverdistance: 50,
+      hoverlabel: {
+        bgcolor: 'rgba(15, 23, 42, 0.95)',
+        bordercolor: '#C084FC',
+        font: { family: 'monospace', size: 11, color: '#F8FAFC' },
+        align: 'left'
+      },
+      margin: { l: 50, r: 46, t: 25, b: 40 },
+      xaxis: {
+        anchor: 'y2',
+        type: 'date',
+        rangebreaks: rangebreaks,
+        tickformat: conf.tickformat,
+        title: { text: xTitle, font: { color: '#94A3B8', size: 10 } },
+        gridcolor: '#1e293b',
+        tickfont: { color: '#94A3B8', size: 10 },
+        showgrid: true,
+        nticks: 10,
+        fixedrange: true,
+        showspikes: false
+      },
+      yaxis: {
+        domain: [0.48, 1.0],
+        title: { text: 'VVIX Level', font: { color: '#C084FC', size: 10 } },
+        gridcolor: '#1e293b',
+        tickfont: { color: '#94A3B8', size: 10 },
+        fixedrange: true
+      },
+      yaxis3: {
+        overlaying: 'y',
+        side: 'right',
+        showgrid: false,
+        title: { text: 'VIX', font: { color: '#00E5FF', size: 10 } },
+        tickfont: { color: '#00E5FF', size: 10 },
+        fixedrange: true
+      },
+      yaxis2: {
+        domain: [0.0, 0.40],
+        title: { text: 'VVIX / VIX', font: { color: '#F59E0B', size: 10 } },
+        gridcolor: '#1e293b',
+        tickfont: { color: '#94A3B8', size: 10 },
+        fixedrange: true
+      },
+      legend: {
+        orientation: 'h',
+        x: 0,
+        y: 1.12,
+        font: { color: '#94A3B8', size: 10 }
+      },
+      showlegend: true
+    };
+
+    Plotly.newPlot('term-structure-chart', [traceVVIX, traceVixOverlay, traceVvixRatio, traceElevated, traceExtreme, traceCalm], vvLayout, {
+      responsive: true,
+      displayModeBar: false
+    }).then(() => {
+      attachDualPaneCrosshair('term-structure-chart', 'rgba(192, 132, 252, 0.35)');
+    });
+    return;
+  }
+
+  const tsCustomdata = buildTsCustomdata(times, vix, vix3m, ratio, vix9d, ratio9d);
 
   // Unified Single Hover Tooltip on Primary Trace (VIX)
   const traceVIX = {
@@ -2468,7 +2736,7 @@ function renderTermStructureChart(tf = '1D') {
     hovertemplate:
       `<b>%{x|${timeHoverFmt}}</b>%{customdata[3]}<br>` +
       `VIX (30d): <b>%{y:.2f}</b> · VIX3M (90d): <b>%{customdata[0]}</b><br>` +
-      `Ratio: <b>%{customdata[1]}</b> · Spread: <b>%{customdata[2]}</b><extra></extra>`
+      `Ratio: <b>%{customdata[1]}</b> · Spread: <b>%{customdata[2]}</b>%{customdata[4]}<extra></extra>`
   };
 
   const traceVIX3M = {
@@ -2515,8 +2783,35 @@ function renderTermStructureChart(tf = '1D') {
     hoverinfo: 'skip'
   };
 
-  const xTitle = conf.xTitle;
-  const rangebreaks = buildRangebreaksWithHolidays(times, conf.rangebreaks || []);
+  const traces = [traceVIX, traceVIX3M, traceRatio, traceFlattening, traceInversion];
+  const hasVix9d = Array.isArray(vix9d) && vix9d.some(v => typeof v === 'number' && !isNaN(v));
+  if (showVix9dOnChart && hasVix9d) {
+    lastTsChartSig = 'ts|v9';
+    traces.push({
+      x: times,
+      y: vix9d,
+      name: 'VIX9D (9d)',
+      mode: 'lines',
+      connectgaps: false,
+      line: { color: '#F472B6', width: 1.5 },
+      xaxis: 'x',
+      yaxis: 'y',
+      hoverinfo: 'skip'
+    });
+    traces.push({
+      x: times,
+      y: ratio9d,
+      name: '9D / 30D',
+      mode: 'lines',
+      connectgaps: false,
+      line: { color: '#F472B6', width: 1.5, dash: 'dash' },
+      xaxis: 'x',
+      yaxis: 'y2',
+      hoverinfo: 'skip'
+    });
+  } else {
+    lastTsChartSig = 'ts|base';
+  }
 
   const layout = {
     paper_bgcolor: 'transparent',
@@ -2562,13 +2857,13 @@ function renderTermStructureChart(tf = '1D') {
     legend: {
       orientation: 'h',
       x: 0,
-      y: 1.1,
+      y: 1.12,
       font: { color: '#94A3B8', size: 10 }
     },
     showlegend: true
   };
 
-  Plotly.newPlot('term-structure-chart', [traceVIX, traceVIX3M, traceRatio, traceFlattening, traceInversion], layout, {
+  Plotly.newPlot('term-structure-chart', traces, layout, {
     responsive: true,
     displayModeBar: false
   }).then(() => {
@@ -4239,6 +4534,22 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
       const volColor = diag.volNetPt <= 0 ? 'text-emerald-400' : 'text-amber-400';
       const sessionLabel = anchoredSeries.isLongDailyReset ? 'Daily Scanner' : ((corrAnchor.mode === 'daily_reset') ? 'Today / Active Session' : '⏱️ Elapsed');
 
+      let splitHtml = '';
+      if (!isNdx && currentCorrTf === '1D' && corrAnchor.mode === 'daily_reset') {
+        const activeSrc = (currentViewMode === 'historical' && cachedHistoricalData) ? cachedHistoricalData : (lastLiveUpdatePayload || cachedBootstrap);
+        const sp = (activeSrc && activeSrc.overvix && activeSrc.overvix.split && activeSrc.overvix.split.available) ? activeSrc.overvix.split : null;
+        if (sp) {
+          const gapCls = sp.gap_residual_pts >= 0.60 ? 'text-amber-300' : (sp.gap_residual_pts <= -0.30 ? 'text-emerald-300' : 'text-slate-200');
+          const intraCls = sp.intra_residual_pts >= 0.60 ? 'text-rose-300' : (sp.intra_residual_pts <= -0.60 ? 'text-purple-300' : (sp.intra_residual_pts <= -0.30 ? 'text-emerald-300' : 'text-slate-200'));
+          splitHtml = `
+            <span class="text-slate-700">|</span>
+            <span title="${sp.driver_badge}: Overnight Gap (SPX ${fmtPct(sp.gap_spx_pct)}, VIX ${fmtPts(sp.gap_vix_pt)}) vs Intraday from ${sp.open_time || '09:30'} (SPX ${fmtPct(sp.intra_spx_pct)}, VIX ${fmtPts(sp.intra_vix_pt)})">
+              Gap: <strong class="${gapCls}">${fmtPts(sp.gap_residual_pts)}</strong> &middot; Intra: <strong class="${intraCls}">${fmtPts(sp.intra_residual_pts)}</strong>
+            </span>
+          `;
+        }
+      }
+
       banner.innerHTML = `
         <div class="flex flex-wrap items-center gap-2">
           <span class="text-slate-400">${sessionLabel}: <strong class="text-white">${diag.elapsedStr}</strong></span>
@@ -4248,6 +4559,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
           <span>${volLabel}: <strong class="${volColor}">${volSign}${diag.volNetPt.toFixed(2)} pts</strong></span>
           <span class="text-slate-700">|</span>
           <span title="Net Overvix residual calculated strictly relative to anchor point">${isNdx ? 'Over-VXN' : 'Overvix'} Residual: <strong class="${diag.residColor}">${diag.residSign}${diag.netResid.toFixed(2)} pts</strong> <span class="px-1.5 py-0.5 rounded text-[9px] font-bold ${diag.residBadgeClass}">${diag.residStatus}</span></span>
+          ${splitHtml}
           <span class="text-slate-700">|</span>
           <span class="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${diag.badgeClass}">${diag.tag}</span>
         </div>
@@ -6970,6 +7282,20 @@ function renderVixFuturesCurveChart(vf, spotVix) {
   if (spotLblEl && typeof effSpot === 'number') {
     spotLblEl.textContent = `Spot VIX (${effSpot.toFixed(2)}${spotTag})`;
   }
+  const popVix9dEl = document.getElementById('pop-futures-vix9d-tag');
+  if (popVix9dEl) {
+    const activeSrc = (currentViewMode === 'historical' && cachedHistoricalData) ? cachedHistoricalData : (lastLiveUpdatePayload || cachedBootstrap);
+    const v9Obj = activeSrc ? activeSrc.vix9d : null;
+    if (v9Obj && typeof v9Obj.current === 'number' && v9Obj.current > 0) {
+      popVix9dEl.textContent = `9D: ${v9Obj.current.toFixed(2)}`;
+      popVix9dEl.className = v9Obj.is_front_kink
+        ? "text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-red-950/80 text-red-300 border border-red-700/70"
+        : "text-[9px] font-mono px-1.5 py-0.5 rounded bg-pink-950/70 text-pink-300 border border-pink-700/60";
+      popVix9dEl.classList.remove('hidden');
+    } else {
+      popVix9dEl.classList.add('hidden');
+    }
+  }
 
   // X labels: Tenor + Month (e.g. M1 Dec, M2 Jan...)
   const xLabels = validContracts.map(c => {
@@ -7075,6 +7401,179 @@ function renderVixFuturesCurveChart(vf, spotVix) {
   Plotly.react(chartEl, traces, layout, config);
 }
 
+function updateOvervixArtifactUI(activeOv, vixPtChg) {
+  const tagConf = document.getElementById('tag-ov-confirm');
+  const subEl = document.getElementById('lbl-ov-artifact-sub');
+  const popSessTag = document.getElementById('pop-ov-session-tag');
+  const popRaw = document.getElementById('pop-ov-raw');
+  const popCal = document.getElementById('pop-ov-cal');
+  const popClean = document.getElementById('pop-ov-clean');
+  const popSrc = document.getElementById('pop-ov-conf-source');
+  const popConfBadge = document.getElementById('pop-ov-conf-badge');
+  const popVixChg = document.getElementById('pop-ov-vix-chg');
+  const popFutChg = document.getElementById('pop-ov-fut-chg');
+  const popFutRes = document.getElementById('pop-ov-fut-res');
+  const popDiv = document.getElementById('pop-ov-div');
+  const popDesc = document.getElementById('pop-ov-desc');
+  const popNDays = document.getElementById('pop-ov-ndays');
+  const popLambda = document.getElementById('pop-ov-lambda');
+  const btnToggleMode = document.getElementById('btn-toggle-ov-cal-mode');
+  const popSplitBadge = document.getElementById('pop-ov-split-badge');
+  const popGapRes = document.getElementById('pop-ov-gap-res');
+  const popGapDetail = document.getElementById('pop-ov-gap-detail');
+  const popIntraRes = document.getElementById('pop-ov-intra-res');
+  const popIntraDetail = document.getElementById('pop-ov-intra-detail');
+  const popSplitDesc = document.getElementById('pop-ov-split-desc');
+
+  if (!activeOv || !activeOv.confirmation) {
+    if (tagConf) tagConf.classList.add('hidden');
+    if (subEl) subEl.textContent = !activeOv ? 'VIX closed · Shield paused' : 'Cal +0.00 · VX30 --';
+    if (popSplitBadge) {
+      popSplitBadge.textContent = 'PRE-OPEN';
+      popSplitBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700';
+    }
+    if (popGapRes) popGapRes.textContent = '--.-- pts';
+    if (popGapDetail) popGapDetail.textContent = 'SPX --% · VIX --';
+    if (popIntraRes) popIntraRes.textContent = '--.-- pts';
+    if (popIntraDetail) popIntraDetail.textContent = 'SPX --% · VIX --';
+    if (popSplitDesc) popSplitDesc.textContent = 'Awaiting 09:30 ET cash open bar.';
+    return;
+  }
+
+  const sp = activeOv.split || null;
+  const splitToneMap = {
+    red: 'bg-red-950/90 text-red-300 border border-red-700 font-bold',
+    rose: 'bg-rose-950/90 text-rose-300 border border-rose-700 font-bold',
+    amber: 'bg-amber-950/90 text-amber-300 border border-amber-700 font-bold',
+    purple: 'bg-purple-950/90 text-purple-300 border border-purple-700 font-bold',
+    slate: 'bg-slate-800 text-slate-300 border border-slate-700 font-semibold',
+  };
+  if (sp && sp.available) {
+    if (popSplitBadge) {
+      popSplitBadge.textContent = sp.driver_badge || 'BALANCED';
+      popSplitBadge.className = `text-[10px] px-1.5 py-0.5 rounded uppercase ${splitToneMap[sp.tone] || splitToneMap.slate}`;
+    }
+    if (popGapRes) {
+      popGapRes.textContent = `${fmtPts(sp.gap_residual_pts)} pts`;
+      popGapRes.className = `text-xs font-bold font-mono ${sp.gap_residual_pts >= 0.60 ? 'text-amber-300' : (sp.gap_residual_pts <= -0.30 ? 'text-emerald-300' : 'text-white')}`;
+    }
+    if (popGapDetail) popGapDetail.textContent = `SPX ${fmtPct(sp.gap_spx_pct)} · VIX ${fmtPts(sp.gap_vix_pt)}`;
+    if (popIntraRes) {
+      popIntraRes.textContent = `${fmtPts(sp.intra_residual_pts)} pts`;
+      popIntraRes.className = `text-xs font-bold font-mono ${sp.intra_residual_pts >= 0.60 ? 'text-rose-300' : (sp.intra_residual_pts <= -0.60 ? 'text-purple-300' : (sp.intra_residual_pts <= -0.30 ? 'text-emerald-300' : 'text-white'))}`;
+    }
+    if (popIntraDetail) popIntraDetail.textContent = `SPX ${fmtPct(sp.intra_spx_pct)} · VIX ${fmtPts(sp.intra_vix_pt)}`;
+    if (popSplitDesc) popSplitDesc.textContent = sp.summary || 'Overnight vs. intraday split active.';
+  } else {
+    if (popSplitBadge) {
+      popSplitBadge.textContent = (sp && sp.driver_badge) ? sp.driver_badge : 'PRE-OPEN';
+      popSplitBadge.className = `text-[10px] px-1.5 py-0.5 rounded uppercase ${splitToneMap.slate}`;
+    }
+    if (popGapRes) { popGapRes.textContent = '--.-- pts'; popGapRes.className = 'text-xs font-bold font-mono text-slate-400'; }
+    if (popGapDetail) popGapDetail.textContent = 'SPX --% · VIX --';
+    if (popIntraRes) { popIntraRes.textContent = '--.-- pts'; popIntraRes.className = 'text-xs font-bold font-mono text-slate-400'; }
+    if (popIntraDetail) popIntraDetail.textContent = 'SPX --% · VIX --';
+    if (popSplitDesc) popSplitDesc.textContent = (sp && sp.summary) ? sp.summary : 'Awaiting 09:30 ET cash open bar.';
+  }
+
+  const cal = activeOv.calendar || {};
+  const conf = activeOv.confirmation || {};
+  const calMode = activeOv.cal_mode || currentOvCalMode || 'raw';
+  const rawPts = (typeof activeOv.raw_residual_pts === 'number') ? activeOv.raw_residual_pts : activeOv.residual_pts;
+  const calPts = (typeof activeOv.calendar_effect_pts === 'number') ? activeOv.calendar_effect_pts : (cal.calendar_effect_pts || 0.0);
+  const cleanPts = (typeof activeOv.clean_residual_pts === 'number') ? activeOv.clean_residual_pts : (rawPts - calPts);
+
+  const toneBadgeMap = {
+    amber: 'bg-amber-950/90 text-amber-300 border border-amber-700 font-bold',
+    purple: 'bg-purple-950/90 text-purple-300 border border-purple-700 font-bold',
+    emerald: 'bg-emerald-950/90 text-emerald-300 border border-emerald-700 font-bold',
+    slate: 'bg-slate-800 text-slate-300 border border-slate-700 font-semibold',
+  };
+  const badgeStyle = toneBadgeMap[conf.tone] || toneBadgeMap.slate;
+
+  if (tagConf) {
+    const shortTxt = conf.short_badge || '';
+    if (shortTxt) {
+      tagConf.textContent = shortTxt;
+      tagConf.className = `text-[9px] px-1 py-0.5 rounded uppercase tracking-wider whitespace-nowrap ${badgeStyle}`;
+      tagConf.classList.remove('hidden');
+    } else {
+      tagConf.classList.add('hidden');
+    }
+  }
+
+  if (subEl) {
+    const sTag = cal.session_tag || 'NORMAL';
+    const shortCalTag = (sTag === 'MONDAY ROLL') ? 'Mon'
+      : (sTag === 'FRIDAY BLEED' ? 'Fri'
+      : (sTag === 'POST-HOLIDAY' ? 'Hol'
+      : (sTag === 'PRE-HOLIDAY' ? 'Pre' : 'Cal')));
+    const calPart = (calMode === 'calendar_clean') ? 'Clean' : `${shortCalTag} ${fmtPts(calPts)}`;
+    let futPart = 'VX30 --';
+    if (conf.source === 'VX30' && typeof conf.conf_pt_change === 'number') {
+      futPart = `VX30 ${fmtPts(conf.conf_pt_change)}`;
+    } else if (conf.source === 'VIX3M' && typeof conf.conf_pt_change === 'number') {
+      futPart = `3M ${fmtPts(conf.conf_pt_change)}`;
+    }
+    subEl.textContent = `${calPart} · ${futPart}`;
+    subEl.className = `text-[9px] font-mono mt-0.5 truncate ${conf.tone === 'amber' ? 'text-amber-300 font-semibold' : (conf.tone === 'purple' ? 'text-purple-300 font-semibold' : (calMode === 'calendar_clean' ? 'text-emerald-300' : 'text-slate-400'))}`;
+  }
+
+  if (popSessTag) {
+    const sessTag = cal.session_tag || 'NORMAL';
+    popSessTag.textContent = sessTag;
+    const sessTone = cal.is_artifact_window
+      ? 'bg-amber-950/80 text-amber-300 border border-amber-700/80'
+      : 'bg-slate-800 text-slate-300 border border-slate-700';
+    popSessTag.className = `text-[10px] px-1.5 py-0.5 rounded font-bold uppercase ${sessTone}`;
+  }
+  if (popRaw) popRaw.textContent = (typeof rawPts === 'number') ? `${fmtPts(rawPts)} pts` : '--.-- pts';
+  if (popCal) {
+    popCal.textContent = `${fmtPts(calPts)} pts`;
+    popCal.className = `text-xs font-bold font-mono ${calPts > 0.05 ? 'text-amber-300' : (calPts < -0.05 ? 'text-purple-300' : 'text-slate-300')}`;
+  }
+  if (popClean) {
+    popClean.textContent = (typeof cleanPts === 'number') ? `${fmtPts(cleanPts)} pts` : '--.-- pts';
+    popClean.className = `text-xs font-bold font-mono ${(typeof cleanPts === 'number' && cleanPts >= currentSpxThreshold) ? 'text-rose-400' : 'text-emerald-300'}`;
+  }
+  if (popSrc) popSrc.textContent = conf.source || 'NONE';
+  if (popConfBadge) {
+    popConfBadge.textContent = conf.badge || 'ALIGNED';
+    popConfBadge.className = `text-[10px] px-1.5 py-0.5 rounded uppercase ${badgeStyle}`;
+  }
+  if (popVixChg) popVixChg.textContent = (typeof vixPtChg === 'number') ? `${fmtPts(vixPtChg)} pts` : '--';
+  if (popFutChg) popFutChg.textContent = (typeof conf.conf_pt_change === 'number') ? `${fmtPts(conf.conf_pt_change)} pts` : '--';
+  if (popFutRes) popFutRes.textContent = (typeof conf.fut_residual_pts === 'number') ? `${fmtPts(conf.fut_residual_pts)} pts` : '--';
+  if (popDiv) {
+    if (typeof conf.divergence_pts === 'number') {
+      popDiv.textContent = `${fmtPts(conf.divergence_pts)} pts`;
+      popDiv.className = `font-semibold ${conf.divergence_pts >= 0.6 ? 'text-amber-300' : (conf.divergence_pts <= -0.6 ? 'text-purple-300' : 'text-slate-300')}`;
+    } else {
+      popDiv.textContent = '--';
+    }
+  }
+  if (popDesc) popDesc.textContent = conf.description || 'Evaluating calendar drift and futures confirmation...';
+  if (popNDays) {
+    const np = cal.n_30d_prev;
+    const nc = cal.n_30d;
+    const dn = cal.delta_n_30d;
+    popNDays.textContent = (typeof np === 'number' && typeof nc === 'number')
+      ? `30D Trd: ${np} → ${nc} (${dn >= 0 ? '+' : ''}${dn}d)`
+      : '30D Trd: -- → --';
+  }
+  if (popLambda) {
+    const lam = cal.lambda_empirical;
+    popLambda.textContent = (typeof lam === 'number') ? `λ=${lam.toFixed(2)}` : 'λ=--';
+  }
+  if (btnToggleMode) {
+    const isClean = (calMode === 'calendar_clean');
+    btnToggleMode.textContent = isClean ? 'Alerts: Cal-Clean' : 'Alerts: Raw';
+    btnToggleMode.className = isClean
+      ? 'px-2 py-0.5 rounded font-semibold bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-700 transition cursor-pointer'
+      : 'px-2 py-0.5 rounded font-semibold bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 transition cursor-pointer';
+  }
+}
+
 function updateVixFuturesUI(vf, spotVix) {
   if (!vf) return;
 
@@ -7088,6 +7587,8 @@ function updateVixFuturesUI(vf, spotVix) {
 
   // Popover elements
   const popBadge = document.getElementById('pop-futures-badge');
+  const popVx30 = document.getElementById('pop-futures-vx30');
+  const popVx30Chg = document.getElementById('pop-futures-vx30-chg');
   const popM1M2 = document.getElementById('pop-futures-m1m2');
   const popM1M2Pts = document.getElementById('pop-futures-m1m2-pts');
   const popM4M7 = document.getElementById('pop-futures-m4m7');
@@ -7105,23 +7606,35 @@ function updateVixFuturesUI(vf, spotVix) {
   // Badge styling
   let badgeClass = 'bg-emerald-950 text-emerald-300 border border-emerald-800 font-semibold';
   let shortText = 'FUT: CONTANGO';
+  let cardFutText = 'FUT: CONT';
+  let cardFutTitle = 'VIX Futures: Contango';
   if (isFullInv) {
     badgeClass = 'bg-red-950/90 text-red-300 border border-red-700 animate-pulse font-bold';
     shortText = 'FUT: FULL BACKWARDATION';
+    cardFutText = 'FUT: FULL';
+    cardFutTitle = 'VIX Futures: Full Backwardation';
   } else if (isFrontInv) {
     badgeClass = 'bg-amber-950/80 text-amber-300 border border-amber-800 font-bold';
     shortText = 'FUT: FRONT INVERTED';
+    cardFutText = 'FUT: FRNT';
+    cardFutTitle = 'VIX Futures: Front Backwardation';
   } else if (isBellyInv) {
     badgeClass = 'bg-rose-950/80 text-rose-300 border border-rose-800 font-bold';
     shortText = 'FUT: BELLY INVERTED';
+    cardFutText = 'FUT: BELLY';
+    cardFutTitle = 'VIX Futures: Belly Inversion';
   } else if (regime === 'FLATTENING') {
     badgeClass = 'bg-slate-800 text-amber-200 border border-slate-700 font-semibold';
     shortText = 'FUT: FLATTENING';
+    cardFutText = 'FUT: FLAT';
+    cardFutTitle = 'VIX Futures: Flattening';
   }
 
+  const ndxHide = (currentAssetPair === 'NDX') ? ' hidden' : '';
   if (tagRegime) {
-    tagRegime.textContent = shortText;
-    tagRegime.className = `text-[9px] px-1.5 py-0.5 rounded uppercase tracking-wider whitespace-nowrap ${badgeClass}`;
+    tagRegime.textContent = cardFutText;
+    tagRegime.title = cardFutTitle;
+    tagRegime.className = `text-[9px] px-1.5 py-0.5 rounded uppercase tracking-wider whitespace-nowrap ${badgeClass}${ndxHide}`;
   }
 
   // Card 5 spreads subtitle
@@ -7129,7 +7642,7 @@ function updateVixFuturesUI(vf, spotVix) {
   const m4m7PctStr = (typeof vf.m4_m7_pct === 'number') ? `${vf.m4_m7_pct >= 0 ? '+' : ''}${vf.m4_m7_pct.toFixed(2)}%` : '-.--%';
   if (lblSpreads) {
     lblSpreads.textContent = `M1/M2: ${m1m2PctStr}`;
-    lblSpreads.className = `font-mono text-[10px] ${vf.is_front_inverted ? 'text-red-400 font-semibold' : 'text-slate-400'}`;
+    lblSpreads.className = `font-mono text-[10px] mt-0.5 truncate ${vf.is_front_inverted ? 'text-red-400 font-semibold' : 'text-slate-400'}${ndxHide}`;
   }
 
   // Chart strip badge & spread
@@ -7145,6 +7658,20 @@ function updateVixFuturesUI(vf, spotVix) {
   }
 
   // Popover Key Metrics Grid
+  const vx30 = vf.vx30 || null;
+  if (popVx30) {
+    popVx30.textContent = (vx30 && typeof vx30.price === 'number') ? vx30.price.toFixed(2) : '--.--';
+  }
+  if (popVx30Chg) {
+    if (vx30 && vx30.has_change && typeof vx30.pt_change === 'number') {
+      const chg = vx30.pt_change;
+      popVx30Chg.textContent = `${chg >= 0 ? '+' : ''}${chg.toFixed(2)} pts`;
+      popVx30Chg.className = `text-[9px] font-mono ${chg > 0 ? 'text-rose-400 font-semibold' : (chg < 0 ? 'text-emerald-400 font-semibold' : 'text-slate-400')}`;
+    } else {
+      popVx30Chg.textContent = '-.-- pts';
+      popVx30Chg.className = 'text-[9px] font-mono text-slate-400';
+    }
+  }
   if (popBadge) {
     popBadge.textContent = regime;
     popBadge.className = `text-[10px] px-1.5 py-0.5 rounded font-bold uppercase ${badgeClass}`;
@@ -7190,6 +7717,9 @@ function updateVixFuturesUI(vf, spotVix) {
       const rowBg = isInv ? 'bg-red-950/20' : (isFlat ? 'bg-slate-900/40' : '');
       const expStr = c.expiry && c.expiry.length >= 10 ? c.expiry.slice(5) : (c.expiry || '-');
       const dteStr = (c.dte !== null && c.dte !== undefined) ? `(${c.dte}d)` : '';
+      const hasChg = (typeof c.pt_change === 'number' && !isNaN(c.pt_change));
+      const chgStr = hasChg ? `${c.pt_change >= 0 ? '+' : ''}${c.pt_change.toFixed(2)}` : '—';
+      const chgColor = !hasChg ? 'text-slate-500' : (c.pt_change > 0.01 ? 'text-rose-400 font-semibold' : (c.pt_change < -0.01 ? 'text-emerald-400 font-semibold' : 'text-slate-300'));
 
       return `
         <tr class="hover:bg-slate-800/40 transition ${rowBg}">
@@ -7197,6 +7727,7 @@ function updateVixFuturesUI(vf, spotVix) {
           <td class="py-1 px-1 text-slate-300 whitespace-nowrap">${c.month_name} <span class="text-slate-500 text-[9px]">${c.symbol}</span></td>
           <td class="py-1 px-1 text-slate-400 whitespace-nowrap">${expStr} <span class="text-cyan-400 text-[9px]">${dteStr}</span></td>
           <td class="py-1 px-1 text-right text-white font-bold">${c.price !== null ? c.price.toFixed(2) : '-.--'}</td>
+          <td class="py-1 px-1 text-right font-mono ${chgColor}">${chgStr}</td>
           <td class="py-1 px-1 text-right font-mono ${spreadColor}">${spreadStr}</td>
           <td class="py-1 px-1.5 text-right font-mono ${spreadColor}">${pctStr}</td>
         </tr>
@@ -7287,7 +7818,7 @@ function updateUI(data) {
     connText.textContent = "IBKR Disconnected";
   }
 
-  // 2. Always-On Tech Vol Premium Strip
+  // 2. Always-On Tech Vol Premium Strip & SPX Short-End Vol / Vol-of-Vol Pills
   if (techVol) {
     const stripSpread = document.getElementById('strip-tech-spread');
     const stripRatio = document.getElementById('strip-tech-ratio');
@@ -7297,6 +7828,62 @@ function updateUI(data) {
     }
     if (stripRatio) {
       stripRatio.textContent = `(${fmtNum(techVol.ratio, 3)}x)`;
+    }
+  }
+
+  if (!isNdx) {
+    const v9Data = data.vix9d || {};
+    const v9ValEl = document.getElementById('strip-vix9d-val');
+    const v9RatEl = document.getElementById('strip-vix9d-ratio');
+    const v9BadgeEl = document.getElementById('strip-vix9d-badge');
+    if (v9ValEl) {
+      v9ValEl.textContent = (typeof v9Data.current === 'number' && v9Data.current > 0) ? fmtNum(v9Data.current, 2) : '--.--';
+    }
+    if (v9RatEl) {
+      v9RatEl.textContent = (typeof v9Data.ratio_9d_30d === 'number') ? `(${fmtNum(v9Data.ratio_9d_30d, 3)}x)` : '(-.---x)';
+    }
+    if (v9BadgeEl) {
+      const reg9 = v9Data.regime || '---';
+      v9BadgeEl.textContent = reg9;
+      if (reg9 === 'FRONT KINK') {
+        v9BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-700/70 font-bold uppercase";
+      } else if (reg9 === 'ELEVATED') {
+        v9BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/70 font-bold uppercase";
+      } else if (reg9 === 'CONTANGO') {
+        v9BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800/70 font-bold uppercase";
+      } else {
+        v9BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-bold uppercase";
+      }
+    }
+
+    const vvData = data.vvix || {};
+    const vvValEl = document.getElementById('strip-vvix-val');
+    const vvRatEl = document.getElementById('strip-vvix-ratio');
+    const vvBadgeEl = document.getElementById('strip-vvix-badge');
+    if (vvValEl) {
+      vvValEl.textContent = (typeof vvData.current === 'number' && vvData.current > 0) ? fmtNum(vvData.current, 2) : '---.--';
+    }
+    if (vvRatEl) {
+      vvRatEl.textContent = (typeof vvData.vvix_vix_ratio === 'number') ? `(${fmtNum(vvData.vvix_vix_ratio, 2)}x)` : '(-.---x)';
+    }
+    if (vvBadgeEl) {
+      const regVv = vvData.divergence === 'VOL_EXHAUSTION'
+        ? 'EXHAUSTION'
+        : (vvData.regime || '---');
+      vvBadgeEl.textContent = regVv;
+      if (vvData.regime === 'EXTREME') {
+        vvBadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-700/70 font-bold uppercase";
+      } else if (vvData.divergence === 'VOL_EXHAUSTION') {
+        vvBadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-700/70 font-bold uppercase";
+      } else if (vvData.regime === 'ELEVATED') {
+        vvBadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/70 font-bold uppercase";
+      } else if (vvData.regime === 'CALM') {
+        vvBadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-sky-950 text-sky-300 border border-sky-700/70 font-bold uppercase";
+      } else if (vvData.regime === 'NORMAL') {
+        vvBadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800/70 font-bold uppercase";
+      } else {
+        vvBadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-bold uppercase";
+      }
     }
   }
 
@@ -7429,7 +8016,7 @@ function updateUI(data) {
     const spxSubElNdx = document.getElementById('kpi-spx-sub');
     if (spxSubElNdx) spxSubElNdx.classList.add('hidden');
 
-    document.getElementById('lbl-kpi-vol').textContent = "VXN (30-Day)";
+    document.getElementById('lbl-kpi-vol').textContent = "VXN (30D)";
     document.getElementById('tag-kpi-vol').textContent = "Spot";
     document.getElementById('kpi-vix-price').textContent = fmtNum(ndxMkt.vxn ? ndxMkt.vxn.current : 0);
     const vxnPt = ndxMkt.vxn ? ndxMkt.vxn.pt_change : 0;
@@ -7453,13 +8040,16 @@ function updateUI(data) {
     document.getElementById('lbl-kpi-ratio-sub').textContent = "Equilibrium ~ 1.25x – 1.30x";
     if (spreadVal >= 9.0 || techRatioVal >= 1.50) {
       ratioBadge.textContent = 'TECH PANIC';
-      ratioBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-red-900/80 text-red-200 uppercase font-semibold border border-red-700 animate-pulse';
+      ratioBadge.title = 'Acute Tech Vol Shock';
+      ratioBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-red-900/80 text-red-200 uppercase font-semibold border border-red-700 animate-pulse whitespace-nowrap';
     } else if (spreadVal >= 6.5 || techRatioVal >= 1.35) {
       ratioBadge.textContent = 'ELEVATED';
-      ratioBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-amber-900/80 text-amber-200 uppercase font-semibold border border-amber-700';
+      ratioBadge.title = 'Elevated Tech Vol Premium';
+      ratioBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-amber-900/80 text-amber-200 uppercase font-semibold border border-amber-700 whitespace-nowrap';
     } else {
-      ratioBadge.textContent = 'NORMAL SPREAD';
-      ratioBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 uppercase font-semibold border border-emerald-800';
+      ratioBadge.textContent = 'NORMAL';
+      ratioBadge.title = 'Normal VXN / VIX Tech Spread';
+      ratioBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 uppercase font-semibold border border-emerald-800 whitespace-nowrap';
     }
 
     const expLblNdx = document.getElementById('lbl-kpi-expected');
@@ -7472,15 +8062,15 @@ function updateUI(data) {
     document.getElementById('lbl-kpi-residual').textContent = "Over-VXN Residual";
     residualEl.textContent = `${fmtPts(ndxOv.residual_pts)} pts`;
     if (ndxOv.is_overvixed) {
-      residualEl.className = 'text-xl font-bold font-mono tracking-tight text-red-500 animate-pulse';
+      residualEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-red-500 animate-pulse whitespace-nowrap';
       overvixStatusBadge.textContent = '🚨 OVER-VXN';
-      overvixStatusBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-700 font-bold uppercase';
-      cardOvervix.className = 'bg-red-950/30 border border-red-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm';
+      overvixStatusBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-700 font-bold uppercase whitespace-nowrap';
+      cardOvervix.className = 'relative group bg-red-950/30 border border-red-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm select-none';
     } else {
-      residualEl.className = 'text-xl font-bold font-mono tracking-tight text-purple-400';
+      residualEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-purple-400 whitespace-nowrap';
       overvixStatusBadge.textContent = 'NORMAL';
-      overvixStatusBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase';
-      cardOvervix.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm';
+      overvixStatusBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase whitespace-nowrap';
+      cardOvervix.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm select-none';
     }
 
     const ndxThresh = (ndxMod && ndxMod.threshold_pts) || currentNdxThreshold;
@@ -7516,7 +8106,7 @@ function updateUI(data) {
         spxSubEl.classList.remove('hidden');
       }
 
-      document.getElementById('lbl-kpi-vol').textContent = "VIX (30-Day)";
+      document.getElementById('lbl-kpi-vol').textContent = "VIX (30D)";
       document.getElementById('kpi-vix-price').textContent = fmtNum(gth.vix);
       if (data.session_status === 'GTH_ACTIVE') {
         if (tagVolEl) tagVolEl.textContent = "GTH Live";
@@ -7524,7 +8114,7 @@ function updateUI(data) {
         vixPtEl.className = `text-xs font-mono font-medium mt-0.5 ${gth.vix_pt_change >= 0 ? 'text-red-400' : 'text-emerald-400'}`;
         if (vixSubEl) {
           vixSubEl.textContent = "CBOE Extended Hours";
-          vixSubEl.className = "text-[10px] font-mono text-indigo-300/80 mt-0.5";
+          vixSubEl.className = "text-[10px] font-mono text-indigo-300/80 mt-0.5 truncate";
           vixSubEl.classList.remove('hidden');
         }
       } else {
@@ -7533,12 +8123,12 @@ function updateUI(data) {
         vixPtEl.className = "text-xs font-mono font-medium mt-0.5 text-slate-400";
         if (vixSubEl) {
           vixSubEl.textContent = `CLOSED (Opens ${gth.vix_opens_at || '03:15 ET'})`;
-          vixSubEl.className = "text-[10px] font-mono text-amber-300/90 mt-0.5";
+          vixSubEl.className = "text-[10px] font-mono text-amber-300/90 mt-0.5 truncate";
           vixSubEl.classList.remove('hidden');
         }
       }
 
-      document.getElementById('lbl-kpi-sec-vol').textContent = "VIX3M (90-Day)";
+      document.getElementById('lbl-kpi-sec-vol').textContent = "VIX3M (90D)";
       if (tagSecVolEl) tagSecVolEl.textContent = "3M (RTH Close)";
     } else {
       document.getElementById('lbl-kpi-asset').textContent = "SPX 500";
@@ -7548,14 +8138,14 @@ function updateUI(data) {
       spxPctEl.className = `text-xs font-mono font-medium mt-0.5 ${mkt.spx.pct_change >= 0 ? 'text-emerald-400' : 'text-red-400'}`;
       if (spxSubEl) spxSubEl.classList.add('hidden');
 
-      document.getElementById('lbl-kpi-vol').textContent = "VIX (30-Day)";
+      document.getElementById('lbl-kpi-vol').textContent = "VIX (30D)";
       if (tagVolEl) tagVolEl.textContent = "Spot";
       document.getElementById('kpi-vix-price').textContent = fmtNum(mkt.vix.current);
       vixPtEl.textContent = `${fmtPts(mkt.vix.pt_change)} pts`;
       vixPtEl.className = `text-xs font-mono font-medium mt-0.5 ${mkt.vix.pt_change >= 0 ? 'text-red-400' : 'text-emerald-400'}`;
       if (vixSubEl) vixSubEl.classList.add('hidden');
 
-      document.getElementById('lbl-kpi-sec-vol').textContent = "VIX3M (90-Day)";
+      document.getElementById('lbl-kpi-sec-vol').textContent = "VIX3M (90D)";
       if (tagSecVolEl) tagSecVolEl.textContent = "3M";
     }
 
@@ -7568,14 +8158,17 @@ function updateUI(data) {
     document.getElementById('kpi-ratio-val').textContent = fmtNum(ts.ratio, 4);
     document.getElementById('lbl-kpi-ratio-sub').textContent = "Inversion @ ≥ 1.00";
     if (ts.ratio >= 1.0) {
-      ratioBadge.textContent = 'BACKWARDATION';
-      ratioBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-red-900/80 text-red-200 uppercase font-semibold border border-red-700';
+      ratioBadge.textContent = 'BACKW';
+      ratioBadge.title = 'Backwardation: VIX ≥ VIX3M';
+      ratioBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-red-900/80 text-red-200 uppercase font-semibold border border-red-700 whitespace-nowrap';
     } else if (ts.ratio >= 0.90) {
-      ratioBadge.textContent = 'FLATTENING';
-      ratioBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-amber-900/80 text-amber-200 uppercase font-semibold border border-amber-700';
+      ratioBadge.textContent = 'FLAT';
+      ratioBadge.title = 'Flattening: VIX / VIX3M ≥ 0.90';
+      ratioBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-amber-900/80 text-amber-200 uppercase font-semibold border border-amber-700 whitespace-nowrap';
     } else {
       ratioBadge.textContent = 'CONTANGO';
-      ratioBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 uppercase font-semibold border border-emerald-800';
+      ratioBadge.title = 'Normal Contango: VIX < 0.90 × VIX3M';
+      ratioBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 uppercase font-semibold border border-emerald-800 whitespace-nowrap';
     }
 
     const activeMod = (useGthKpi && gth.model) ? gth.model : mod;
@@ -7589,12 +8182,16 @@ function updateUI(data) {
 
       document.getElementById('lbl-kpi-residual').textContent = "Overvix Residual";
       residualEl.textContent = "PAUSED";
-      residualEl.className = 'text-xl font-bold font-mono tracking-tight text-amber-300';
+      residualEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-amber-300 whitespace-nowrap';
       overvixStatusBadge.textContent = 'VIX CLOSED';
-      overvixStatusBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/60 font-semibold uppercase';
-      cardOvervix.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm';
+      overvixStatusBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/60 font-semibold uppercase whitespace-nowrap';
+      cardOvervix.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm cursor-pointer select-none';
+      updateOvervixArtifactUI(null, null);
     } else {
       const activeOv = (useGthKpi && gth.overvix && gth.overvix.residual_pts !== null) ? gth.overvix : ov;
+      const activeVixChg = (useGthKpi && gth && typeof gth.vix_pt_change === 'number')
+        ? gth.vix_pt_change
+        : (mkt && mkt.vix ? mkt.vix.pt_change : null);
       const expLblSpx = document.getElementById('lbl-kpi-expected');
       if (expLblSpx) expLblSpx.textContent = "Exp Δ";
       const expVixSpx = document.getElementById('kpi-expected-vix');
@@ -7605,16 +8202,17 @@ function updateUI(data) {
       document.getElementById('lbl-kpi-residual').textContent = "Overvix Residual";
       residualEl.textContent = `${fmtPts(activeOv.residual_pts)} pts`;
       if (activeOv.is_overvixed) {
-        residualEl.className = 'text-xl font-bold font-mono tracking-tight text-red-500 animate-pulse';
+        residualEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-red-500 animate-pulse whitespace-nowrap';
         overvixStatusBadge.textContent = '🚨 OVERVIXED';
-        overvixStatusBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-700 font-bold uppercase';
-        cardOvervix.className = 'bg-red-950/30 border border-red-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm';
+        overvixStatusBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-700 font-bold uppercase whitespace-nowrap';
+        cardOvervix.className = 'relative group bg-red-950/30 border border-red-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm cursor-pointer select-none';
       } else {
-        residualEl.className = useGthKpi ? 'text-xl font-bold font-mono tracking-tight text-indigo-300' : 'text-xl font-bold font-mono tracking-tight text-cyan-400';
+        residualEl.className = useGthKpi ? 'text-lg xl:text-xl font-bold font-mono tracking-tight text-indigo-300 whitespace-nowrap' : 'text-lg xl:text-xl font-bold font-mono tracking-tight text-cyan-400 whitespace-nowrap';
         overvixStatusBadge.textContent = useGthKpi ? 'GTH NORMAL' : 'NORMAL';
-        overvixStatusBadge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase';
-        cardOvervix.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm';
+        overvixStatusBadge.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase whitespace-nowrap';
+        cardOvervix.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm cursor-pointer select-none';
       }
+      updateOvervixArtifactUI(activeOv, activeVixChg);
     }
 
     const spxThresh = (activeMod && activeMod.threshold_pts) || currentSpxThreshold;
@@ -7643,31 +8241,31 @@ function updateUI(data) {
         tagCor1m.textContent = cor1mData.badge || cor1mData.regime || 'NORMAL';
 
         if (cor1mData.is_coiled || cor1mData.current < 8.0) {
-          if (cardCor1m) cardCor1m.className = 'bg-purple-950/30 border border-purple-500 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition animate-pulse';
-          tagCor1m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-purple-900 text-purple-200 border border-purple-400 font-bold uppercase animate-pulse';
-          cor1mValEl.className = 'text-xl font-bold font-mono tracking-tight text-purple-300';
+          if (cardCor1m) cardCor1m.className = 'bg-purple-950/30 border border-purple-500 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition animate-pulse';
+          tagCor1m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-purple-900 text-purple-200 border border-purple-400 font-bold uppercase animate-pulse shrink-0 whitespace-nowrap';
+          cor1mValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-purple-300 whitespace-nowrap';
           if (subCor1m) subCor1m.textContent = 'Coiled Dispersion (< 8.0)';
         } else if (cor1mData.current < 15.0) {
-          if (cardCor1m) cardCor1m.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition';
-          tagCor1m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-purple-950/70 text-purple-300 border border-purple-800/60 font-semibold uppercase';
-          cor1mValEl.className = 'text-xl font-bold font-mono tracking-tight text-purple-300';
+          if (cardCor1m) cardCor1m.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition';
+          tagCor1m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-purple-950/70 text-purple-300 border border-purple-800/60 font-semibold uppercase shrink-0 whitespace-nowrap';
+          cor1mValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-purple-300 whitespace-nowrap';
           if (subCor1m) subCor1m.textContent = 'Low Correlation (< 15.0)';
         } else if (cor1mData.current > 45.0) {
-          if (cardCor1m) cardCor1m.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition';
-          tagCor1m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-blue-950/70 text-blue-300 border border-blue-800/60 font-semibold uppercase';
-          cor1mValEl.className = 'text-xl font-bold font-mono tracking-tight text-blue-300';
+          if (cardCor1m) cardCor1m.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition';
+          tagCor1m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-blue-950/70 text-blue-300 border border-blue-800/60 font-semibold uppercase shrink-0 whitespace-nowrap';
+          cor1mValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-blue-300 whitespace-nowrap';
           if (subCor1m) subCor1m.textContent = 'Macro Sync (> 45.0)';
         } else {
-          if (cardCor1m) cardCor1m.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition';
-          tagCor1m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase font-semibold';
-          cor1mValEl.className = 'text-xl font-bold font-mono tracking-tight text-purple-300';
+          if (cardCor1m) cardCor1m.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition';
+          tagCor1m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase font-semibold shrink-0 whitespace-nowrap';
+          cor1mValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-purple-300 whitespace-nowrap';
           if (subCor1m) subCor1m.textContent = 'Dispersion @ < 8.0';
         }
       } else {
         cor1mValEl.textContent = '--.--';
         tagCor1m.textContent = '---';
-        tagCor1m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase font-semibold';
-        if (cardCor1m) cardCor1m.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition';
+        tagCor1m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase font-semibold shrink-0 whitespace-nowrap';
+        if (cardCor1m) cardCor1m.className = 'bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition';
         if (subCor1m) subCor1m.textContent = 'Dispersion @ < 8.0';
       }
     }
@@ -7699,17 +8297,17 @@ function updateUI(data) {
     const matRr = document.getElementById('lbl-rr-mat');
     const subRr = document.getElementById('lbl-rr-sub');
 
-    if (lblRr) lblRr.textContent = "SPX 30D 25Δ Skew";
+    if (lblRr) lblRr.textContent = "30D 25Δ Skew";
 
     if (matRr) {
       if (rrData && rrData.is_constant_maturity && rrData.tenors && rrData.tenors.near && rrData.tenors.far) {
-        matRr.textContent = `Const 30D (${rrData.tenors.near.dte}d / ${rrData.tenors.far.dte}d)`;
+        matRr.textContent = `30D (${rrData.tenors.near.dte}d/${rrData.tenors.far.dte}d)`;
       } else if (rrData && rrData.expiration) {
-        matRr.textContent = `Exp: ${fmtMaturity(rrData.expiration, rrData.dte)}`;
+        matRr.textContent = fmtMaturity(rrData.expiration, rrData.dte);
       } else if (rrData && rrData.dte) {
-        matRr.textContent = `Exp: ~${rrData.dte}d`;
+        matRr.textContent = `~${rrData.dte}d`;
       } else {
-        matRr.textContent = `Const 30D (--d / --d)`;
+        matRr.textContent = `30D (--d/--d)`;
       }
     }
 
@@ -7730,7 +8328,7 @@ function updateUI(data) {
     if (rrValEl && tagRr) {
       if (normRr !== null || (rawRr !== null && rawRr !== undefined)) {
         if (normRr !== null && rawRr !== null && rawRr !== undefined) {
-          rrValEl.innerHTML = `${fmtNum(normRr, 2)} <span class="text-xs font-normal text-slate-400">(${fmtPts(rawRr, 1)}pt)</span>`;
+          rrValEl.innerHTML = `${fmtNum(normRr, 2)} <span class="text-[11px] font-normal text-slate-400">(${fmtPts(rawRr, 1)}pt)</span>`;
         } else {
           rrValEl.textContent = `${fmtPts(rawRr)} pts`;
         }
@@ -7906,31 +8504,31 @@ function updateUI(data) {
 
         // Card 7 regime styling strictly based on ATM-normalized regime
         if (rrRegime === 'EXTREME') {
-          if (cardRr) cardRr.className = 'relative group bg-red-950/30 border border-red-700 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
-          tagRr.className = 'text-[10px] px-1.5 py-0.5 rounded bg-red-900 text-red-200 border border-red-500 font-bold uppercase animate-pulse';
-          rrValEl.className = 'text-xl font-bold font-mono tracking-tight text-red-400';
+          if (cardRr) cardRr.className = 'relative group bg-red-950/30 border border-red-700 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+          tagRr.className = 'text-[9px] px-1.5 py-0.5 rounded bg-red-900 text-red-200 border border-red-500 font-bold uppercase animate-pulse whitespace-nowrap';
+          rrValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-red-400 whitespace-nowrap';
         } else if (rrRegime === 'ELEVATED') {
-          if (cardRr) cardRr.className = 'relative group bg-amber-950/20 border border-amber-800/80 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
-          tagRr.className = 'text-[10px] px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/60 font-semibold uppercase';
-          rrValEl.className = 'text-xl font-bold font-mono tracking-tight text-amber-300';
+          if (cardRr) cardRr.className = 'relative group bg-amber-950/20 border border-amber-800/80 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+          tagRr.className = 'text-[9px] px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/60 font-semibold uppercase whitespace-nowrap';
+          rrValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-amber-300 whitespace-nowrap';
         } else if (rrRegime === 'COMPLACENT') {
-          if (cardRr) cardRr.className = 'relative group bg-cyan-950/15 border border-cyan-800/60 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
-          tagRr.className = 'text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-800/60 font-semibold uppercase';
-          rrValEl.className = 'text-xl font-bold font-mono tracking-tight text-cyan-300';
+          if (cardRr) cardRr.className = 'relative group bg-cyan-950/15 border border-cyan-800/60 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+          tagRr.className = 'text-[9px] px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-800/60 font-semibold uppercase whitespace-nowrap';
+          rrValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-cyan-300 whitespace-nowrap';
         } else {
-          if (cardRr) cardRr.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
-          tagRr.className = 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase';
-          rrValEl.className = 'text-xl font-bold font-mono tracking-tight text-emerald-400';
+          if (cardRr) cardRr.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+          tagRr.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase whitespace-nowrap';
+          rrValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-emerald-400 whitespace-nowrap';
         }
       } else {
-        rrValEl.innerHTML = '-.-- <span class="text-xs font-normal text-slate-400">(--.-pt)</span>';
+        rrValEl.innerHTML = '-.-- <span class="text-[11px] font-normal text-slate-400">(--.-pt)</span>';
         tagRr.textContent = '---';
-        tagRr.className = 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase font-semibold';
+        tagRr.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase font-semibold whitespace-nowrap';
         if (cardRr) {
-          cardRr.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+          cardRr.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
           cardRr.removeAttribute('title');
         }
-        if (subRr) subRr.textContent = 'Put +-- · Call +-- · BF +--';
+        if (subRr) subRr.textContent = 'P:+-- · C:+-- · BF:+--';
       }
     }
   }
@@ -7945,7 +8543,7 @@ function updateUI(data) {
   const matRr4m = document.getElementById('lbl-rr4m-mat');
   const subRr4m = document.getElementById('lbl-rr4m-sub');
 
-  if (lblRr4m) lblRr4m.textContent = "SPX 4M Skew (RR)";
+  if (lblRr4m) lblRr4m.textContent = "4M Skew (RR)";
 
   if (matRr4m) {
     const expStr = (rr4mData && rr4mData.expiration) ? fmtMaturity(rr4mData.expiration, rr4mData.dte) : (rr4mData && rr4mData.dte ? `~${rr4mData.dte}d` : `~120d`);
@@ -7959,7 +8557,7 @@ function updateUI(data) {
         crStr = ` · ${isCredit ? '+' : ''}${fmtNum(crVal, 1)}pt ${isCredit ? 'CR' : 'DB'}`;
       }
     }
-    matRr4m.textContent = `Exp: ${expStr}${crStr}`;
+    matRr4m.textContent = `${expStr}${crStr}`;
   }
 
   if (rr4mValEl && tagRr4m) {
@@ -7977,7 +8575,15 @@ function updateUI(data) {
       } else {
         rr4mValEl.textContent = '--.-- pts';
       }
-      tagRr4m.textContent = rr4mData.badge || rr4mData.regime || '---';
+      const raw4mBadge = rr4mData.badge || rr4mData.regime || '---';
+      const compact4mMap = {
+        'EXTREME SKEW': 'EXTREME',
+        'ELEVATED SKEW': 'ELEVATED',
+        'COMPLACENT SKEW': 'COMPLACENT',
+        'NORMAL SKEW': 'NORMAL',
+      };
+      tagRr4m.textContent = compact4mMap[raw4mBadge] || raw4mBadge;
+      tagRr4m.title = raw4mBadge;
 
       // Subtitle: Strike Selection, Volatilities & Ratio
       if (rr4mData.call_strike && rr4mData.put_strike) {
@@ -8146,28 +8752,28 @@ function updateUI(data) {
 
       // Card styling: preserving relative group cursor-pointer select-none
       if (isExtreme) {
-        if (cardRr4m) cardRr4m.className = 'relative group bg-purple-950/40 border border-purple-500 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
-        tagRr4m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-purple-900 text-purple-200 border border-purple-500 font-bold uppercase animate-pulse';
-        rr4mValEl.className = 'text-xl font-bold font-mono tracking-tight text-purple-300';
+        if (cardRr4m) cardRr4m.className = 'relative group bg-purple-950/40 border border-purple-500 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+        tagRr4m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-purple-900 text-purple-200 border border-purple-500 font-bold uppercase animate-pulse whitespace-nowrap';
+        rr4mValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-purple-300 whitespace-nowrap';
       } else if (isElevated) {
-        if (cardRr4m) cardRr4m.className = 'relative group bg-emerald-950/30 border border-emerald-600 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
-        tagRr4m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-emerald-900/90 text-emerald-200 border border-emerald-500 font-bold uppercase';
-        rr4mValEl.className = 'text-xl font-bold font-mono tracking-tight text-emerald-300';
+        if (cardRr4m) cardRr4m.className = 'relative group bg-emerald-950/30 border border-emerald-600 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+        tagRr4m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-emerald-900/90 text-emerald-200 border border-emerald-500 font-bold uppercase whitespace-nowrap';
+        rr4mValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-emerald-300 whitespace-nowrap';
       } else if (isComplacent) {
-        if (cardRr4m) cardRr4m.className = 'relative group bg-cyan-950/20 border border-cyan-800/80 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
-        tagRr4m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-800/60 font-semibold uppercase';
-        rr4mValEl.className = 'text-xl font-bold font-mono tracking-tight text-cyan-300';
+        if (cardRr4m) cardRr4m.className = 'relative group bg-cyan-950/20 border border-cyan-800/80 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+        tagRr4m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-800/60 font-semibold uppercase whitespace-nowrap';
+        rr4mValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-cyan-300 whitespace-nowrap';
       } else {
-        if (cardRr4m) cardRr4m.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
-        tagRr4m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase';
-        rr4mValEl.className = 'text-xl font-bold font-mono tracking-tight text-slate-300';
+        if (cardRr4m) cardRr4m.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+        tagRr4m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase whitespace-nowrap';
+        rr4mValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-slate-300 whitespace-nowrap';
       }
     } else {
       rr4mValEl.textContent = '--.-- pts';
       tagRr4m.textContent = '---';
-      tagRr4m.className = 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase font-semibold';
+      tagRr4m.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase font-semibold whitespace-nowrap';
       if (cardRr4m) {
-        cardRr4m.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
+        cardRr4m.className = 'relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
         cardRr4m.removeAttribute('title');
       }
       if (subRr4m) subRr4m.textContent = '10%C vs 15%P (4M)';
@@ -8196,6 +8802,24 @@ function updateUI(data) {
       deltaEl.className = "font-mono text-emerald-400";
       deltaPctEl.className = "font-mono text-emerald-400";
     }
+  } else if (tsChartMode === 'vvix') {
+    const vvData = data.vvix || {};
+    const d1Vv = cachedTs['1D'];
+    const vvList = (d1Vv && Array.isArray(d1Vv.vvix)) ? d1Vv.vvix.filter(v => typeof v === 'number' && !isNaN(v)) : [];
+    const vvLow = (typeof vvData.intraday_low === 'number' && vvData.intraday_low > 0) ? vvData.intraday_low : (vvList.length ? Math.min(...vvList) : null);
+    const vvHigh = (typeof vvData.intraday_high === 'number' && vvData.intraday_high > 0) ? vvData.intraday_high : (vvList.length ? Math.max(...vvList) : null);
+    document.getElementById('ts-day-low').textContent = (vvLow !== null) ? fmtNum(vvLow, 2) : '---.--';
+    document.getElementById('ts-day-high').textContent = (vvHigh !== null) ? fmtNum(vvHigh, 2) : '---.--';
+    const deltaEl = document.getElementById('ts-day-delta');
+    const deltaPctEl = document.getElementById('ts-day-deltapct');
+    const vvChg = (typeof vvData.pt_change === 'number') ? vvData.pt_change : 0.0;
+    const vvBase = (typeof vvData.current === 'number' && vvData.current > 0) ? (vvData.current - vvChg) : 0.0;
+    const vvChgPct = (vvBase > 0) ? (vvChg / vvBase * 100.0) : 0.0;
+    deltaEl.textContent = `${fmtPts(vvChg)} pts`;
+    deltaPctEl.textContent = fmtPct(vvChgPct);
+    const vvTone = vvChg >= 0 ? "font-mono text-red-400" : "font-mono text-emerald-400";
+    deltaEl.className = vvTone;
+    deltaPctEl.className = vvTone;
   } else if (ts && ts.intraday) {
     document.getElementById('ts-day-low').textContent = fmtNum(ts.intraday.low, 4);
     document.getElementById('ts-day-high').textContent = fmtNum(ts.intraday.high, 4);
@@ -8273,7 +8897,16 @@ function updateUI(data) {
     }
   }
 
-  document.getElementById('chart-ratio-tag').textContent = isNdx && techVol ? `Spread: ${fmtPts(techVol.spread)} pts` : `Ratio: ${fmtNum(ts.ratio, 4)}`;
+  if (isNdx && techVol) {
+    document.getElementById('chart-ratio-tag').textContent = `Spread: ${fmtPts(techVol.spread)} pts`;
+  } else if (tsChartMode === 'vvix') {
+    const vv = data.vvix || {};
+    const vvCur = (typeof vv.current === 'number' && vv.current > 0) ? fmtNum(vv.current, 2) : '---.--';
+    const vvRat = (typeof vv.vvix_vix_ratio === 'number') ? ` (${fmtNum(vv.vvix_vix_ratio, 2)}x)` : '';
+    document.getElementById('chart-ratio-tag').textContent = `VVIX: ${vvCur}${vvRat}`;
+  } else {
+    document.getElementById('chart-ratio-tag').textContent = `Ratio: ${fmtNum(ts.ratio, 4)}`;
+  }
 
   // If this is a historical replay dataset, charts were already fully plotted by render functions
   if (data.is_historical) {
@@ -8546,9 +9179,19 @@ function updateUI(data) {
       } else {
         let d1 = cachedTs['1D'];
         if (!d1 || !d1.times) {
-          cachedTs['1D'] = { times: [], vix: [], vix3m: [], ratio: [] };
+          cachedTs['1D'] = { times: [], vix: [], vix3m: [], ratio: [], vix9d: [], ratio_9d_30d: [], vvix: [], vvix_vix_ratio: [] };
           d1 = cachedTs['1D'];
         }
+        if (!Array.isArray(d1.vix9d)) d1.vix9d = new Array(d1.times.length).fill(null);
+        if (!Array.isArray(d1.ratio_9d_30d)) d1.ratio_9d_30d = new Array(d1.times.length).fill(null);
+        if (!Array.isArray(d1.vvix)) d1.vvix = new Array(d1.times.length).fill(null);
+        if (!Array.isArray(d1.vvix_vix_ratio)) d1.vvix_vix_ratio = new Array(d1.times.length).fill(null);
+
+        const v9Live = (data.vix9d && typeof data.vix9d.current === 'number' && data.vix9d.current > 0) ? data.vix9d.current : null;
+        const r9Live = (data.vix9d && typeof data.vix9d.ratio_9d_30d === 'number') ? data.vix9d.ratio_9d_30d : null;
+        const vvLive = (data.vvix && typeof data.vvix.current === 'number' && data.vvix.current > 0) ? data.vvix.current : null;
+        const vvRatLive = (data.vvix && typeof data.vvix.vvix_vix_ratio === 'number') ? data.vvix.vvix_vix_ratio : null;
+
         if (d1.times.length > 0) {
           const lastT = d1.times[d1.times.length - 1];
           const lastDate = lastT.slice(0, 10);
@@ -8557,11 +9200,19 @@ function updateUI(data) {
               d1.vix[d1.vix.length - 1] = mkt.vix.current;
               d1.vix3m[d1.vix3m.length - 1] = mkt.vix3m.current;
               d1.ratio[d1.ratio.length - 1] = ts.ratio;
+              d1.vix9d[d1.vix9d.length - 1] = v9Live;
+              d1.ratio_9d_30d[d1.ratio_9d_30d.length - 1] = r9Live;
+              d1.vvix[d1.vvix.length - 1] = vvLive;
+              d1.vvix_vix_ratio[d1.vvix_vix_ratio.length - 1] = vvRatLive;
             } else {
               d1.times.push(liveDt);
               d1.vix.push(mkt.vix.current);
               d1.vix3m.push(mkt.vix3m.current);
               d1.ratio.push(ts.ratio);
+              d1.vix9d.push(v9Live);
+              d1.ratio_9d_30d.push(r9Live);
+              d1.vvix.push(vvLive);
+              d1.vvix_vix_ratio.push(vvRatLive);
             }
           } else {
             // New date session: reset 1D to today
@@ -8569,31 +9220,77 @@ function updateUI(data) {
             d1.vix = [mkt.vix.current];
             d1.vix3m = [mkt.vix3m.current];
             d1.ratio = [ts.ratio];
+            d1.vix9d = [v9Live];
+            d1.ratio_9d_30d = [r9Live];
+            d1.vvix = [vvLive];
+            d1.vvix_vix_ratio = [vvRatLive];
           }
         } else {
           d1.times.push(liveDt);
           d1.vix.push(mkt.vix.current);
           d1.vix3m.push(mkt.vix3m.current);
           d1.ratio.push(ts.ratio);
+          d1.vix9d.push(v9Live);
+          d1.ratio_9d_30d.push(r9Live);
+          d1.vvix.push(vvLive);
+          d1.vvix_vix_ratio.push(vvRatLive);
         }
-        const tsSig = `SPX|${liveDt.slice(0, 16)}|${mkt.vix.current}|${mkt.vix3m.current}|${ts.ratio}|${d1.times.length}`;
-        const tsMinuteChanged = lastTsRestyleSig.split('|')[1] !== liveDt.slice(0, 16);
+        const tsSig = `SPX|${tsChartMode}|${showVix9dOnChart ? 1 : 0}|${liveDt.slice(0, 16)}|${mkt.vix.current}|${mkt.vix3m.current}|${ts.ratio}|${v9Live}|${vvLive}|${d1.times.length}`;
+        const tsMinuteChanged = lastTsRestyleSig.split('|')[3] !== liveDt.slice(0, 16);
         if (isTabHidden) {
           pendingVisibleChartSync = true;
         } else if (tsSig !== lastTsRestyleSig && (tsMinuteChanged || (nowMs - lastTsRestyleAt) >= LIVE_LIGHT_CHART_INTERVAL_MS)) {
           lastTsRestyleSig = tsSig;
           lastTsRestyleAt = nowMs;
-          Plotly.restyle('term-structure-chart', {
-            x: [d1.times, d1.times, d1.times],
-            y: [d1.vix, d1.vix3m, d1.ratio]
-          }, [0, 1, 2]);
-          Plotly.restyle('term-structure-chart', {
-            customdata: [buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio)]
-          }, [0]);
-          if (d1.times.length > 0) {
-            Plotly.restyle('term-structure-chart', {
-              x: [[d1.times[0], liveDt], [d1.times[0], liveDt]]
-            }, [3, 4]);
+          if (tsChartMode === 'vvix') {
+            if (lastTsChartSig !== 'vvix') {
+              renderTermStructureChart('1D');
+            } else {
+              Plotly.restyle('term-structure-chart', {
+                x: [d1.times, d1.times, d1.times],
+                y: [d1.vvix, d1.vix, d1.vvix_vix_ratio]
+              }, [0, 1, 2]);
+              Plotly.restyle('term-structure-chart', {
+                customdata: [buildVvixCustomdata(d1.times, d1.vvix, d1.vix, d1.vvix_vix_ratio)]
+              }, [0]);
+              if (d1.times.length > 0) {
+                Plotly.restyle('term-structure-chart', {
+                  x: [[d1.times[0], liveDt], [d1.times[0], liveDt], [d1.times[0], liveDt]]
+                }, [3, 4, 5]);
+              }
+            }
+          } else {
+            const hasV9 = Array.isArray(d1.vix9d) && d1.vix9d.some(v => typeof v === 'number' && !isNaN(v));
+            const wantSig = (showVix9dOnChart && hasV9) ? 'ts|v9' : 'ts|base';
+            if (lastTsChartSig !== wantSig) {
+              renderTermStructureChart('1D');
+            } else if (wantSig === 'ts|v9') {
+              Plotly.restyle('term-structure-chart', {
+                x: [d1.times, d1.times, d1.times, d1.times, d1.times],
+                y: [d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d]
+              }, [0, 1, 2, 5, 6]);
+              Plotly.restyle('term-structure-chart', {
+                customdata: [buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d)]
+              }, [0]);
+              if (d1.times.length > 0) {
+                Plotly.restyle('term-structure-chart', {
+                  x: [[d1.times[0], liveDt], [d1.times[0], liveDt]]
+                }, [3, 4]);
+              }
+            } else {
+              Plotly.restyle('term-structure-chart', {
+                x: [d1.times, d1.times, d1.times],
+                y: [d1.vix, d1.vix3m, d1.ratio]
+              }, [0, 1, 2]);
+              Plotly.restyle('term-structure-chart', {
+                customdata: [buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d)]
+              }, [0]);
+              if (d1.times.length > 0) {
+                Plotly.restyle('term-structure-chart', {
+                  x: [[d1.times[0], liveDt], [d1.times[0], liveDt]]
+                }, [3, 4]);
+              }
+            }
           }
         }
       }
@@ -8863,6 +9560,13 @@ async function bootstrapData() {
     if (data.ndx && data.ndx.model && data.ndx.model.threshold_pts) {
       currentNdxThreshold = data.ndx.model.threshold_pts;
     }
+    if (data.model && data.model.overvix_cal_mode) {
+      currentOvCalMode = data.model.overvix_cal_mode;
+    } else if (data.overvix && data.overvix.cal_mode) {
+      currentOvCalMode = data.overvix.cal_mode;
+    }
+    const selOvCalModeBoot = document.getElementById('select-ov-cal-mode');
+    if (selOvCalModeBoot) selOvCalModeBoot.value = currentOvCalMode;
     currentThreshold = (currentAssetPair === 'NDX') ? currentNdxThreshold : currentSpxThreshold;
 
     const dispThreshEl = document.getElementById('disp-thresh-pts');
@@ -8911,7 +9615,11 @@ async function bootstrapData() {
         times: data.term_structure.history_1y.dates || data.term_structure.history_1y.times || [],
         vix: data.term_structure.history_1y.vix || [],
         vix3m: data.term_structure.history_1y.vix3m || [],
-        ratio: data.term_structure.history_1y.ratio || []
+        ratio: data.term_structure.history_1y.ratio || [],
+        vix9d: data.term_structure.history_1y.vix9d || [],
+        ratio_9d_30d: data.term_structure.history_1y.ratio_9d_30d || [],
+        vvix: data.term_structure.history_1y.vvix || [],
+        vvix_vix_ratio: data.term_structure.history_1y.vvix_vix_ratio || []
       };
     }
 
@@ -8931,6 +9639,7 @@ async function bootstrapData() {
       cachedCorrNdx.metrics = data.ndx.correlation.metrics;
     }
 
+    syncTsHeaderUI();
     updateGthToggleUI(data);
     renderOvervixChart(data);
     renderTermStructureChart(currentTimeframe);
@@ -9274,6 +9983,13 @@ async function loadHistoricalSession(dateStr) {
     if (data.ndx && data.ndx.model && data.ndx.model.threshold_pts) {
       currentNdxThreshold = data.ndx.model.threshold_pts;
     }
+    if (data.model && data.model.overvix_cal_mode) {
+      currentOvCalMode = data.model.overvix_cal_mode;
+    } else if (data.overvix && data.overvix.cal_mode) {
+      currentOvCalMode = data.overvix.cal_mode;
+    }
+    const selOvCalModeBoot = document.getElementById('select-ov-cal-mode');
+    if (selOvCalModeBoot) selOvCalModeBoot.value = currentOvCalMode;
     currentThreshold = (currentAssetPair === 'NDX') ? currentNdxThreshold : currentSpxThreshold;
 
     renderOvervixChart(data);
@@ -9368,8 +10084,9 @@ function setupRiskReversalPopovers() {
   const popover4m = document.getElementById('popover-rr4m');
   const popoverTs = document.getElementById('popover-vix-futures');
   const popoverFv = document.getElementById('popover-fair-vix');
+  const popoverOv = document.getElementById('popover-overvix-shield');
 
-  const allPopovers = [popover25, popover4m, popoverTs, popoverFv];
+  const allPopovers = [popover25, popover4m, popoverTs, popoverFv, popoverOv];
 
   const attachPopoverHandler = (cardId, popoverId, closeBtnId) => {
     const card = document.getElementById(cardId);
@@ -9380,6 +10097,10 @@ function setupRiskReversalPopovers() {
 
     card.addEventListener('click', (e) => {
       if (popoverId === 'popover-vix-futures' && currentAssetPair === 'NDX') {
+        popover.classList.add('hidden');
+        return;
+      }
+      if (popoverId === 'popover-overvix-shield' && currentAssetPair === 'NDX') {
         popover.classList.add('hidden');
         return;
       }
@@ -9424,12 +10145,61 @@ function setupRiskReversalPopovers() {
   attachPopoverHandler('card-rr4m', 'popover-rr4m', 'btn-close-rr4m-popover');
   attachPopoverHandler('card-term-structure', 'popover-vix-futures', 'btn-close-futures-popover');
   attachPopoverHandler('card-vix-fair', 'popover-fair-vix', 'btn-close-fair-vix-popover');
+  attachPopoverHandler('card-overvix-residual', 'popover-overvix-shield', 'btn-close-ov-popover');
+
+  const btnToggleCalMode = document.getElementById('btn-toggle-ov-cal-mode');
+  if (btnToggleCalMode) {
+    btnToggleCalMode.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const nextMode = (currentOvCalMode === 'calendar_clean') ? 'raw' : 'calendar_clean';
+      try {
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ overvix_cal_mode: nextMode })
+        });
+        if (res.ok) {
+          currentOvCalMode = nextMode;
+          const sel = document.getElementById('select-ov-cal-mode');
+          if (sel) sel.value = nextMode;
+          if (currentViewMode === 'historical' && cachedHistoricalData && cachedHistoricalData.overvix) {
+            const ovh = cachedHistoricalData.overvix;
+            const rawVal = (typeof ovh.raw_residual_pts === 'number') ? ovh.raw_residual_pts : ovh.residual_pts;
+            const cleanVal = (typeof ovh.clean_residual_pts === 'number') ? ovh.clean_residual_pts : rawVal;
+            const chosenRes = (nextMode === 'calendar_clean') ? cleanVal : rawVal;
+            ovh.cal_mode = nextMode;
+            ovh.residual_pts = chosenRes;
+            ovh.is_overvixed = (chosenRes >= currentSpxThreshold);
+            ovh.status = ovh.is_overvixed ? 'OVERVIXED' : 'NORMAL';
+            updateUI(cachedHistoricalData);
+          } else {
+            const activePayload = lastLiveUpdatePayload || cachedBootstrap;
+            if (activePayload && activePayload.overvix) {
+              const ovp = activePayload.overvix;
+              const rawVal = (typeof ovp.raw_residual_pts === 'number') ? ovp.raw_residual_pts : ovp.residual_pts;
+              const cleanVal = (typeof ovp.clean_residual_pts === 'number') ? ovp.clean_residual_pts : rawVal;
+              const chosenRes = (nextMode === 'calendar_clean') ? cleanVal : rawVal;
+              ovp.cal_mode = nextMode;
+              ovp.residual_pts = chosenRes;
+              ovp.is_overvixed = (chosenRes >= currentSpxThreshold);
+              ovp.status = ovp.is_overvixed ? 'OVERVIXED' : 'NORMAL';
+              updateUI(activePayload);
+            }
+            bootstrapData();
+          }
+        }
+      } catch (err) {
+        console.warn('[Artifact Shield] Mode toggle failed:', err);
+      }
+    });
+  }
 
   document.addEventListener('click', (e) => {
     const card25 = document.getElementById('card-rr25');
     const card4m = document.getElementById('card-rr4m');
     const cardTs = document.getElementById('card-term-structure');
     const cardFv = document.getElementById('card-vix-fair');
+    const cardOv = document.getElementById('card-overvix-residual');
     if (popover25 && !popover25.classList.contains('hidden') && (!card25 || !card25.contains(e.target))) {
       popover25.classList.add('hidden');
     }
@@ -9441,6 +10211,9 @@ function setupRiskReversalPopovers() {
     }
     if (popoverFv && !popoverFv.classList.contains('hidden') && (!cardFv || !cardFv.contains(e.target))) {
       popoverFv.classList.add('hidden');
+    }
+    if (popoverOv && !popoverOv.classList.contains('hidden') && (!cardOv || !cardOv.contains(e.target))) {
+      popoverOv.classList.add('hidden');
     }
   });
 
@@ -9566,6 +10339,72 @@ function setupRiskReversalPopovers() {
   }
 }
 
+function setupTermStructureModeControls() {
+  const applyTsModeUpdate = () => {
+    syncTsHeaderUI();
+    lastTsRestyleSig = '';
+    renderTermStructureChart(currentTimeframe);
+    const activeData = (currentViewMode === 'historical' && cachedHistoricalData)
+      ? cachedHistoricalData
+      : (lastLiveUpdatePayload || cachedBootstrap);
+    if (activeData) {
+      updateUI(activeData);
+    }
+  };
+
+  const btnCurve = document.getElementById('btn-ts-mode-curve');
+  const btnVvix = document.getElementById('btn-ts-mode-vvix');
+  const btnToggle9d = document.getElementById('btn-toggle-vix9d');
+  const stripVix9d = document.getElementById('strip-vix9d-pill');
+  const stripVvix = document.getElementById('strip-vvix-pill');
+
+  if (btnCurve) {
+    btnCurve.addEventListener('click', () => {
+      if (currentAssetPair === 'NDX' || tsChartMode === 'ts') return;
+      tsChartMode = 'ts';
+      applyTsModeUpdate();
+    });
+  }
+  if (btnVvix) {
+    btnVvix.addEventListener('click', () => {
+      if (currentAssetPair === 'NDX' || tsChartMode === 'vvix') return;
+      tsChartMode = 'vvix';
+      applyTsModeUpdate();
+    });
+  }
+  if (btnToggle9d) {
+    btnToggle9d.addEventListener('click', () => {
+      if (currentAssetPair === 'NDX') return;
+      if (tsChartMode !== 'ts') {
+        tsChartMode = 'ts';
+        showVix9dOnChart = true;
+      } else {
+        showVix9dOnChart = !showVix9dOnChart;
+      }
+      applyTsModeUpdate();
+    });
+  }
+  if (stripVix9d) {
+    stripVix9d.addEventListener('click', () => {
+      if (currentAssetPair === 'NDX') return;
+      if (tsChartMode !== 'ts') {
+        tsChartMode = 'ts';
+        showVix9dOnChart = true;
+      } else {
+        showVix9dOnChart = !showVix9dOnChart;
+      }
+      applyTsModeUpdate();
+    });
+  }
+  if (stripVvix) {
+    stripVvix.addEventListener('click', () => {
+      if (currentAssetPair === 'NDX') return;
+      tsChartMode = (tsChartMode === 'vvix') ? 'ts' : 'vvix';
+      applyTsModeUpdate();
+    });
+  }
+}
+
 // Start Dashboard on load
 window.addEventListener('DOMContentLoaded', () => {
   setupTimeframeButtons();
@@ -9575,6 +10414,7 @@ window.addEventListener('DOMContentLoaded', () => {
   setupGthToggle();
   setupRiskReversalPopovers();
   setupOvervixModeTabs();
+  setupTermStructureModeControls();
   setupFairVixMonitorControls();
   initHistoricalControls();
   bootstrapData();

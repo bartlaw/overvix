@@ -237,35 +237,35 @@
   <main class="flex-1 max-w-[1720px] w-full mx-auto p-4 space-y-4">
     
     <!-- KPI METRIC CARDS -->
-    <div id="kpi-cards-grid" class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3">
+    <div id="kpi-cards-grid" class="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-2.5">
       
       <!-- Card 1: Primary Asset (SPX or NDX) -->
-      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm">
-        <div class="flex items-center justify-between">
-          <span id="lbl-kpi-asset" class="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">SPX 500</span>
-          <span id="tag-kpi-asset" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">Index</span>
+      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm">
+        <div class="flex items-center justify-between gap-1">
+          <span id="lbl-kpi-asset" class="text-[11px] font-semibold tracking-wider text-slate-400 uppercase truncate">SPX 500</span>
+          <span id="tag-kpi-asset" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0 whitespace-nowrap">Index</span>
         </div>
         <div class="mt-2">
-          <div id="kpi-spx-price" class="text-xl font-bold font-mono tracking-tight text-white">---.--</div>
+          <div id="kpi-spx-price" class="text-lg xl:text-xl font-bold font-mono tracking-tight text-white whitespace-nowrap">---.--</div>
           <div id="kpi-spx-pct" class="text-xs font-mono font-medium text-slate-400 mt-0.5">--.--%</div>
-          <div id="kpi-spx-sub" class="text-[10px] font-mono text-indigo-300/90 mt-0.5 hidden"></div>
+          <div id="kpi-spx-sub" class="text-[10px] font-mono text-indigo-300/90 mt-0.5 truncate hidden"></div>
         </div>
       </div>
 
       <!-- Card 2: Primary Vol (VIX or VXN) + Fair VIX Popover -->
-      <div id="card-vix-fair" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
-        <div class="flex items-center justify-between">
-          <span id="lbl-kpi-vol" class="text-[11px] font-semibold tracking-wider text-cyan-400 uppercase">VIX (30-Day)</span>
-          <div class="flex items-center space-x-1">
-            <span id="tag-kpi-vol" class="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/60 text-cyan-300 border border-cyan-800/50">Spot</span>
+      <div id="card-vix-fair" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
+        <div class="flex items-center justify-between gap-1">
+          <span id="lbl-kpi-vol" class="text-[11px] font-semibold tracking-wider text-cyan-400 uppercase truncate">VIX (30D)</span>
+          <div class="flex items-center space-x-1 shrink-0">
+            <span id="tag-kpi-vol" class="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/60 text-cyan-300 border border-cyan-800/50 whitespace-nowrap">Spot</span>
             <span id="btn-fair-vix-info" class="text-[11px] text-slate-400 hover:text-amber-400 transition cursor-pointer" title="View Combined Fair VIX Model (PDV-4 &amp; 252D EWM Quad)">ⓘ</span>
           </div>
         </div>
         <div class="mt-2">
-          <div id="kpi-vix-price" class="text-xl font-bold font-mono tracking-tight text-cyan-300">--.--</div>
+          <div id="kpi-vix-price" class="text-lg xl:text-xl font-bold font-mono tracking-tight text-cyan-300 whitespace-nowrap">--.--</div>
           <div id="kpi-vix-pt" class="text-xs font-mono font-medium text-slate-400 mt-0.5">--.-- pts</div>
           <div id="kpi-vix-fair-line" class="text-[10px] font-mono text-amber-300/90 mt-0.5 truncate">Fair: --.-- (--.-)</div>
-          <div id="kpi-vix-sub" class="text-[10px] font-mono text-slate-400 mt-0.5 hidden"></div>
+          <div id="kpi-vix-sub" class="text-[10px] font-mono text-slate-400 mt-0.5 truncate hidden"></div>
         </div>
 
         <!-- Floating Popover Card for Combined Fair VIX Valuation -->
@@ -350,54 +350,139 @@
       </div>
 
       <!-- Card 3: Overvix / Over-VXN Residual Card -->
-      <div id="card-overvix-residual" class="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition">
-        <div class="flex items-center justify-between">
-          <span id="lbl-kpi-residual" class="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">Overvix Residual</span>
-          <span id="kpi-overvix-status" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase">NORMAL</span>
+      <div id="card-overvix-residual" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
+        <div>
+          <div class="flex items-center justify-between gap-1">
+            <span id="lbl-kpi-residual" class="text-[11px] font-semibold tracking-wider text-slate-400 uppercase truncate">Overvix Residual</span>
+            <span id="btn-ov-info" class="text-[11px] text-slate-400 hover:text-cyan-400 transition cursor-pointer shrink-0" title="Calendar Artifact Shield & VX30 Futures Confirmation">ⓘ</span>
+          </div>
+          <div class="flex items-center gap-1 flex-wrap mt-1">
+            <span id="kpi-overvix-status" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold uppercase whitespace-nowrap">NORMAL</span>
+            <span id="tag-ov-confirm" class="hidden text-[9px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider whitespace-nowrap"></span>
+          </div>
         </div>
         <div class="mt-2">
-          <div id="kpi-residual-pts" class="text-xl font-bold font-mono tracking-tight text-cyan-400">--.-- pts</div>
+          <div id="kpi-residual-pts" class="text-lg xl:text-xl font-bold font-mono tracking-tight text-cyan-400 whitespace-nowrap">--.-- pts</div>
           <div class="text-[10px] font-mono text-slate-400 mt-0.5 flex items-center justify-between">
-            <span><span id="lbl-kpi-expected">Exp &Delta;</span>: <span id="kpi-expected-vix" class="text-slate-300 font-semibold">--.-- pts</span></span>
+            <span class="truncate"><span id="lbl-kpi-expected">Exp &Delta;</span>: <span id="kpi-expected-vix" class="text-slate-300 font-semibold">--.-- pts</span></span>
             <span id="disp-thresh-pts" class="hidden">2.0</span>
+          </div>
+          <div id="lbl-ov-artifact-sub" class="text-[9px] font-mono text-slate-400 mt-0.5 truncate">Cal +0.00 &middot; VX30 --</div>
+        </div>
+
+        <!-- Floating Popover: Overvix Calendar Artifact Shield & Futures Confirmation -->
+        <div id="popover-overvix-shield" class="hidden absolute top-full left-0 mt-2 z-50 w-88 sm:w-96 bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition cursor-default">
+          <div class="flex items-center justify-between border-b border-slate-800 pb-1.5">
+            <div>
+              <div class="text-xs font-bold text-white flex items-center space-x-1">
+                <span>🛡️</span>
+                <span>Overvix Artifact Shield</span>
+              </div>
+              <div class="text-[10px] text-slate-400 font-medium">Calendar Drift Filter &amp; Futures Confirmation</div>
+            </div>
+            <div class="flex items-center space-x-1.5">
+              <span id="pop-ov-session-tag" class="text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700">NORMAL</span>
+              <button id="btn-close-ov-popover" class="text-slate-400 hover:text-white text-xs px-1 py-0.5 rounded hover:bg-slate-800 transition" title="Close">✕</button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-2 bg-slate-950/70 rounded-lg p-2 border border-slate-800/80 text-center">
+            <div>
+              <div class="text-[9px] text-slate-400 uppercase font-semibold">Raw Residual</div>
+              <div id="pop-ov-raw" class="text-xs font-bold font-mono text-cyan-300">--.-- pts</div>
+            </div>
+            <div>
+              <div class="text-[9px] text-slate-400 uppercase font-semibold">Calendar Drift</div>
+              <div id="pop-ov-cal" class="text-xs font-bold font-mono text-amber-300">--.-- pts</div>
+            </div>
+            <div>
+              <div class="text-[9px] text-slate-400 uppercase font-semibold">Clean Residual</div>
+              <div id="pop-ov-clean" class="text-xs font-bold font-mono text-emerald-300">--.-- pts</div>
+            </div>
+          </div>
+
+          <div class="bg-slate-950/70 rounded-lg p-2 border border-slate-800/80 space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="text-[10px] font-semibold text-slate-400 uppercase">Overnight vs. Intraday Split</span>
+              <span id="pop-ov-split-badge" class="text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700">BALANCED</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2 text-center bg-slate-900/60 rounded p-1.5 border border-slate-800/60">
+              <div>
+                <div class="text-[9px] text-slate-400 uppercase font-semibold">Overnight (Close &rarr; 09:30)</div>
+                <div id="pop-ov-gap-res" class="text-xs font-bold font-mono text-white">--.-- pts</div>
+                <div id="pop-ov-gap-detail" class="text-[9px] font-mono text-slate-400">SPX --% &middot; VIX --</div>
+              </div>
+              <div>
+                <div class="text-[9px] text-slate-400 uppercase font-semibold">Intraday (09:30 &rarr; Now)</div>
+                <div id="pop-ov-intra-res" class="text-xs font-bold font-mono text-white">--.-- pts</div>
+                <div id="pop-ov-intra-detail" class="text-[9px] font-mono text-slate-400">SPX --% &middot; VIX --</div>
+              </div>
+            </div>
+            <div id="pop-ov-split-desc" class="text-[10px] text-slate-400 leading-tight font-sans">
+              Evaluating overnight gap vs. intraday residual...
+            </div>
+          </div>
+
+          <div class="bg-slate-950/70 rounded-lg p-2 border border-slate-800/80 space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="text-[10px] font-semibold text-slate-400 uppercase">Futures Confirmation (<span id="pop-ov-conf-source">VX30</span>)</span>
+              <span id="pop-ov-conf-badge" class="text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700">ALIGNED</span>
+            </div>
+            <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] font-mono">
+              <div class="flex justify-between"><span class="text-slate-400">Spot VIX &Delta;:</span><span id="pop-ov-vix-chg" class="text-white font-semibold">--</span></div>
+              <div class="flex justify-between"><span class="text-slate-400">Fut / 3M &Delta;:</span><span id="pop-ov-fut-chg" class="text-white font-semibold">--</span></div>
+              <div class="flex justify-between"><span class="text-slate-400">Fut-Implied Res:</span><span id="pop-ov-fut-res" class="text-cyan-300 font-semibold">--</span></div>
+              <div class="flex justify-between"><span class="text-slate-400">Spot&minus;Fut Div:</span><span id="pop-ov-div" class="text-amber-300 font-semibold">--</span></div>
+            </div>
+            <div id="pop-ov-desc" class="text-[10px] text-slate-400 leading-relaxed font-sans pt-1 border-t border-slate-800/70">
+              Evaluating Spot VIX vs. VX30 futures alignment...
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between text-[10px] bg-slate-950/60 px-2 py-1.5 rounded border border-slate-800/60">
+            <div class="font-mono text-slate-400 space-x-2">
+              <span id="pop-ov-ndays">30D Trd: -- &rarr; --</span>
+              <span id="pop-ov-lambda">&lambda;=--</span>
+            </div>
+            <button type="button" id="btn-toggle-ov-cal-mode" class="px-2 py-0.5 rounded font-semibold bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 transition cursor-pointer">
+              Alerts: Raw
+            </button>
           </div>
         </div>
       </div>
 
       <!-- Card 4: Structure / Secondary Vol (VIX3M or VXN - VIX Tech Spread) -->
-      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm">
-        <div class="flex items-center justify-between">
-          <span id="lbl-kpi-sec-vol" class="text-[11px] font-semibold tracking-wider text-amber-400 uppercase">VIX3M (90-Day)</span>
-          <span id="tag-kpi-sec-vol" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/50">3M</span>
+      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm">
+        <div class="flex items-center justify-between gap-1">
+          <span id="lbl-kpi-sec-vol" class="text-[11px] font-semibold tracking-wider text-amber-400 uppercase truncate">VIX3M (90D)</span>
+          <span id="tag-kpi-sec-vol" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/50 shrink-0 whitespace-nowrap">3M</span>
         </div>
         <div class="mt-2">
-          <div id="kpi-vix3m-price" class="text-xl font-bold font-mono tracking-tight text-amber-300">--.--</div>
+          <div id="kpi-vix3m-price" class="text-lg xl:text-xl font-bold font-mono tracking-tight text-amber-300 whitespace-nowrap">--.--</div>
           <div id="kpi-vix3m-pt" class="text-xs font-mono font-medium text-slate-400 mt-0.5">--.-- pts</div>
         </div>
       </div>
 
       <!-- Card 5: Ratio / Premium (VIX/VIX3M or VXN/VIX) & VIX Futures Term Structure -->
-      <div id="card-term-structure" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
-        <div class="flex items-start justify-between">
-          <span id="lbl-kpi-ratio" class="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">VIX / VIX3M</span>
-          <div class="flex flex-col items-end space-y-1">
-            <div class="flex items-center space-x-1.5">
-              <span id="kpi-ratio-badge" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase font-semibold">---</span>
-              <span id="btn-ts-info" class="text-[11px] text-slate-400 hover:text-amber-400 transition cursor-pointer" title="View Full VIX Futures Term Structure">ⓘ</span>
-            </div>
-            <span id="tag-futures-regime" class="text-[9px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700">FUT: ---</span>
+      <div id="card-term-structure" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
+        <div>
+          <div class="flex items-center justify-between gap-1">
+            <span id="lbl-kpi-ratio" class="text-[11px] font-semibold tracking-wider text-slate-400 uppercase truncate">VIX / VIX3M</span>
+            <span id="btn-ts-info" class="text-[11px] text-slate-400 hover:text-amber-400 transition cursor-pointer shrink-0" title="View Full VIX Futures Term Structure">ⓘ</span>
+          </div>
+          <div class="flex items-center gap-1 flex-wrap mt-1">
+            <span id="kpi-ratio-badge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase font-semibold whitespace-nowrap">---</span>
+            <span id="tag-futures-regime" class="text-[9px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider bg-slate-800 text-slate-300 border border-slate-700 whitespace-nowrap">FUT: ---</span>
           </div>
         </div>
         <div class="mt-2">
-          <div id="kpi-ratio-val" class="text-xl font-bold font-mono tracking-tight text-white">-.----</div>
-          <div class="flex items-center justify-between mt-1 text-[10px]">
-            <span id="lbl-kpi-ratio-sub" class="text-slate-400">Inversion @ &ge; 1.00</span>
-            <span id="lbl-futures-spreads" class="font-mono text-slate-400">M1/M2: -.--%</span>
-          </div>
+          <div id="kpi-ratio-val" class="text-lg xl:text-xl font-bold font-mono tracking-tight text-white whitespace-nowrap">-.----</div>
+          <div id="lbl-kpi-ratio-sub" class="text-[10px] text-slate-400 mt-0.5 truncate">Inversion @ &ge; 1.00</div>
+          <div id="lbl-futures-spreads" class="text-[10px] font-mono text-slate-400 mt-0.5 truncate">M1/M2: -.--%</div>
         </div>
 
         <!-- Floating Popover Card for VIX Futures Term Structure -->
-        <div id="popover-vix-futures" class="hidden absolute top-full left-0 md:left-auto md:right-0 mt-2 z-50 w-88 sm:w-96 md:w-[440px] bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition">
+        <div id="popover-vix-futures" class="hidden absolute top-full left-0 md:left-auto md:right-0 mt-2 z-50 w-88 sm:w-96 md:w-[490px] bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition">
           <!-- Popover Header -->
           <div class="flex items-center justify-between border-b border-slate-800 pb-1.5">
             <div>
@@ -416,7 +501,12 @@
           </div>
 
           <!-- Key Spreads Summary Grid -->
-          <div class="grid grid-cols-3 gap-2 bg-slate-950/70 rounded-lg p-2 border border-slate-800/80 text-center">
+          <div class="grid grid-cols-4 gap-2 bg-slate-950/70 rounded-lg p-2 border border-slate-800/80 text-center">
+            <div>
+              <div class="text-[9px] text-slate-400 uppercase font-semibold">VX30 (30D)</div>
+              <div id="pop-futures-vx30" class="text-xs font-bold font-mono text-cyan-300">--.--</div>
+              <div id="pop-futures-vx30-chg" class="text-[9px] font-mono text-slate-400">-.-- pts</div>
+            </div>
             <div>
               <div class="text-[9px] text-slate-400 uppercase font-semibold">Front M1/M2</div>
               <div id="pop-futures-m1m2" class="text-xs font-bold font-mono text-white">-.--%</div>
@@ -447,6 +537,7 @@
                   <span class="inline-block w-2.5 h-0.5 border-t border-dashed border-emerald-400"></span>
                   <span id="pop-curve-spot-lbl">Spot VIX</span>
                 </span>
+                <span id="pop-futures-vix9d-tag" class="hidden text-[9px] font-mono px-1.5 py-0.5 rounded bg-pink-950/70 text-pink-300 border border-pink-700/60" title="VIX9D 9-Day Short-End Volatility">9D: --.--</span>
               </div>
             </div>
             <div id="pop-futures-curve-chart" class="w-full h-36"></div>
@@ -465,6 +556,7 @@
                     <th class="py-1 px-1">Month</th>
                     <th class="py-1 px-1">Expiry</th>
                     <th class="py-1 px-1 text-right">Price</th>
+                    <th class="py-1 px-1 text-right">&Delta; Day</th>
                     <th class="py-1 px-1 text-right">Spread</th>
                     <th class="py-1 px-1.5 text-right">% Contango</th>
                   </tr>
@@ -484,30 +576,32 @@
       </div>
 
       <!-- Card 6: COR1M (1-Month Implied Correlation) -->
-      <div id="card-cor1m" class="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition">
-        <div class="flex items-center justify-between">
-          <span class="text-[11px] font-semibold tracking-wider text-purple-400 uppercase">COR1M (1M)</span>
-          <span id="tag-cor1m-regime" class="text-[10px] px-1.5 py-0.5 rounded bg-purple-950/60 text-purple-300 border border-purple-800/50 uppercase font-semibold">---</span>
+      <div id="card-cor1m" class="bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition">
+        <div class="flex items-center justify-between gap-1">
+          <span class="text-[11px] font-semibold tracking-wider text-purple-400 uppercase truncate">COR1M (1M)</span>
+          <span id="tag-cor1m-regime" class="text-[9px] px-1.5 py-0.5 rounded bg-purple-950/60 text-purple-300 border border-purple-800/50 uppercase font-semibold shrink-0 whitespace-nowrap">---</span>
         </div>
         <div class="mt-2">
-          <div id="kpi-cor1m-val" class="text-xl font-bold font-mono tracking-tight text-purple-300">--.--</div>
-          <div id="lbl-cor1m-sub" class="text-[10px] text-slate-400 mt-0.5">Dispersion @ &lt; 8.0</div>
+          <div id="kpi-cor1m-val" class="text-lg xl:text-xl font-bold font-mono tracking-tight text-purple-300 whitespace-nowrap">--.--</div>
+          <div id="lbl-cor1m-sub" class="text-[10px] text-slate-400 mt-0.5 truncate">Dispersion @ &lt; 8.0</div>
         </div>
       </div>
 
       <!-- Card 7: SPX Constant-30D 25Δ Volatility Smile -->
-      <div id="card-rr25" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
-        <div class="flex items-center justify-between">
-          <span id="lbl-kpi-rr" class="text-[11px] font-semibold tracking-wider text-amber-400 uppercase">SPX 30D 25Δ Skew</span>
-          <div class="flex items-center space-x-1">
-            <span id="tag-rr-regime" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/50 uppercase font-semibold">---</span>
-            <span id="btn-rr25-info" class="text-[11px] text-slate-400 hover:text-amber-400 transition cursor-pointer">ⓘ</span>
+      <div id="card-rr25" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
+        <div>
+          <div class="flex items-center justify-between gap-1">
+            <span id="lbl-kpi-rr" class="text-[11px] font-semibold tracking-wider text-amber-400 uppercase truncate">30D 25Δ Skew</span>
+            <span id="btn-rr25-info" class="text-[11px] text-slate-400 hover:text-amber-400 transition cursor-pointer shrink-0">ⓘ</span>
+          </div>
+          <div class="flex items-center gap-1 mt-1">
+            <span id="tag-rr-regime" class="text-[9px] px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/50 uppercase font-semibold whitespace-nowrap">---</span>
           </div>
         </div>
         <div class="mt-2">
-          <div id="kpi-rr-val" class="text-xl font-bold font-mono tracking-tight text-amber-300">-.-- <span class="text-xs font-normal text-slate-400">(--.-pt)</span></div>
-          <div id="lbl-rr-mat" class="text-[10px] font-mono text-slate-300 mt-0.5">Const 30D (--d / --d)</div>
-          <div id="lbl-rr-sub" class="text-[10px] font-mono text-slate-300 mt-0.5 truncate">Put +-- · Call +-- · BF +--</div>
+          <div id="kpi-rr-val" class="text-lg xl:text-xl font-bold font-mono tracking-tight text-amber-300 whitespace-nowrap">-.-- <span class="text-[11px] font-normal text-slate-400">(--.-pt)</span></div>
+          <div id="lbl-rr-mat" class="text-[10px] font-mono text-slate-300 mt-0.5 truncate">30D (--d/--d)</div>
+          <div id="lbl-rr-sub" class="text-[10px] font-mono text-slate-300 mt-0.5 truncate">P:+-- · C:+-- · BF:+--</div>
         </div>
 
         <!-- Floating Popover Card for SPX Constant-30D 25Δ Smile -->
@@ -630,17 +724,19 @@
       </div>
 
       <!-- Card 8: 4M Wing Skew / OTM Risk Reversal (10% C vs 15% P) -->
-      <div id="card-rr4m" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
-        <div class="flex items-center justify-between">
-          <span id="lbl-kpi-rr4m" class="text-[11px] font-semibold tracking-wider text-amber-400 uppercase">4M Skew (RR)</span>
-          <div class="flex items-center space-x-1">
-            <span id="tag-rr4m-regime" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase font-semibold">---</span>
-            <span id="btn-rr4m-info" class="text-[11px] text-slate-400 hover:text-cyan-400 transition cursor-pointer">ⓘ</span>
+      <div id="card-rr4m" class="relative group bg-slate-900/90 border border-slate-800 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none">
+        <div>
+          <div class="flex items-center justify-between gap-1">
+            <span id="lbl-kpi-rr4m" class="text-[11px] font-semibold tracking-wider text-amber-400 uppercase truncate">4M Skew (RR)</span>
+            <span id="btn-rr4m-info" class="text-[11px] text-slate-400 hover:text-cyan-400 transition cursor-pointer shrink-0">ⓘ</span>
+          </div>
+          <div class="flex items-center gap-1 mt-1">
+            <span id="tag-rr4m-regime" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase font-semibold whitespace-nowrap">---</span>
           </div>
         </div>
         <div class="mt-2">
-          <div id="kpi-rr4m-val" class="text-xl font-bold font-mono tracking-tight text-slate-300">--.-- pts</div>
-          <div id="lbl-rr4m-mat" class="text-[10px] font-mono text-slate-300 mt-0.5">Exp: -- --- '-- (--)</div>
+          <div id="kpi-rr4m-val" class="text-lg xl:text-xl font-bold font-mono tracking-tight text-slate-300 whitespace-nowrap">--.-- pts</div>
+          <div id="lbl-rr4m-mat" class="text-[10px] font-mono text-slate-300 mt-0.5 truncate">-- --- '-- (--)</div>
           <div id="lbl-rr4m-sub" class="text-[10px] font-mono text-slate-300 mt-0.5 truncate">C----: --.-% · P----: --.-%</div>
         </div>
 
@@ -767,13 +863,27 @@
         <span>Vol Slope (1/&beta;): <strong id="param-volslope" class="text-slate-200 font-mono">--</strong></span>
         <span>Intercept: <strong id="param-intercept" class="text-slate-200 font-mono">--</strong></span>
       </div>
-      <div class="flex items-center space-x-3">
+      <div class="flex flex-wrap items-center gap-2">
         <!-- Always-On Tech Vol Premium Badge -->
         <div class="flex items-center space-x-2 bg-slate-950/90 px-3 py-1 rounded border border-purple-800/60 text-[11px] font-mono shadow-inner">
           <span class="text-purple-400 font-semibold">Tech Vol Premium (VXN - VIX):</span>
           <strong id="strip-tech-spread" class="text-white font-bold">+-.-- pts</strong>
           <span id="strip-tech-ratio" class="text-slate-400 font-semibold">(-.---x)</span>
         </div>
+        <!-- SPX-Only VIX9D (9-Day Short-End Vol) Pill -->
+        <button id="strip-vix9d-pill" type="button" class="flex items-center space-x-1.5 bg-slate-950/90 px-2.5 py-1 rounded border border-pink-800/60 hover:border-pink-500/80 text-[11px] font-mono shadow-inner transition cursor-pointer" title="Click to toggle 9D (VIX9D) overlay in Term Structure chart">
+          <span class="text-pink-400 font-semibold">VIX9D (9D):</span>
+          <strong id="strip-vix9d-val" class="text-white font-bold">--.--</strong>
+          <span id="strip-vix9d-ratio" class="text-slate-400 font-semibold">(0.---x)</span>
+          <span id="strip-vix9d-badge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-bold uppercase">---</span>
+        </button>
+        <!-- SPX-Only VVIX (Vol-of-Vol) Pill -->
+        <button id="strip-vvix-pill" type="button" class="flex items-center space-x-1.5 bg-slate-950/90 px-2.5 py-1 rounded border border-violet-800/60 hover:border-violet-500/80 text-[11px] font-mono shadow-inner transition cursor-pointer" title="Click to switch Term Structure panel to VVIX Vol-of-Vol view">
+          <span class="text-violet-400 font-semibold">VVIX:</span>
+          <strong id="strip-vvix-val" class="text-white font-bold">---.--</strong>
+          <span id="strip-vvix-ratio" class="text-slate-400 font-semibold">(-.---x)</span>
+          <span id="strip-vvix-badge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-bold uppercase">---</span>
+        </button>
       </div>
     </div>
 
@@ -819,6 +929,15 @@
               <span id="ts-live-pill" class="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60">Intraday 1m</span>
             </div>
             <p id="ts-sub" class="text-xs text-slate-400">30-Day vs. 90-Day Volatility Ratio &amp; Inversion Monitor</p>
+            <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
+              <div id="ts-mode-group" class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[10px] font-medium whitespace-nowrap" title="Switch between Term Structure (9D/30D/90D) and Vol-of-Vol (VVIX) chart">
+                <button id="btn-ts-mode-curve" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-cyan-500 text-black shadow-sm transition whitespace-nowrap">9D/30D/90D</button>
+                <button id="btn-ts-mode-vvix" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-semibold text-slate-400 hover:text-violet-300 transition whitespace-nowrap">VVIX</button>
+              </div>
+              <button id="btn-toggle-vix9d" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-pink-950/80 text-pink-300 border border-pink-700/70 hover:bg-pink-900/70 transition whitespace-nowrap" title="Toggle 9D (VIX9D) short-end volatility overlay">
+                + 9D
+              </button>
+            </div>
           </div>
           
           <!-- Timeframe Stepped Slider (Card 2: Term Structure) -->
@@ -1057,6 +1176,14 @@
           <label class="block text-xs font-semibold text-cyan-400 uppercase mb-1">SPX Overvix Threshold (+pts above expected)</label>
           <input type="number" id="input-spx-threshold" step="0.1" min="0.5" max="5.0" value="2.0" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:border-cyan-500">
           <p class="text-[11px] text-slate-400 mt-1">Broad market standard is +2.0 pts (~3.4&sigma; tail event).</p>
+        </div>
+
+        <div>
+          <label for="select-ov-cal-mode" class="block text-xs font-semibold text-cyan-400 uppercase mb-1">Overvix Alert Basis (SPX)</label>
+          <select id="select-ov-cal-mode" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-500 cursor-pointer">
+            <option value="raw">Raw Spot-Vol Residual (Default)</option>
+            <option value="calendar_clean">Calendar-Adjusted (Strip Mon/Fri/Holiday Drift)</option>
+          </select>
         </div>
 
         <div>
@@ -1406,8 +1533,8 @@
     </div>
   </div>
 
-  <!-- DASHBOARD SCRIPT (v10.51 - Fix triggerRecalibration25 & Card 8 NDX Hiding) -->
-  <script src="/static/dashboard.js?v=10.53"></script>
+  <!-- DASHBOARD SCRIPT (v10.57 - VIX9D & VVIX Term Structure + Vol-of-Vol Monitor) -->
+  <script src="/static/dashboard.js?v=10.57"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

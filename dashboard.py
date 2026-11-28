@@ -83,6 +83,13 @@ from skew_engine import (
     record_skew_history,
     select_constant_30d_expirations,
 )
+from calendar_artifact_engine import (
+    fit_calendar_vix_effect,
+    estimate_calendar_adjustment,
+    compute_vx30_metrics,
+    evaluate_overvix_confirmation,
+    compute_overnight_intraday_split,
+)
 
 # ==============================================================================
 # CONFIGURATION DEFAULTS
@@ -123,6 +130,8 @@ class DashboardState:
         self.spx_contract = None
         self.vix_contract = None
         self.vix3m_contract = None
+        self.vix9d_contract = None
+        self.vvix_contract = None
         self.ndx_contract = None
         self.vxn_contract = None
         self.es_contract = None
@@ -135,6 +144,8 @@ class DashboardState:
         self.spx_ticker = None
         self.vix_ticker = None
         self.vix3m_ticker = None
+        self.vix9d_ticker = None
+        self.vvix_ticker = None
         self.ndx_ticker = None
         self.vxn_ticker = None
         self.es_ticker = None
@@ -162,6 +173,8 @@ class DashboardState:
         self.vix_futures_contracts: List[Any] = []
         self.vix_futures_tickers: List[Any] = []
         self.vix_futures_data: Optional[Dict[str, Any]] = None
+        self.vix_futures_prev_closes: Dict[str, float] = {}
+        self.vix_futures_daily_closes: Dict[str, List[Tuple[str, float]]] = {}
 
         # Fallback real-time 1-min bar streams for indices without reqMktData ticks (e.g. NDX/VXN/VIX3M)
         self.live_bars: Dict[str, Any] = {}
@@ -258,13 +271,17 @@ class DashboardState:
         self.ndx_vol_slope: float = 0.0
         self.ndx_intercept: float = 0.0
 
-        # Reference closes (SPX / VIX / VIX3M)
+        # Reference closes (SPX / VIX / VIX3M / VIX9D / VVIX)
         self.latest_spx_close: float = 0.0
         self.latest_vix_close: float = 0.0
         self.latest_vix3m_close: float = 0.0
+        self.latest_vix9d_close: float = 0.0
+        self.latest_vvix_close: float = 0.0
         self.prior_spx_close: float = 0.0
         self.prior_vix_close: float = 0.0
         self.prior_vix3m_close: float = 0.0
+        self.prior_vix9d_close: float = 0.0
+        self.prior_vvix_close: float = 0.0
         self.prior_ratio_close: float = 0.0
         self.last_sess_x: float = 0.0
         self.last_sess_y: float = 0.0
@@ -283,6 +300,10 @@ class DashboardState:
         self.intraday_high_ratio: float = 0.0
         self.intraday_low_ratio: float = 0.0
         self.intraday_open_ratio: float = 0.0
+        self.intraday_high_vvix: float = 0.0
+        self.intraday_low_vvix: float = 0.0
+        self.intraday_high_ratio_9d_30d: float = 0.0
+        self.intraday_low_ratio_9d_30d: float = 0.0
         self.current_rolling_corr: float = -0.75
         self.corr_5d: float = -0.75
         self.corr_10d: float = -0.75
@@ -324,6 +345,8 @@ class DashboardState:
         self.vrp_mode: str = DEFAULT_VRP_MODE
         self.vrp_fixed_pts: float = DEFAULT_VRP_PTS
         self.fair_vix_blend: str = DEFAULT_FAIR_VIX_BLEND
+        self.calendar_params: Dict[str, Any] = {}
+        self.overvix_cal_mode: str = "raw"
 
         # Active WebSockets
         self.active_websockets: List[WebSocket] = []
@@ -364,6 +387,8 @@ class DashboardState:
                     self.vrp_fixed_pts = val
             if cfg.get('fair_vix_blend') in ('equal', 'r2_weighted', 'pdv_only', 'quad_only'):
                 self.fair_vix_blend = cfg['fair_vix_blend']
+            if cfg.get('overvix_cal_mode') in ('raw', 'calendar_clean'):
+                self.overvix_cal_mode = cfg['overvix_cal_mode']
         except Exception as e:
             print(f"[Config Warning] Failed loading {USER_CONFIG_PATH}: {e}")
 
@@ -377,6 +402,7 @@ class DashboardState:
             'vrp_mode': self.vrp_mode,
             'vrp_fixed_pts': self.vrp_fixed_pts,
             'fair_vix_blend': self.fair_vix_blend,
+            'overvix_cal_mode': self.overvix_cal_mode,
         }
         try:
             os.makedirs(os.path.dirname(USER_CONFIG_PATH), exist_ok=True)
@@ -453,6 +479,8 @@ async def subscribe_live_bar_streams(today_et: Optional[str] = None):
         ('spx', state.spx_contract, state.spx_ticker, state.latest_spx_close),
         ('vix', state.vix_contract, state.vix_ticker, state.latest_vix_close),
         ('vix3m', state.vix3m_contract, state.vix3m_ticker, state.latest_vix3m_close),
+        ('vix9d', state.vix9d_contract, state.vix9d_ticker, state.latest_vix9d_close),
+        ('vvix', state.vvix_contract, state.vvix_ticker, state.latest_vvix_close),
         ('ndx', state.ndx_contract, state.ndx_ticker, state.latest_ndx_close),
         ('vxn', state.vxn_contract, state.vxn_ticker, state.latest_vxn_close),
         ('cor1m', state.cor1m_contract, state.cor1m_ticker, state.cor1m_val or 0.0),
@@ -750,6 +778,47 @@ async def resolve_and_subscribe_vix_futures(ib_client):
             t = ib_client.reqMktData(c, '', False, False)
             state.vix_futures_tickers.append(t)
 
+        # Fetch 4D daily bars in parallel for M1/M2 so VX30 has exact prior settlement closes
+        async def _fetch_fut_daily(contract_obj):
+            return await ib_client.reqHistoricalDataAsync(
+                contract_obj,
+                endDateTime='',
+                durationStr='4 D',
+                barSizeSetting='1 day',
+                whatToShow='TRADES',
+                useRTH=False,
+                formatDate=1,
+            )
+
+        try:
+            bars_results = await asyncio.wait_for(
+                asyncio.gather(*[_fetch_fut_daily(c) for c in chosen], return_exceptions=True),
+                timeout=4.0,
+            )
+            prev_map: Dict[str, float] = {}
+            daily_map: Dict[str, List[Tuple[str, float]]] = {}
+            for c, res in zip(chosen, bars_results):
+                ls = getattr(c, 'localSymbol', '') or ''
+                if not ls or isinstance(res, Exception) or not res:
+                    continue
+                valid_bars: List[Tuple[str, float]] = []
+                for b in res:
+                    d_str = str(getattr(b, 'date', '') or '').replace('-', '')[:8]
+                    c_val = getattr(b, 'close', None)
+                    if d_str and c_val is not None and not math.isnan(float(c_val)) and float(c_val) > 0:
+                        valid_bars.append((d_str, round(float(c_val), 2)))
+                if valid_bars:
+                    daily_map[ls] = valid_bars
+                    prior_bars = [v for v in valid_bars if v[0] < today_iso]
+                    if prior_bars:
+                        prev_map[ls] = prior_bars[-1][1]
+                    elif len(valid_bars) >= 2:
+                        prev_map[ls] = valid_bars[-2][1]
+            state.vix_futures_prev_closes = prev_map
+            state.vix_futures_daily_closes = daily_map
+        except Exception as fe:
+            print(f" [VIX Futures] Warning: Daily close lookup skipped: {fe}")
+
         symbols_str = ", ".join(f"{c.localSymbol}({c.lastTradeDateOrContractMonth})" for c in chosen)
         print(f" [VIX Futures] Subscribed to {len(chosen)} monthly futures: {symbols_str}")
     except Exception as e:
@@ -792,11 +861,13 @@ async def connect_and_init_ibkr(host: str, port: int, client_id: int):
     state.spx_contract = Index('SPX', 'CBOE', 'USD')
     state.vix_contract = Index('VIX', 'CBOE', 'USD')
     state.vix3m_contract = Index('VIX3M', 'CBOE', 'USD')
+    state.vix9d_contract = Index('VIX9D', 'CBOE', 'USD')
+    state.vvix_contract = Index('VVIX', 'CBOE', 'USD')
     state.ndx_contract = Index('NDX', 'NASDAQ', 'USD')
     state.vxn_contract = Index('VXN', 'CBOE', 'USD')
     state.cor1m_contract = Index('COR1M', 'CBOE', 'USD')
 
-    print("[IBKR] Qualifying index contracts (SPX, VIX, VIX3M, NDX, VXN, COR1M) & resolving ES future...")
+    print("[IBKR] Qualifying index contracts (SPX, VIX, VIX3M, VIX9D, VVIX, NDX, VXN, COR1M) & resolving ES future...")
     _, state.es_contract = await asyncio.gather(
         state.ib.qualifyContractsAsync(state.spx_contract, state.vix_contract, state.ndx_contract, state.vxn_contract),
         resolve_front_es_contract(state.ib)
@@ -808,6 +879,12 @@ async def connect_and_init_ibkr(host: str, port: int, client_id: int):
         state.vix3m_contract = Index('VXV', 'CBOE', 'USD')
         await state.ib.qualifyContractsAsync(state.vix3m_contract)
 
+    for idx_name, idx_contract in (("VIX9D", state.vix9d_contract), ("VVIX", state.vvix_contract)):
+        try:
+            await state.ib.qualifyContractsAsync(idx_contract)
+        except Exception as e:
+            print(f" [IBKR] Warning: {idx_name} qualification failed: {e}")
+
     try:
         await state.ib.qualifyContractsAsync(state.cor1m_contract)
         print(f" COR1M: conId={state.cor1m_contract.conId}, symbol={state.cor1m_contract.symbol}")
@@ -817,6 +894,10 @@ async def connect_and_init_ibkr(host: str, port: int, client_id: int):
     print(f" SPX: conId={state.spx_contract.conId}, symbol={state.spx_contract.symbol}")
     print(f" VIX: conId={state.vix_contract.conId}, symbol={state.vix_contract.symbol}")
     print(f" VIX3M: conId={state.vix3m_contract.conId}, symbol={state.vix3m_contract.symbol}")
+    if state.vix9d_contract and state.vix9d_contract.conId:
+        print(f" VIX9D: conId={state.vix9d_contract.conId}, symbol={state.vix9d_contract.symbol}")
+    if state.vvix_contract and state.vvix_contract.conId:
+        print(f" VVIX: conId={state.vvix_contract.conId}, symbol={state.vvix_contract.symbol}")
     print(f" NDX: conId={state.ndx_contract.conId}, symbol={state.ndx_contract.symbol}")
     print(f" VXN: conId={state.vxn_contract.conId}, symbol={state.vxn_contract.symbol}")
     if state.es_contract:
@@ -828,10 +909,14 @@ async def connect_and_init_ibkr(host: str, port: int, client_id: int):
     await refresh_historical_data()
 
     # 3. Subscribe to Real-Time Streaming Tickers
-    print("[IBKR] Subscribing to live market data streams (SPX, VIX, VIX3M, NDX, VXN, ES, COR1M)...")
+    print("[IBKR] Subscribing to live market data streams (SPX, VIX, VIX3M, VIX9D, VVIX, NDX, VXN, ES, COR1M)...")
     state.spx_ticker = state.ib.reqMktData(state.spx_contract, '', False, False)
     state.vix_ticker = state.ib.reqMktData(state.vix_contract, '', False, False)
     state.vix3m_ticker = state.ib.reqMktData(state.vix3m_contract, '', False, False)
+    if state.vix9d_contract and state.vix9d_contract.conId:
+        state.vix9d_ticker = state.ib.reqMktData(state.vix9d_contract, '', False, False)
+    if state.vvix_contract and state.vvix_contract.conId:
+        state.vvix_ticker = state.ib.reqMktData(state.vvix_contract, '', False, False)
     state.ndx_ticker = state.ib.reqMktData(state.ndx_contract, '', False, False)
     state.vxn_ticker = state.ib.reqMktData(state.vxn_contract, '', False, False)
     if state.cor1m_contract and state.cor1m_contract.conId:
@@ -1056,17 +1141,27 @@ def save_history_cache(
         print(f"[Cache Error] Failed saving history cache: {e}")
 
 
-def build_horizon_pack(s_bars, v_bars, v3_bars, n_bars, vx_bars, roll_win=20, min_p=5):
+def build_horizon_pack(s_bars, v_bars, v3_bars, n_bars, vx_bars, roll_win=20, min_p=5, v9_bars=None, vv_bars=None):
     df_s = s_bars if isinstance(s_bars, pd.Series) else safe_to_series(s_bars, 'spx')
     df_v = v_bars if isinstance(v_bars, pd.Series) else safe_to_series(v_bars, 'vix')
     df_v3 = v3_bars if isinstance(v3_bars, pd.Series) else safe_to_series(v3_bars, 'vix3m')
     df_n = n_bars if isinstance(n_bars, pd.Series) else safe_to_series(n_bars, 'ndx')
     df_vx = vx_bars if isinstance(vx_bars, pd.Series) else safe_to_series(vx_bars, 'vxn')
+    df_v9 = v9_bars if isinstance(v9_bars, pd.Series) else (safe_to_series(v9_bars, 'vix9d') if v9_bars else pd.Series(dtype=float, name='vix9d'))
+    df_vv = vv_bars if isinstance(vv_bars, pd.Series) else (safe_to_series(vv_bars, 'vvix') if vv_bars else pd.Series(dtype=float, name='vvix'))
 
-    # Term Structure
+    # Term Structure (left-join VIX9D & VVIX so missing/partial bars never drop VIX/VIX3M rows)
     df_ts = pd.concat([df_v, df_v3], axis=1).dropna()
     if not df_ts.empty:
         df_ts['ratio'] = df_ts['vix'] / df_ts['vix3m']
+        if not df_v9.empty:
+            s_v9 = df_v9[~df_v9.index.duplicated(keep='last')].reindex(df_ts.index)
+            df_ts['vix9d'] = s_v9
+            df_ts['ratio_9d_30d'] = np.where((s_v9 > 0) & (df_ts['vix'] > 0), s_v9 / df_ts['vix'], np.nan)
+        if not df_vv.empty:
+            s_vv = df_vv[~df_vv.index.duplicated(keep='last')].reindex(df_ts.index)
+            df_ts['vvix'] = s_vv
+            df_ts['vvix_vix_ratio'] = np.where((s_vv > 0) & (df_ts['vix'] > 0), s_vv / df_ts['vix'], np.nan)
 
     # SPX / VIX Corr
     df_sv = pd.concat([df_s, df_v], axis=1).dropna()
@@ -1109,8 +1204,13 @@ def build_from_daily_df(df_pool: pd.DataFrame, roll_win=20, min_p=5):
     if df_pool.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), -0.75, -0.75
     # Term Structure
-    df_ts = df_pool[['vix', 'vix3m']].copy()
+    ts_cols = [c for c in ['vix', 'vix3m', 'vix9d', 'vvix'] if c in df_pool.columns]
+    df_ts = df_pool[ts_cols].copy()
     df_ts['ratio'] = df_ts['vix'] / df_ts['vix3m']
+    if 'vix9d' in df_ts.columns:
+        df_ts['ratio_9d_30d'] = np.where((df_ts['vix9d'] > 0) & (df_ts['vix'] > 0), df_ts['vix9d'] / df_ts['vix'], np.nan)
+    if 'vvix' in df_ts.columns:
+        df_ts['vvix_vix_ratio'] = np.where((df_ts['vvix'] > 0) & (df_ts['vix'] > 0), df_ts['vvix'] / df_ts['vix'], np.nan)
 
     # SPX / VIX Corr
     df_sv = df_pool[['spx', 'vix']].copy()
@@ -1505,6 +1605,20 @@ def compute_spotvol_baselines(df_daily: pd.DataFrame, active_sess_date: Optional
 
     print(f" SPX Spot-Vol Baseline ({len(state.df_spotvol)} bars): R²={state.r_squared:.4f}, Slope={state.slope:.4f}")
     print(f" NDX Spot-Vol Baseline ({len(state.df_spotvol_ndx)} bars): R²={state.ndx_r_squared:.4f}, Slope={state.ndx_slope:.4f}")
+
+    # Empirical Calendar Drift Calibration (Monday Roll / Friday Bleed / Holidays + VIX3M Beta)
+    cal_cols = [c for c in (col_spx, col_vix, 'vix3m', 'vix3m_close') if c in df_daily.columns]
+    df_cal = df_daily[cal_cols].copy()
+    if rth_finished_today:
+        df_cal = df_cal.loc[[str(d)[:10] <= today_et for d in df_cal.index]]
+    else:
+        df_cal = df_cal.loc[[str(d)[:10] < today_et for d in df_cal.index]]
+    state.calendar_params = fit_calendar_vix_effect(df_cal)
+    print(
+        f" Calendar Artifact Calibration: λ_emp={state.calendar_params.get('lambda_empirical', 0.85):.3f}, "
+        f"β_VIX3M={state.calendar_params.get('beta_vix3m', 0.55):.3f} (N={state.calendar_params.get('sample_days', 0)})"
+    )
+
     compute_fair_vix_models(df_daily, today_et)
 
 
@@ -1589,22 +1703,26 @@ def apply_multi_timeframe_pool(dfs_pool: Dict[str, pd.DataFrame], df_daily: pd.D
         s_1m = series_from_df(dfs_1m.get('spx'), 'spx', filter_rth=True)
         v_1m = series_from_df(dfs_1m.get('vix'), 'vix', filter_rth=True)
         v3_1m = series_from_df(dfs_1m.get('vix3m'), 'vix3m', filter_rth=True)
+        v9_1m = series_from_df(dfs_1m.get('vix9d'), 'vix9d', filter_rth=True)
+        vv_1m = series_from_df(dfs_1m.get('vvix'), 'vvix', filter_rth=True)
         n_1m = series_from_df(dfs_1m.get('ndx'), 'ndx', filter_rth=True)
         vx_1m = series_from_df(dfs_1m.get('vxn'), 'vxn', filter_rth=True)
         (state.df_ts_1m, state.df_spx_vix_1m, state.df_ndx_vxn_1m,
          state.df_tech_vol_1m, state.corr_1m, state.corr_1m_ndx) = build_horizon_pack(
-            s_1m, v_1m, v3_1m, n_1m, vx_1m, roll_win=78, min_p=20
+            s_1m, v_1m, v3_1m, n_1m, vx_1m, roll_win=78, min_p=20, v9_bars=v9_1m, vv_bars=vv_1m
         )
     else:
         s_1m = _slice_pool('spx', days_1m)
         v_1m = _slice_pool('vix', days_1m)
         v3_1m = _slice_pool('vix3m', days_1m)
+        v9_1m = _slice_pool('vix9d', days_1m)
+        vv_1m = _slice_pool('vvix', days_1m)
         n_1m = _slice_pool('ndx', days_1m)
         vx_1m = _slice_pool('vxn', days_1m)
         if not s_1m.empty and not v_1m.empty:
             (state.df_ts_1m, state.df_spx_vix_1m, state.df_ndx_vxn_1m,
              state.df_tech_vol_1m, state.corr_1m, state.corr_1m_ndx) = build_horizon_pack(
-                s_1m, v_1m, v3_1m, n_1m, vx_1m, roll_win=39, min_p=10
+                s_1m, v_1m, v3_1m, n_1m, vx_1m, roll_win=39, min_p=10, v9_bars=v9_1m, vv_bars=vv_1m
             )
         elif not df_daily.empty:
             df_1m_daily = df_daily.iloc[-22:] if len(df_daily) >= 22 else df_daily
@@ -1617,12 +1735,14 @@ def apply_multi_timeframe_pool(dfs_pool: Dict[str, pd.DataFrame], df_daily: pd.D
     s_3m = _slice_pool('spx', days_3m)
     v_3m = _slice_pool('vix', days_3m)
     v3_3m = _slice_pool('vix3m', days_3m)
+    v9_3m = _slice_pool('vix9d', days_3m)
+    vv_3m = _slice_pool('vvix', days_3m)
     n_3m = _slice_pool('ndx', days_3m)
     vx_3m = _slice_pool('vxn', days_3m)
     if not s_3m.empty and not v_3m.empty:
         (state.df_ts_3m, state.df_spx_vix_3m, state.df_ndx_vxn_3m,
          state.df_tech_vol_3m, state.corr_3m, state.corr_3m_ndx) = build_horizon_pack(
-            s_3m, v_3m, v3_3m, n_3m, vx_3m, roll_win=130, min_p=20
+            s_3m, v_3m, v3_3m, n_3m, vx_3m, roll_win=130, min_p=20, v9_bars=v9_3m, vv_bars=vv_3m
         )
     elif not df_daily.empty:
         df_3m_daily = df_daily.iloc[-64:] if len(df_daily) >= 64 else df_daily
@@ -1635,12 +1755,14 @@ def apply_multi_timeframe_pool(dfs_pool: Dict[str, pd.DataFrame], df_daily: pd.D
     s_6m = _slice_pool('spx')
     v_6m = _slice_pool('vix')
     v3_6m = _slice_pool('vix3m')
+    v9_6m = _slice_pool('vix9d')
+    vv_6m = _slice_pool('vvix')
     n_6m = _slice_pool('ndx')
     vx_6m = _slice_pool('vxn')
     if not s_6m.empty and not v_6m.empty:
         (state.df_ts_6m, state.df_spx_vix_6m, state.df_ndx_vxn_6m,
          state.df_tech_vol_6m, state.corr_6m, state.corr_6m_ndx) = build_horizon_pack(
-            s_6m, v_6m, v3_6m, n_6m, vx_6m, roll_win=195, min_p=30
+            s_6m, v_6m, v3_6m, n_6m, vx_6m, roll_win=195, min_p=30, v9_bars=v9_6m, vv_bars=vv_6m
         )
     elif not df_daily.empty:
         df_6m_daily = df_daily.iloc[-128:] if len(df_daily) >= 128 else df_daily
@@ -1690,12 +1812,22 @@ def apply_multi_timeframe_pool(dfs_pool: Dict[str, pd.DataFrame], df_daily: pd.D
             state.latest_vix3m_close = float(df_1y_comp['vix3m'].iloc[-1])
             state.prior_vix3m_close = float(df_1y_comp['vix3m'].iloc[-2]) if len(df_1y_comp) > 1 else state.latest_vix3m_close
             state.prior_ratio_close = (state.latest_vix_close / state.latest_vix3m_close) if state.latest_vix3m_close > 0 else 1.0
+            if 'vix9d' in df_1y_comp.columns:
+                v9_valid = df_1y_comp['vix9d'].dropna()
+                if not v9_valid.empty:
+                    state.latest_vix9d_close = float(v9_valid.iloc[-1])
+                    state.prior_vix9d_close = float(v9_valid.iloc[-2]) if len(v9_valid) > 1 else state.latest_vix9d_close
+            if 'vvix' in df_1y_comp.columns:
+                vv_valid = df_1y_comp['vvix'].dropna()
+                if not vv_valid.empty:
+                    state.latest_vvix_close = float(vv_valid.iloc[-1])
+                    state.prior_vvix_close = float(vv_valid.iloc[-2]) if len(vv_valid) > 1 else state.latest_vvix_close
 
 
 async def hydrate_deep_history_background(active_sess_date: Optional[str], today_et: str):
     """
     Background worker that fetches 1M (5-min), 6M (30-min) and 3Y (1-day) bars from IBKR in paced batches
-    (<= 5 simultaneous requests with 1.5s pause to prevent IBKR error 162 pacing violations),
+    (<= 5 simultaneous requests with pause to prevent IBKR error 162 pacing violations),
     persists them to disk cache (history_cache.pkl), updates state multi-timeframe horizons,
     and bumps state.hist_version so connected browser clients receive updated datasets without UI blocking.
     """
@@ -1703,73 +1835,143 @@ async def hydrate_deep_history_background(active_sess_date: Optional[str], today
         return
     state.is_hydrating_deep_history = True
     try:
-        print("[Background Cache] Hydrating deep history (1M 5-min, 6M 30-min & 3Y daily) from IBKR in paced batches...")
-        # Batch 1: 1M 5-minute bars (max 5 simultaneous requests)
-        (b1m_spx, b1m_vix, b1m_vix3m, b1m_ndx, b1m_vxn) = await asyncio.gather(
-            state.ib.reqHistoricalDataAsync(state.spx_contract, '', '1 M', '5 mins', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vix_contract, '', '1 M', '5 mins', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vix3m_contract, '', '1 M', '5 mins', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.ndx_contract, '', '1 M', '5 mins', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vxn_contract, '', '1 M', '5 mins', 'TRADES', True, 1),
-        )
-        await asyncio.sleep(1.5)
-
-        # Batch 2: 6M 30-minute bars (max 5 simultaneous requests)
-        (b6m_spx, b6m_vix, b6m_vix3m, b6m_ndx, b6m_vxn) = await asyncio.gather(
-            state.ib.reqHistoricalDataAsync(state.spx_contract, '', '6 M', '30 mins', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vix_contract, '', '6 M', '30 mins', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vix3m_contract, '', '6 M', '30 mins', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.ndx_contract, '', '6 M', '30 mins', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vxn_contract, '', '6 M', '30 mins', 'TRADES', True, 1),
-        )
-        await asyncio.sleep(1.5)
-
-        # Batch 3: 3Y daily bars (gives 1Y warmup buffer prior to 2Y MAX display)
-        (spx_bars_2y, vix_bars_2y, vix3m_bars_2y, ndx_bars_2y, vxn_bars_2y) = await asyncio.gather(
-            state.ib.reqHistoricalDataAsync(state.spx_contract, '', '3 Y', '1 day', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vix_contract, '', '3 Y', '1 day', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vix3m_contract, '', '3 Y', '1 day', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.ndx_contract, '', '3 Y', '1 day', 'TRADES', True, 1),
-            state.ib.reqHistoricalDataAsync(state.vxn_contract, '', '3 Y', '1 day', 'TRADES', True, 1),
-        )
+        async def _safe_hist(contract, dur: str, bar_size: str, req_timeout: int):
+            if not contract or not getattr(contract, 'conId', None):
+                return []
+            try:
+                return await state.ib.reqHistoricalDataAsync(
+                    contract, '', dur, bar_size, 'TRADES', True, 1, timeout=req_timeout
+                )
+            except Exception as err:
+                print(f"[Background Cache] Warning fetching {contract.symbol} {dur} ({bar_size}): {err}")
+                return []
 
         existing_cache = load_history_cache() or {}
         existing_dfs_1m = existing_cache.get('dfs_1m', {})
         existing_dfs_pool = existing_cache.get('dfs_pool', {})
         existing_df_daily = existing_cache.get('df_daily', pd.DataFrame())
 
-        dfs_1m = {}
-        for name, bars in zip(['spx', 'vix', 'vix3m', 'ndx', 'vxn'],
-                              [b1m_spx, b1m_vix, b1m_vix3m, b1m_ndx, b1m_vxn]):
+        core_cache_fresh = (
+            existing_cache.get('cache_date', '') >= today_et
+            and len(existing_df_daily) >= 650
+            and not existing_dfs_pool.get('spx', pd.DataFrame()).empty
+            and not existing_dfs_1m.get('spx', pd.DataFrame()).empty
+        )
+
+        dfs_1m = dict(existing_dfs_1m) if isinstance(existing_dfs_1m, dict) else {}
+        dfs_pool = dict(existing_dfs_pool) if isinstance(existing_dfs_pool, dict) else {}
+        spx_bars_2y, ndx_bars_2y = [], []
+
+        if not core_cache_fresh:
+            print("[Background Cache] Hydrating deep history (1M 5-min, 6M 30-min & 3Y daily) from IBKR in paced batches...")
+            # Batch 1: 1M 5-minute bars (max 5 simultaneous requests)
+            (b1m_spx, b1m_vix, b1m_vix3m, b1m_ndx, b1m_vxn) = await asyncio.gather(
+                _safe_hist(state.spx_contract, '1 M', '5 mins', 30),
+                _safe_hist(state.vix_contract, '1 M', '5 mins', 30),
+                _safe_hist(state.vix3m_contract, '1 M', '5 mins', 30),
+                _safe_hist(state.ndx_contract, '1 M', '5 mins', 30),
+                _safe_hist(state.vxn_contract, '1 M', '5 mins', 30),
+            )
+            await asyncio.sleep(1.5)
+
+            # Batch 2: 6M 30-minute bars (max 5 simultaneous requests)
+            (b6m_spx, b6m_vix, b6m_vix3m, b6m_ndx, b6m_vxn) = await asyncio.gather(
+                _safe_hist(state.spx_contract, '6 M', '30 mins', 30),
+                _safe_hist(state.vix_contract, '6 M', '30 mins', 30),
+                _safe_hist(state.vix3m_contract, '6 M', '30 mins', 30),
+                _safe_hist(state.ndx_contract, '6 M', '30 mins', 30),
+                _safe_hist(state.vxn_contract, '6 M', '30 mins', 30),
+            )
+            await asyncio.sleep(1.5)
+
+            # Batch 3: 3Y daily bars (gives 1Y warmup buffer prior to 2Y MAX display)
+            (spx_bars_2y, vix_bars_2y, vix3m_bars_2y, ndx_bars_2y, vxn_bars_2y) = await asyncio.gather(
+                _safe_hist(state.spx_contract, '3 Y', '1 day', 30),
+                _safe_hist(state.vix_contract, '3 Y', '1 day', 30),
+                _safe_hist(state.vix3m_contract, '3 Y', '1 day', 30),
+                _safe_hist(state.ndx_contract, '3 Y', '1 day', 30),
+                _safe_hist(state.vxn_contract, '3 Y', '1 day', 30),
+            )
+            await asyncio.sleep(1.5)
+
+            for name, bars in zip(['spx', 'vix', 'vix3m', 'ndx', 'vxn'],
+                                  [b1m_spx, b1m_vix, b1m_vix3m, b1m_ndx, b1m_vxn]):
+                parsed = bars_to_df(bars, name)
+                if not parsed.empty and len(parsed) >= 10:
+                    dfs_1m[name] = parsed
+
+            for name, bars in zip(['spx', 'vix', 'vix3m', 'ndx', 'vxn'],
+                                  [b6m_spx, b6m_vix, b6m_vix3m, b6m_ndx, b6m_vxn]):
+                parsed = bars_to_df(bars, name)
+                if not parsed.empty and len(parsed) >= 10:
+                    dfs_pool[name] = parsed
+
+            df_s2y = safe_to_series(spx_bars_2y, 'spx')
+            df_v2y = safe_to_series(vix_bars_2y, 'vix')
+            df_v32y = safe_to_series(vix3m_bars_2y, 'vix3m')
+            df_n2y = safe_to_series(ndx_bars_2y, 'ndx')
+            df_vx2y = safe_to_series(vxn_bars_2y, 'vxn')
+            df_daily = pd.concat([df_s2y, df_v2y, df_v32y, df_n2y, df_vx2y], axis=1).dropna()
+            if df_daily.empty and not existing_df_daily.empty:
+                df_daily = existing_df_daily.copy()
+        else:
+            print("[Background Cache] Core cache fresh; hydrating VIX9D & VVIX deep history (3Y daily, 6M 30m, 1M 5m)...")
+            df_daily = existing_df_daily.copy()
+
+        # Fetch VIX9D & VVIX in fast daily-first order so YTD/1Y/MAX populate reliably
+        has_v9 = bool(state.vix9d_contract and state.vix9d_contract.conId)
+        has_vv = bool(state.vvix_contract and state.vvix_contract.conId)
+        (vix9d_bars_2y, vvix_bars_2y) = await asyncio.gather(
+            _safe_hist(state.vix9d_contract, '3 Y', '1 day', 25) if has_v9 else _empty_bars(),
+            _safe_hist(state.vvix_contract, '3 Y', '1 day', 25) if has_vv else _empty_bars(),
+        )
+        await asyncio.sleep(1.0)
+
+        (b6m_vix9d, b6m_vvix) = await asyncio.gather(
+            _safe_hist(state.vix9d_contract, '6 M', '30 mins', 30) if has_v9 else _empty_bars(),
+            _safe_hist(state.vvix_contract, '6 M', '30 mins', 30) if has_vv else _empty_bars(),
+        )
+        await asyncio.sleep(1.0)
+
+        (b1m_vix9d, b1m_vvix) = await asyncio.gather(
+            _safe_hist(state.vix9d_contract, '1 M', '5 mins', 20) if has_v9 else _empty_bars(),
+            _safe_hist(state.vvix_contract, '1 M', '5 mins', 20) if has_vv else _empty_bars(),
+        )
+
+        print(
+            f"[Background Cache] VIX9D/VVIX bars fetched: "
+            f"3Y_1d=({len(vix9d_bars_2y)}, {len(vvix_bars_2y)}), "
+            f"6M_30m=({len(b6m_vix9d)}, {len(b6m_vvix)}), "
+            f"1M_5m=({len(b1m_vix9d)}, {len(b1m_vvix)})"
+        )
+
+        for name, bars in zip(['vix9d', 'vvix'], [b1m_vix9d, b1m_vvix]):
             parsed = bars_to_df(bars, name)
-            if (parsed.empty or len(parsed) < 10) and name in existing_dfs_1m and not existing_dfs_1m[name].empty:
-                dfs_1m[name] = existing_dfs_1m[name]
-            else:
+            if not parsed.empty and len(parsed) >= 10:
                 dfs_1m[name] = parsed
 
-        dfs_pool = {}
-        for name, bars in zip(['spx', 'vix', 'vix3m', 'ndx', 'vxn'],
-                              [b6m_spx, b6m_vix, b6m_vix3m, b6m_ndx, b6m_vxn]):
+        for name, bars in zip(['vix9d', 'vvix'], [b6m_vix9d, b6m_vvix]):
             parsed = bars_to_df(bars, name)
-            if (parsed.empty or len(parsed) < 10) and name in existing_dfs_pool and not existing_dfs_pool[name].empty:
-                dfs_pool[name] = existing_dfs_pool[name]
-            else:
+            if not parsed.empty and len(parsed) >= 10:
                 dfs_pool[name] = parsed
 
-        df_s2y = safe_to_series(spx_bars_2y, 'spx')
-        df_v2y = safe_to_series(vix_bars_2y, 'vix')
-        df_v32y = safe_to_series(vix3m_bars_2y, 'vix3m')
-        df_n2y = safe_to_series(ndx_bars_2y, 'ndx')
-        df_vx2y = safe_to_series(vxn_bars_2y, 'vxn')
-        df_daily = pd.concat([df_s2y, df_v2y, df_v32y, df_n2y, df_vx2y], axis=1).dropna()
-        if df_daily.empty and not existing_df_daily.empty:
-            df_daily = existing_df_daily
+        df_v9_2y = safe_to_series(vix9d_bars_2y, 'vix9d')
+        df_vv_2y = safe_to_series(vvix_bars_2y, 'vvix')
+        if not df_daily.empty:
+            if not df_v9_2y.empty:
+                df_daily['vix9d'] = df_v9_2y[~df_v9_2y.index.duplicated(keep='last')].reindex(df_daily.index)
+            elif not existing_df_daily.empty and 'vix9d' in existing_df_daily.columns:
+                df_daily['vix9d'] = existing_df_daily['vix9d'].reindex(df_daily.index)
+            if not df_vv_2y.empty:
+                df_daily['vvix'] = df_vv_2y[~df_vv_2y.index.duplicated(keep='last')].reindex(df_daily.index)
+            elif not existing_df_daily.empty and 'vvix' in existing_df_daily.columns:
+                df_daily['vvix'] = existing_df_daily['vvix'].reindex(df_daily.index)
         df_daily = harmonize_daily_close_with_rth(df_daily, active_sess_date)
 
-        ohlc_s2y = safe_to_ohlc_df(spx_bars_2y, 'spx')
-        ohlc_n2y = safe_to_ohlc_df(ndx_bars_2y, 'ndx')
-        _merge_daily_ohlc(ohlc_s2y)
-        _merge_daily_ohlc(ohlc_n2y)
+        if spx_bars_2y:
+            _merge_daily_ohlc(safe_to_ohlc_df(spx_bars_2y, 'spx'))
+        if ndx_bars_2y:
+            _merge_daily_ohlc(safe_to_ohlc_df(ndx_bars_2y, 'ndx'))
 
         # Save to disk cache
         save_history_cache(dfs_pool, df_daily, today_et, dfs_1m=dfs_1m, df_daily_ohlc=state.df_daily_ohlc)
@@ -1836,6 +2038,17 @@ async def refresh_historical_data():
             state.ib.reqHistoricalDataAsync(state.es_contract, '', '2 D', '1 min', 'TRADES', False, 1) if has_es else _empty_bars(),
             state.ib.reqHistoricalDataAsync(state.es_contract, '', '10 D', '5 mins', 'TRADES', False, 1) if has_es else _empty_bars(),
             state.ib.reqHistoricalDataAsync(state.es_contract, '', '1 M', '1 day', 'TRADES', True, 1) if has_es else _empty_bars(),
+        )
+        await asyncio.sleep(1.0)
+
+        # Batch 4: VIX9D & VVIX 1D (1-min) + 10D (5-min) bars (<= 4 simultaneous requests)
+        has_v9 = bool(state.vix9d_contract and state.vix9d_contract.conId)
+        has_vv = bool(state.vvix_contract and state.vvix_contract.conId)
+        (b1_vix9d, b1_vvix, b10_vix9d, b10_vvix) = await asyncio.gather(
+            state.ib.reqHistoricalDataAsync(state.vix9d_contract, '', '1 D', '1 min', 'TRADES', True, 1) if has_v9 else _empty_bars(),
+            state.ib.reqHistoricalDataAsync(state.vvix_contract, '', '1 D', '1 min', 'TRADES', True, 1) if has_vv else _empty_bars(),
+            state.ib.reqHistoricalDataAsync(state.vix9d_contract, '', '10 D', '5 mins', 'TRADES', True, 1) if has_v9 else _empty_bars(),
+            state.ib.reqHistoricalDataAsync(state.vvix_contract, '', '10 D', '5 mins', 'TRADES', True, 1) if has_vv else _empty_bars(),
         )
 
         # Update COR1M latest close / intraday bar
@@ -1925,8 +2138,16 @@ async def refresh_historical_data():
             rth_started_today = is_weekday and (now_et.time() >= dtime(9, 35))
             missing_today_1m = (rth_started_today and not has_today_in_1m)
             has_3y_daily = len(cached_df_daily) >= 650
-            if cache_data.get('cache_date') < today_et or not is_cache_healthy or missing_today_1m or not has_3y_daily:
+            missing_v9_vv = (
+                ('vix9d' not in cached_df_daily.columns)
+                or ('vvix' not in cached_df_daily.columns)
+                or ('vix9d' not in cached_dfs_1m)
+                or ('vvix' not in cached_dfs_1m)
+            )
+            if cache_data.get('cache_date') < today_et or not is_cache_healthy or missing_today_1m or not has_3y_daily or missing_v9_vv:
                 need_background_hydration = True
+                if missing_v9_vv:
+                    state.last_deep_hydration_ts = 0.0
         else:
             # Cold first launch with no disk cache: fetch 4M (1-day) bars in parallel (~0.25s) for immediate Spot-Vol baselines
             print("[IBKR] No disk cache found. Fetching 4M daily baseline for instant startup...")
@@ -1997,16 +2218,23 @@ async def refresh_historical_data():
                         df_v3_temp = safe_to_series(b1_vix3m, 'vix3m')
                         df_n1_temp = safe_to_series(b1_ndx, 'ndx')
                         df_vx1_temp = safe_to_series(b1_vxn, 'vxn')
+                        df_v9_temp = safe_to_series(b1_vix9d, 'vix9d')
+                        df_vv_temp = safe_to_series(b1_vvix, 'vvix')
                         vix3m_val = float(df_v3_temp.iloc[-1]) if not df_v3_temp.empty else (state.latest_vix3m_close or vix_val)
                         ndx_val = float(df_n1_temp.iloc[-1]) if not df_n1_temp.empty else (state.latest_ndx_close or 0.0)
                         vxn_val = float(df_vx1_temp.iloc[-1]) if not df_vx1_temp.empty else (state.latest_vxn_close or vix_val)
-                        daily_ref_df.loc[d_str] = {
+                        row_dict = {
                             'spx': spx_val,
                             'vix': vix_val,
                             'vix3m': vix3m_val,
                             'ndx': ndx_val,
                             'vxn': vxn_val
                         }
+                        if 'vix9d' in daily_ref_df.columns:
+                            row_dict['vix9d'] = float(df_v9_temp.iloc[-1]) if not df_v9_temp.empty else (state.latest_vix9d_close or np.nan)
+                        if 'vvix' in daily_ref_df.columns:
+                            row_dict['vvix'] = float(df_vv_temp.iloc[-1]) if not df_vv_temp.empty else (state.latest_vvix_close or np.nan)
+                        daily_ref_df.loc[d_str] = row_dict
                         daily_ref_df.sort_index(inplace=True)
                         changed_any = True
             if changed_any:
@@ -2064,8 +2292,14 @@ async def refresh_historical_data():
 
         # 3. Process Intraday 1D Bars (1-min)
         df_v3 = safe_to_series(b1_vix3m, 'vix3m')
+        df_v9_1d = safe_to_series(b1_vix9d, 'vix9d')
+        df_vv_1d = safe_to_series(b1_vvix, 'vvix')
         df_1d = pd.concat([df_v1, df_v3], axis=1).dropna()
         if not df_1d.empty:
+            if not df_v9_1d.empty:
+                df_1d['vix9d'] = df_v9_1d[~df_v9_1d.index.duplicated(keep='last')].reindex(df_1d.index)
+            if not df_vv_1d.empty:
+                df_1d['vvix'] = df_vv_1d[~df_vv_1d.index.duplicated(keep='last')].reindex(df_1d.index)
             if active_sess_date and rth_finished_today and active_sess_date in vix_map:
                 off_vix = float(vix_map[active_sess_date])
                 last_ts = str(df_1d.index[-1])
@@ -2073,13 +2307,32 @@ async def refresh_historical_data():
                     df_1d.loc[df_1d.index[-1], 'vix'] = off_vix
                 elif last_ts >= f"{active_sess_date} 15:55":
                     settle_key = f"{active_sess_date} 16:00" if (not df_1d.empty and isinstance(df_1d.index[-1], str)) else pd.to_datetime(f"{active_sess_date} 16:00:00")
-                    df_1d.loc[settle_key] = {
+                    settle_row = {
                         'vix': off_vix,
                         'vix3m': float(df_1d['vix3m'].iloc[-1]),
                         'ratio': off_vix / float(df_1d['vix3m'].iloc[-1])
                     }
+                    if 'vix9d' in df_1d.columns:
+                        v9_last = df_1d['vix9d'].dropna()
+                        settle_row['vix9d'] = float(v9_last.iloc[-1]) if not v9_last.empty else np.nan
+                    if 'vvix' in df_1d.columns:
+                        vv_last = df_1d['vvix'].dropna()
+                        settle_row['vvix'] = float(vv_last.iloc[-1]) if not vv_last.empty else np.nan
+                    df_1d.loc[settle_key] = settle_row
                     df_1d.sort_index(inplace=True)
             df_1d['ratio'] = df_1d['vix'] / df_1d['vix3m']
+            if 'vix9d' in df_1d.columns:
+                df_1d['ratio_9d_30d'] = np.where((df_1d['vix9d'] > 0) & (df_1d['vix'] > 0), df_1d['vix9d'] / df_1d['vix'], np.nan)
+                r9_valid = df_1d['ratio_9d_30d'].dropna()
+                if not r9_valid.empty:
+                    state.intraday_high_ratio_9d_30d = float(r9_valid.max())
+                    state.intraday_low_ratio_9d_30d = float(r9_valid.min())
+            if 'vvix' in df_1d.columns:
+                df_1d['vvix_vix_ratio'] = np.where((df_1d['vvix'] > 0) & (df_1d['vix'] > 0), df_1d['vvix'] / df_1d['vix'], np.nan)
+                vv_valid = df_1d['vvix'].dropna()
+                if not vv_valid.empty:
+                    state.intraday_high_vvix = float(vv_valid.max())
+                    state.intraday_low_vvix = float(vv_valid.min())
             state.df_ts_1d = df_1d.copy()
             state.intraday_open_ratio = float(state.df_ts_1d['ratio'].iloc[0])
             state.intraday_high_ratio = float(state.df_ts_1d['ratio'].max())
@@ -2165,18 +2418,32 @@ async def refresh_historical_data():
 
         # 4. Process 10D Bars & sliced 5D Bars (5-min)
         s_vix3m_10d = safe_to_series(b10_vix3m, 'vix3m')
+        s_vix9d_10d = safe_to_series(b10_vix9d, 'vix9d')
+        s_vvix_10d = safe_to_series(b10_vvix, 'vvix')
         s_ndx_10d = safe_to_series(b10_ndx, 'ndx')
         s_vxn_10d = safe_to_series(b10_vxn, 'vxn')
 
+        # Fallback prior-session VIX9D/VVIX close if daily cache has not yet hydrated those columns
+        if state.latest_vix9d_close <= 0 and not s_vix9d_10d.empty:
+            v9_prior = s_vix9d_10d[[str(d)[:10] < (active_sess_date or today_et) for d in s_vix9d_10d.index]]
+            if not v9_prior.empty:
+                state.latest_vix9d_close = float(v9_prior.iloc[-1])
+        if state.latest_vvix_close <= 0 and not s_vvix_10d.empty:
+            vv_prior = s_vvix_10d[[str(d)[:10] < (active_sess_date or today_et) for d in s_vvix_10d.index]]
+            if not vv_prior.empty:
+                state.latest_vvix_close = float(vv_prior.iloc[-1])
+
         (state.df_ts_10d, state.df_spx_vix_10d, state.df_ndx_vxn_10d,
          state.df_tech_vol_10d, state.corr_10d, state.corr_10d_ndx) = build_horizon_pack(
-            s_spx_10d, s_vix_10d, s_vix3m_10d, s_ndx_10d, s_vxn_10d, roll_win=78, min_p=20
+            s_spx_10d, s_vix_10d, s_vix3m_10d, s_ndx_10d, s_vxn_10d, roll_win=78, min_p=20,
+            v9_bars=s_vix9d_10d, vv_bars=s_vvix_10d
         )
         (state.df_ts_5d, state.df_spx_vix_5d, state.df_ndx_vxn_5d,
          state.df_tech_vol_5d, state.corr_5d, state.corr_5d_ndx) = build_horizon_pack(
             _slice_last_n_dates(s_spx_10d, 5), s_vix_10d,
             _slice_last_n_dates(s_vix3m_10d, 5), _slice_last_n_dates(s_ndx_10d, 5),
-            _slice_last_n_dates(s_vxn_10d, 5), roll_win=78, min_p=20
+            _slice_last_n_dates(s_vxn_10d, 5), roll_win=78, min_p=20,
+            v9_bars=_slice_last_n_dates(s_vix9d_10d, 5), vv_bars=_slice_last_n_dates(s_vvix_10d, 5)
         )
 
         # 5. Process & Harmonize 1M 5-min Horizon with fresh 10D bars so current session is always visible on 1M
@@ -2192,25 +2459,31 @@ async def refresh_historical_data():
         s_spx_1m_base = series_from_df(cached_dfs_1m.get('spx'), 'spx', filter_rth=True) if isinstance(cached_dfs_1m, dict) else pd.Series(dtype=float, name='spx')
         s_vix_1m_base = series_from_df(cached_dfs_1m.get('vix'), 'vix', filter_rth=True) if isinstance(cached_dfs_1m, dict) else pd.Series(dtype=float, name='vix')
         s_vix3m_1m_base = series_from_df(cached_dfs_1m.get('vix3m'), 'vix3m', filter_rth=True) if isinstance(cached_dfs_1m, dict) else pd.Series(dtype=float, name='vix3m')
+        s_vix9d_1m_base = series_from_df(cached_dfs_1m.get('vix9d'), 'vix9d', filter_rth=True) if isinstance(cached_dfs_1m, dict) else pd.Series(dtype=float, name='vix9d')
+        s_vvix_1m_base = series_from_df(cached_dfs_1m.get('vvix'), 'vvix', filter_rth=True) if isinstance(cached_dfs_1m, dict) else pd.Series(dtype=float, name='vvix')
         s_ndx_1m_base = series_from_df(cached_dfs_1m.get('ndx'), 'ndx', filter_rth=True) if isinstance(cached_dfs_1m, dict) else pd.Series(dtype=float, name='ndx')
         s_vxn_1m_base = series_from_df(cached_dfs_1m.get('vxn'), 'vxn', filter_rth=True) if isinstance(cached_dfs_1m, dict) else pd.Series(dtype=float, name='vxn')
 
         s_spx_1m = _merge_intraday_series(s_spx_1m_base, s_spx_10d)
         s_vix_1m = _merge_intraday_series(s_vix_1m_base, s_vix_10d)
         s_vix3m_1m = _merge_intraday_series(s_vix3m_1m_base, s_vix3m_10d)
+        s_vix9d_1m = _merge_intraday_series(s_vix9d_1m_base, s_vix9d_10d)
+        s_vvix_1m = _merge_intraday_series(s_vvix_1m_base, s_vvix_10d)
         s_ndx_1m = _merge_intraday_series(s_ndx_1m_base, s_ndx_10d)
         s_vxn_1m = _merge_intraday_series(s_vxn_1m_base, s_vxn_10d)
 
         if not s_spx_1m.empty and not s_vix_1m.empty:
             (state.df_ts_1m, state.df_spx_vix_1m, state.df_ndx_vxn_1m,
              state.df_tech_vol_1m, state.corr_1m, state.corr_1m_ndx) = build_horizon_pack(
-                s_spx_1m, s_vix_1m, s_vix3m_1m, s_ndx_1m, s_vxn_1m, roll_win=78, min_p=20
+                s_spx_1m, s_vix_1m, s_vix3m_1m, s_ndx_1m, s_vxn_1m, roll_win=78, min_p=20,
+                v9_bars=s_vix9d_1m, vv_bars=s_vvix_1m
             )
 
         # Merge fresh 10D 5m bars into cached_dfs_1m DataFrame cache and persist to disk
         if isinstance(cached_dfs_1m, dict):
             for k, b_bars, col in [('spx', b10_spx, 'spx'), ('vix', b10_vix_gth, 'vix'),
-                                   ('vix3m', b10_vix3m, 'vix3m'), ('ndx', b10_ndx, 'ndx'), ('vxn', b10_vxn, 'vxn')]:
+                                   ('vix3m', b10_vix3m, 'vix3m'), ('vix9d', b10_vix9d, 'vix9d'),
+                                   ('vvix', b10_vvix, 'vvix'), ('ndx', b10_ndx, 'ndx'), ('vxn', b10_vxn, 'vxn')]:
                 df_new = bars_to_df(b_bars, col)
                 if not df_new.empty:
                     df_old = cached_dfs_1m.get(k)
@@ -2692,6 +2965,8 @@ def compute_live_payload() -> Dict[str, Any]:
     spx_curr, spx_src = get_current_price(state.spx_ticker, state.latest_spx_close)
     vix_curr, vix_src = get_current_price(state.vix_ticker, state.latest_vix_close)
     vix3m_curr, vix3m_src = get_current_price(state.vix3m_ticker, state.latest_vix3m_close)
+    vix9d_curr, vix9d_src = get_current_price(state.vix9d_ticker, state.latest_vix9d_close)
+    vvix_curr, vvix_src = get_current_price(state.vvix_ticker, state.latest_vvix_close)
     ndx_curr, ndx_src = get_current_price(state.ndx_ticker, state.latest_ndx_close)
     vxn_curr, vxn_src = get_current_price(state.vxn_ticker, state.latest_vxn_close)
     es_curr, es_src = get_current_price(state.es_ticker, state.eod_es_close or state.latest_es_close)
@@ -2706,6 +2981,8 @@ def compute_live_payload() -> Dict[str, Any]:
         spx_curr, spx_src = resolve_live_price('spx', state.spx_ticker, state.latest_spx_close, state.df_spx_vix_1d, 'spx', today_et, True)
         vix_curr, vix_src = resolve_live_price('vix', state.vix_ticker, state.latest_vix_close, state.df_spx_vix_1d, 'vix', today_et, True)
         vix3m_curr, vix3m_src = resolve_live_price('vix3m', state.vix3m_ticker, state.latest_vix3m_close, state.df_ts_1d, 'vix3m', today_et, True)
+        vix9d_curr, vix9d_src = resolve_live_price('vix9d', state.vix9d_ticker, state.latest_vix9d_close, state.df_ts_1d, 'vix9d', today_et, True)
+        vvix_curr, vvix_src = resolve_live_price('vvix', state.vvix_ticker, state.latest_vvix_close, state.df_ts_1d, 'vvix', today_et, True)
         ndx_curr, ndx_src = resolve_live_price('ndx', state.ndx_ticker, state.latest_ndx_close, state.df_ndx_vxn_1d, 'ndx', today_et, True)
         vxn_curr, vxn_src = resolve_live_price('vxn', state.vxn_ticker, state.latest_vxn_close, state.df_ndx_vxn_1d, 'vxn', today_et, True)
 
@@ -2716,12 +2993,16 @@ def compute_live_payload() -> Dict[str, Any]:
         spx_base = state.latest_spx_close if state.latest_spx_close > 0 else spx_curr
         vix_base = state.latest_vix_close if state.latest_vix_close > 0 else vix_curr
         vix3m_base = state.latest_vix3m_close if state.latest_vix3m_close > 0 else vix3m_curr
+        vix9d_base = state.latest_vix9d_close if state.latest_vix9d_close > 0 else vix9d_curr
+        vvix_base = state.latest_vvix_close if state.latest_vvix_close > 0 else vvix_curr
         ndx_base = state.latest_ndx_close if state.latest_ndx_close > 0 else ndx_curr
         vxn_base = state.latest_vxn_close if state.latest_vxn_close > 0 else vxn_curr
 
         curr_x = ((spx_curr - spx_base) / spx_base) * 100.0 if spx_base > 0 else 0.0
         curr_y = vix_curr - vix_base
         vix3m_pt = vix3m_curr - vix3m_base
+        vix9d_pt = (vix9d_curr - vix9d_base) if (vix9d_curr > 0 and vix9d_base > 0) else 0.0
+        vvix_pt = (vvix_curr - vvix_base) if (vvix_curr > 0 and vvix_base > 0) else 0.0
 
         curr_ndx_x = ((ndx_curr - ndx_base) / ndx_base) * 100.0 if ndx_base > 0 else 0.0
         curr_ndx_y = vxn_curr - vxn_base
@@ -2733,9 +3014,13 @@ def compute_live_payload() -> Dict[str, Any]:
         # Pin current_point and RTH session levels to the official closing values of the displayed session
         # so the RTH beacon sits precisely at the tip of the trail.
 
+        v9_s1d = state.df_ts_1d['vix9d'].dropna() if (not state.df_ts_1d.empty and 'vix9d' in state.df_ts_1d.columns) else pd.Series(dtype=float)
+        vv_s1d = state.df_ts_1d['vvix'].dropna() if (not state.df_ts_1d.empty and 'vvix' in state.df_ts_1d.columns) else pd.Series(dtype=float)
         spx_base = state.latest_spx_close if state.latest_spx_close > 0 else (float(state.df_spx_vix_1d['spx'].iloc[0]) if not state.df_spx_vix_1d.empty else spx_curr)
         vix_base = state.latest_vix_close if state.latest_vix_close > 0 else (float(state.df_spx_vix_1d['vix'].iloc[0]) if not state.df_spx_vix_1d.empty else vix_curr)
         vix3m_base = state.latest_vix3m_close if state.latest_vix3m_close > 0 else (float(state.df_ts_1d['vix3m'].iloc[0]) if not state.df_ts_1d.empty else vix3m_curr)
+        vix9d_base = state.latest_vix9d_close if state.latest_vix9d_close > 0 else (float(v9_s1d.iloc[0]) if not v9_s1d.empty else vix9d_curr)
+        vvix_base = state.latest_vvix_close if state.latest_vvix_close > 0 else (float(vv_s1d.iloc[0]) if not vv_s1d.empty else vvix_curr)
         ndx_base = state.latest_ndx_close if state.latest_ndx_close > 0 else (float(state.df_ndx_vxn_1d['ndx'].iloc[0]) if not state.df_ndx_vxn_1d.empty else ndx_curr)
         vxn_base = state.latest_vxn_close if state.latest_vxn_close > 0 else (float(state.df_ndx_vxn_1d['vxn'].iloc[0]) if not state.df_ndx_vxn_1d.empty else vxn_curr)
 
@@ -2758,6 +3043,14 @@ def compute_live_payload() -> Dict[str, Any]:
             vix3m_pt = vix3m_curr - vix3m_base if vix3m_base > 0 else 0.0
         else:
             vix3m_pt = vix3m_curr - vix3m_base if vix3m_base > 0 else 0.0
+
+        if not v9_s1d.empty:
+            vix9d_curr = float(v9_s1d.iloc[-1])
+        vix9d_pt = (vix9d_curr - vix9d_base) if (vix9d_curr > 0 and vix9d_base > 0) else 0.0
+
+        if not vv_s1d.empty:
+            vvix_curr = float(vv_s1d.iloc[-1])
+        vvix_pt = (vvix_curr - vvix_base) if (vvix_curr > 0 and vvix_base > 0) else 0.0
 
         if state.latest_ndx_close > 0 and state.latest_vxn_close > 0:
             ndx_curr = state.latest_ndx_close
@@ -2804,6 +3097,43 @@ def compute_live_payload() -> Dict[str, Any]:
 
     ratio_change_pts = ratio - state.prior_ratio_close if state.prior_ratio_close > 0 else 0.0
     ratio_change_pct = (ratio_change_pts / state.prior_ratio_close * 100.0) if state.prior_ratio_close > 0 else 0.0
+
+    # VIX9D (9-Day Short-End Vol) & Front-End Kink (9D / 30D)
+    ratio_9d_30d = float(vix9d_curr / vix_curr) if (vix9d_curr > 0 and vix_curr > 0) else None
+    is_front_kink = bool(ratio_9d_30d is not None and ratio_9d_30d >= 1.00)
+    if ratio_9d_30d is None:
+        vix9d_regime = "UNAVAILABLE"
+    elif ratio_9d_30d >= 1.00:
+        vix9d_regime = "FRONT KINK"
+    elif ratio_9d_30d >= 0.90:
+        vix9d_regime = "ELEVATED"
+    else:
+        vix9d_regime = "CONTANGO"
+
+    if ratio_9d_30d is not None and ratio_9d_30d > 0:
+        if state.intraday_high_ratio_9d_30d == 0 or ratio_9d_30d > state.intraday_high_ratio_9d_30d:
+            state.intraday_high_ratio_9d_30d = ratio_9d_30d
+        if state.intraday_low_ratio_9d_30d == 0 or ratio_9d_30d < state.intraday_low_ratio_9d_30d:
+            state.intraday_low_ratio_9d_30d = ratio_9d_30d
+
+    # VVIX (Vol-of-Vol) Regimes
+    vvix_vix_ratio = float(vvix_curr / vix_curr) if (vvix_curr > 0 and vix_curr > 0) else None
+    if vvix_curr <= 0:
+        vvix_regime = "UNAVAILABLE"
+    elif vvix_curr >= 120.0:
+        vvix_regime = "EXTREME"
+    elif vvix_curr >= 105.0:
+        vvix_regime = "ELEVATED"
+    elif vvix_curr < 85.0:
+        vvix_regime = "CALM"
+    else:
+        vvix_regime = "NORMAL"
+
+    if vvix_curr > 0:
+        if state.intraday_high_vvix == 0 or vvix_curr > state.intraday_high_vvix:
+            state.intraday_high_vvix = vvix_curr
+        if state.intraday_low_vvix == 0 or vvix_curr < state.intraday_low_vvix:
+            state.intraday_low_vvix = vvix_curr
 
     # Tech Vol Spread & Ratio (VXN - VIX & VXN / VIX)
     tech_spread = vxn_curr - vix_curr
@@ -3008,12 +3338,15 @@ def compute_live_payload() -> Dict[str, Any]:
         state.spx_4m_rr_data = spx_4m_rr_payload
 
     # VIX Futures Term Structure & Backwardation Regime Engine (M1 .. M8)
-    def _calc_vix_futures(spot_vix=None, is_gth_spot: bool = False):
+    def _calc_vix_futures(spot_vix=None, is_gth_spot: bool = False, vix_pt_change=None, session_date_iso: Optional[str] = None, is_closed_session: bool = False):
         contracts = getattr(state, 'vix_futures_contracts', []) or []
         tickers = getattr(state, 'vix_futures_tickers', []) or []
         cached = getattr(state, 'vix_futures_data', None)
+        prev_close_map = getattr(state, 'vix_futures_prev_closes', {}) or {}
+        daily_close_map = getattr(state, 'vix_futures_daily_closes', {}) or {}
 
         today = datetime.now(ET_TZ).date()
+        ref_iso = session_date_iso or today.strftime('%Y%m%d')
         month_map = {
             'F': 'Jan', 'G': 'Feb', 'H': 'Mar', 'J': 'Apr',
             'K': 'May', 'M': 'Jun', 'N': 'Jul', 'Q': 'Aug',
@@ -3023,8 +3356,15 @@ def compute_live_payload() -> Dict[str, Any]:
 
         if contracts and tickers and len(contracts) == len(tickers):
             for idx, (c, t) in enumerate(zip(contracts, tickers)):
+                local_sym = getattr(c, 'localSymbol', '') or f"M{idx+1}"
+                hist_closes = daily_close_map.get(local_sym)
+
                 price = None
-                if t:
+                if is_closed_session and hist_closes:
+                    exact_bars = [v for v in hist_closes if v[0] == ref_iso]
+                    if exact_bars:
+                        price = exact_bars[-1][1]
+                if price is None and t:
                     m_price = t.marketPrice()
                     if m_price and not math.isnan(m_price) and m_price > 0:
                         price = m_price
@@ -3038,6 +3378,24 @@ def compute_live_payload() -> Dict[str, Any]:
                 if price is None and cached and 'contracts' in cached and idx < len(cached['contracts']):
                     price = cached['contracts'][idx].get('price')
 
+                prev_close = None
+                if hist_closes:
+                    prior_hist = [v for v in hist_closes if v[0] < ref_iso]
+                    if prior_hist:
+                        prev_close = prior_hist[-1][1]
+                if prev_close is None and local_sym in prev_close_map and prev_close_map[local_sym] > 0:
+                    prev_close = prev_close_map[local_sym]
+                if prev_close is None and t and t.close and not math.isnan(t.close) and t.close > 0:
+                    prev_close = float(t.close)
+                if prev_close is None and cached and 'contracts' in cached and idx < len(cached['contracts']):
+                    prev_close = cached['contracts'][idx].get('prev_close')
+
+                pt_change = None
+                pct_change = None
+                if price is not None and not math.isnan(price) and prev_close is not None and prev_close > 0:
+                    pt_change = round(float(price) - float(prev_close), 2)
+                    pct_change = round((pt_change / float(prev_close)) * 100.0, 2)
+
                 exp_raw = str(getattr(c, 'lastTradeDateOrContractMonth', '') or '')
                 exp_formatted = f"{exp_raw[:4]}-{exp_raw[4:6]}-{exp_raw[6:8]}" if len(exp_raw) >= 8 else exp_raw
                 dte = None
@@ -3048,7 +3406,6 @@ def compute_live_payload() -> Dict[str, Any]:
                     except Exception:
                         pass
 
-                local_sym = getattr(c, 'localSymbol', '') or f"M{idx+1}"
                 month_code = local_sym[2:-1] if len(local_sym) in (4, 5) else ''
                 year_suffix = exp_raw[:4] if len(exp_raw) >= 4 else ''
                 year_short = f"'{year_suffix[2:]}" if len(year_suffix) == 4 else ''
@@ -3062,6 +3419,9 @@ def compute_live_payload() -> Dict[str, Any]:
                     "expiry": exp_formatted,
                     "dte": dte,
                     "price": round(price, 2) if (price is not None and not math.isnan(price)) else None,
+                    "prev_close": round(float(prev_close), 2) if (prev_close is not None and not math.isnan(float(prev_close))) else None,
+                    "pt_change": pt_change,
+                    "pct_change": pct_change,
                     "diff": None,
                     "contango_pct": None,
                     "is_inverted": False
@@ -3084,6 +3444,9 @@ def compute_live_payload() -> Dict[str, Any]:
                     "expiry": f"+{(idx+1)*30}d",
                     "dte": (idx + 1) * 30,
                     "price": round(p, 2),
+                    "prev_close": None,
+                    "pt_change": None,
+                    "pct_change": None,
                     "diff": None,
                     "contango_pct": None,
                     "is_inverted": False
@@ -3112,7 +3475,7 @@ def compute_live_payload() -> Dict[str, Any]:
         if m1_price and m2_price and m1_price > 0:
             m1_m2_diff = round(m2_price - m1_price, 2)
             m1_m2_pct = round((m1_m2_diff / m1_price) * 100.0, 2)
-            is_front_inverted = bool(m1_m2_diff < -0.01)
+            is_front_inverted = bool(m1_m2_pct <= -0.50 or m1_m2_diff <= -0.15)
 
         m4_m7_diff = None
         m4_m7_pct = None
@@ -3120,7 +3483,7 @@ def compute_live_payload() -> Dict[str, Any]:
         if m4_price and m7_price and m4_price > 0:
             m4_m7_diff = round(m7_price - m4_price, 2)
             m4_m7_pct = round((m4_m7_diff / m4_price) * 100.0, 2)
-            is_mid_inverted = bool(m4_m7_diff < -0.01)
+            is_mid_inverted = bool(m4_m7_pct <= -0.50 or m4_m7_diff <= -0.15)
 
         pair_diffs = [it['diff'] for it in items[:-1] if it.get('diff') is not None]
         inv_count = sum(1 for d in pair_diffs if d < -0.01)
@@ -3132,64 +3495,65 @@ def compute_live_payload() -> Dict[str, Any]:
             spot_basis = round(spot_vix - m1_price, 2)
 
         # Macro curve slope: M1 vs back month (M7 or last available)
-        is_macro_inverted = bool(m1_price and m7_price and (m7_price - m1_price) < -0.01)
+        macro_diff = None
+        macro_pct = None
+        is_macro_inverted = False
+        if m1_price and m7_price and m1_price > 0:
+            macro_diff = round(m7_price - m1_price, 2)
+            macro_pct = round((macro_diff / m1_price) * 100.0, 2)
+            is_macro_inverted = bool(macro_pct <= -2.0 or macro_diff <= -0.45)
 
         # Safe formatted strings for descriptions when market is closed or contracts pending ticks
         m1_m2_pct_str = f"{m1_m2_pct:+.2f}%" if m1_m2_pct is not None else "N/A"
         m1_m2_diff_str = f"{m1_m2_diff:+.2f} pts" if m1_m2_diff is not None else "N/A"
         m4_m7_pct_str = f"{m4_m7_pct:+.2f}%" if m4_m7_pct is not None else "N/A"
 
-        # Standard Classification:
+        # Standard Classification (with CFE tick deadbands so flat/wavy curves do not false-trigger):
         # 1. FULL BACKWARDATION:
-        #    Front is inverted (M1/M2 < 0) AND:
-        #    - mid-curve is inverted (M4/M7 < 0), OR
-        #    - macro curve is inverted (M1 > M7), OR
-        #    - majority of adjacent pairs are inverted (>= half of pairs).
-        if is_front_inverted and (is_mid_inverted or is_macro_inverted or (total_pairs > 0 and inv_count >= (total_pairs + 1) // 2)):
+        #    Meaningful front inversion AND meaningful macro inversion AND (mid inverted or majority of pairs inverted).
+        if is_front_inverted and is_macro_inverted and (is_mid_inverted or (total_pairs > 0 and inv_count >= (total_pairs + 1) // 2)):
             regime = "FULL BACKWARDATION"
             badge = "FULL BACKWARDATION"
             badge_class = "bg-red-950/90 text-red-300 border border-red-700 animate-pulse font-bold"
             tag = "🚨 FULL BACKWARDATION"
             desc = f"Full Curve Backwardation: {inv_count} of {total_pairs} monthly spreads inverted. Front M1/M2 contango is {m1_m2_pct_str} ({m1_m2_diff_str}). Severe persistent stress across term structure."
         # 2. FRONT BACKWARDATION:
-        #    Front is inverted (M1/M2 < 0), but mid/back curve remains in contango.
-        elif is_front_inverted and not is_mid_inverted and not is_macro_inverted:
-            regime = "FRONT BACKWARDATION"
-            badge = "FRONT BACKWARDATION"
-            badge_class = "bg-amber-950/80 text-amber-300 border border-amber-800 font-bold"
-            tag = "⚠️ FRONT BACKWARDATION"
-            desc = f"Front-Month Backwardation: Near-term panic (M1/M2: {m1_m2_pct_str}), but back curve remains in contango (M4/M7: {m4_m7_pct_str}). Localized event risk."
-        # 3. BELLY INVERSION:
-        #    Front is in contango (M1/M2 >= 0), but mid/back curve inverts (M4/M7 < 0).
-        elif not is_front_inverted and is_mid_inverted:
-            regime = "BELLY INVERSION"
-            badge = "BELLY INVERSION"
-            badge_class = "bg-rose-950/80 text-rose-300 border border-rose-800 font-bold"
-            tag = "⚠️ BELLY INVERSION"
-            desc = f"Mid-Curve Inversion: Front roll is in contango, but back curve inverts (M4/M7: {m4_m7_pct_str}). Intermediate term stress."
-        # Fallback for any front inversion not caught by strict rules
+        #    Meaningful front inversion (M1/M2 <= -0.50% or <= -0.15 pts), without sustained full-curve backwardation.
         elif is_front_inverted:
             regime = "FRONT BACKWARDATION"
             badge = "FRONT BACKWARDATION"
             badge_class = "bg-amber-950/80 text-amber-300 border border-amber-800 font-bold"
             tag = "⚠️ FRONT BACKWARDATION"
-            desc = f"Front-Month Backwardation: Near-term inversion (M1/M2: {m1_m2_pct_str}). Event risk."
-        # 4. FLATTENING:
-        #    Front roll contango is very narrow (0.0% <= M1/M2 < 1.0%), and curve is not inverted.
-        elif m1_m2_pct is not None and 0.0 <= m1_m2_pct < 1.0 and not is_macro_inverted:
+            desc = f"Front-Month Backwardation: Near-term inversion (M1/M2: {m1_m2_pct_str}, {m1_m2_diff_str}), while mid/back curve holds at {m4_m7_pct_str}. Localized event risk."
+        # 3. BELLY INVERSION:
+        #    Front is not inverted, but mid/back curve inverts (M4/M7 <= -0.50% or <= -0.15 pts).
+        elif not is_front_inverted and is_mid_inverted:
+            regime = "BELLY INVERSION"
+            badge = "BELLY INVERSION"
+            badge_class = "bg-rose-950/80 text-rose-300 border border-rose-800 font-bold"
+            tag = "⚠️ BELLY INVERSION"
+            desc = f"Mid-Curve Inversion: Front roll is not inverted, but back curve inverts (M4/M7: {m4_m7_pct_str}). Intermediate term stress."
+        # 4. FLATTENING (includes narrow flat/wavy transition curves):
+        #    Front roll contango is compressed (-0.50% < M1/M2 < +1.00%) or macro curve slightly negative.
+        elif (m1_m2_pct is not None and -0.50 < m1_m2_pct < 1.0) or is_macro_inverted:
             regime = "FLATTENING"
             badge = "FLATTENING"
             badge_class = "bg-slate-800 text-amber-200 border border-slate-700 font-semibold"
             tag = "FLATTENING"
-            desc = f"Curve Flattening: Front contango compressed near zero (M1/M2: {m1_m2_pct_str}). Pre-inversion transition."
+            if m1_m2_pct is not None and m1_m2_pct < 0:
+                desc = f"Flat / Wavy Transition Curve: Term structure compressed near zero (M1/M2: {m1_m2_pct_str}, M4/M7: {m4_m7_pct_str}). No sustained full-curve backwardation."
+            else:
+                desc = f"Curve Flattening: Front contango compressed near zero (M1/M2: {m1_m2_pct_str}). Pre-inversion transition."
         # 5. CONTANGO:
-        #    Normal upward-sloping curve (M1/M2 >= 1.0% and M7 >= M1).
+        #    Normal upward-sloping curve (M1/M2 >= +1.00% and M7 >= M1).
         else:
             regime = "CONTANGO"
             badge = "CONTANGO"
             badge_class = "bg-emerald-950 text-emerald-300 border border-emerald-800 font-semibold"
             tag = "CONTANGO"
             desc = f"Normal Contango: Standard upward-sloping curve (M1/M2: {m1_m2_pct_str}). Volatility risk premium healthy."
+
+        vx30_metrics = compute_vx30_metrics(items, spot_vix=spot_vix, vix_pt_change=vix_pt_change)
 
         res_payload = {
             "regime": regime,
@@ -3208,6 +3572,7 @@ def compute_live_payload() -> Dict[str, Any]:
             "spot_basis": spot_basis,
             "spot_vix": round(float(spot_vix), 2) if (spot_vix is not None and spot_vix > 0) else None,
             "is_gth_spot": bool(is_gth_spot),
+            "vx30": vx30_metrics,
             "contracts": items
         }
         state.vix_futures_data = res_payload
@@ -3216,6 +3581,8 @@ def compute_live_payload() -> Dict[str, Any]:
     if is_live_rth:
         fut_spot_vix = vix_curr
         fut_is_gth_spot = False
+        fut_vix_pt_chg = curr_y
+        fut_session_iso = today_et.replace('-', '')
     elif win["is_vix_gth_window"]:
         if "LIVE" in live_vix_src and live_vix_val and live_vix_val > 0:
             fut_spot_vix = live_vix_val
@@ -3226,12 +3593,84 @@ def compute_live_payload() -> Dict[str, Any]:
         else:
             fut_spot_vix = vix_curr
             fut_is_gth_spot = False
+        if fut_is_gth_spot:
+            fut_ref_v = (state.eod_vix_close or vix_base) if (dtime(3, 15) <= now_et.time() < dtime(9, 15)) else (state.gth_ref_vix if state.gth_ref_vix > 0 else vix_base)
+            fut_vix_pt_chg = (fut_spot_vix - fut_ref_v) if (fut_spot_vix and fut_ref_v) else curr_y
+            fut_session_iso = today_et.replace('-', '')
+        else:
+            fut_vix_pt_chg = curr_y
+            fut_session_iso = (state.active_session_date or today_et).replace('-', '')
     else:
         fut_spot_vix = vix_curr
         fut_is_gth_spot = False
+        fut_vix_pt_chg = curr_y
+        fut_session_iso = (state.active_session_date or today_et).replace('-', '')
 
-    vix_futures_payload = _calc_vix_futures(spot_vix=fut_spot_vix, is_gth_spot=fut_is_gth_spot)
+    vix_futures_payload = _calc_vix_futures(
+        spot_vix=fut_spot_vix,
+        is_gth_spot=fut_is_gth_spot,
+        vix_pt_change=fut_vix_pt_chg,
+        session_date_iso=fut_session_iso,
+        is_closed_session=(not is_live_rth and not fut_is_gth_spot),
+    )
     is_futures_full_inv = bool(vix_futures_payload.get("regime") == "FULL BACKWARDATION")
+
+    # Calendar Artifact Shield & Futures Confirmation (SPX)
+    raw_residual_pts = float(residual_pts)
+    cal_sess_date = today_et if is_live_rth else (state.active_session_date or today_et)
+    prior_date_for_cal = None
+    if not state.df_spotvol.empty:
+        prior_candidates = [str(d)[:10] for d in state.df_spotvol.index if str(d)[:10] < cal_sess_date]
+        if prior_candidates:
+            prior_date_for_cal = prior_candidates[-1]
+    cal_adj = estimate_calendar_adjustment(cal_sess_date, prior_date_for_cal, vix_base, state.calendar_params)
+    ov_conf = evaluate_overvix_confirmation(
+        raw_residual_pts=raw_residual_pts,
+        expected_vix_pt=expected_vix_pt,
+        vix_pt_change=curr_y,
+        calendar_adj=cal_adj,
+        threshold_pts=state.spx_threshold_pts,
+        vx30_metrics=vix_futures_payload.get("vx30"),
+        vix3m_pt_change=vix3m_pt,
+        beta_vix3m=state.calendar_params.get("beta_vix3m", 0.55),
+        is_backwardation=is_inverted,
+    )
+    residual_pts = ov_conf["clean_residual_pts"] if state.overvix_cal_mode == "calendar_clean" else raw_residual_pts
+    is_overvixed = bool(residual_pts >= state.spx_threshold_pts)
+
+    # Overnight (Prior Close -> 09:30 Open) vs. Intraday (09:30 Open -> Current) Residual Split
+    if is_live_rth:
+        split_prior_spx, split_prior_vix = spx_base, vix_base
+    elif state.prior_spx_close > 0 and state.prior_vix_close > 0 and abs(spx_curr - state.latest_spx_close) < 1e-4:
+        split_prior_spx, split_prior_vix = state.prior_spx_close, state.prior_vix_close
+    else:
+        split_prior_spx, split_prior_vix = spx_base, vix_base
+
+    split_open_spx, split_open_vix, split_open_time = None, None, "09:30"
+    if not state.df_spx_vix_1d.empty and str(state.df_spx_vix_1d.index[0])[:10] == cal_sess_date:
+        split_open_spx = float(state.df_spx_vix_1d['spx'].iloc[0])
+        split_open_vix = float(state.df_spx_vix_1d['vix'].iloc[0])
+        idx0_str = str(state.df_spx_vix_1d.index[0])
+        if len(idx0_str) >= 16:
+            split_open_time = idx0_str[11:16]
+    elif state.df_daily_ohlc is not None and not state.df_daily_ohlc.empty and cal_sess_date in state.df_daily_ohlc.index:
+        ohlc_r = state.df_daily_ohlc.loc[cal_sess_date]
+        if 'spx_open' in state.df_daily_ohlc.columns and pd.notna(ohlc_r['spx_open']) and float(ohlc_r['spx_open']) > 0:
+            split_open_spx = float(ohlc_r['spx_open'])
+        if 'vix_open' in state.df_daily_ohlc.columns and pd.notna(ohlc_r['vix_open']) and float(ohlc_r['vix_open']) > 0:
+            split_open_vix = float(ohlc_r['vix_open'])
+
+    ov_split = compute_overnight_intraday_split(
+        prior_spx=split_prior_spx,
+        prior_vix=split_prior_vix,
+        open_spx=split_open_spx,
+        open_vix=split_open_vix,
+        curr_spx=spx_curr,
+        curr_vix=vix_curr,
+        slope=state.slope,
+        intercept=state.intercept,
+        open_time=split_open_time,
+    )
 
     # Master Confluence Signals (SPX)
     is_dual_alert = bool(is_overvixed and is_inverted)
@@ -3245,33 +3684,59 @@ def compute_live_payload() -> Dict[str, Any]:
     is_inversion_alert = bool(is_inverted and not is_overvixed)
     is_normal = bool(not is_overvixed and not is_inverted and not is_volcano_alert and not is_coiled_alert)
 
+    if ov_conf.get("status") == "ARTIFACT":
+        conf_suffix = f" [Caution: Unconfirmed by {ov_conf.get('source', 'VX30')} — likely calendar artifact]"
+    elif ov_conf.get("status") == "CONFIRMED":
+        conf_suffix = f" [{ov_conf.get('badge', 'FUT CONFIRMED')}]"
+    else:
+        conf_suffix = ""
+
+    vvix_divergence = "NONE"
+    if vvix_curr > 0 and vix_curr > 0:
+        if is_overvixed and curr_y > 0 and vvix_pt < 0:
+            vvix_divergence = "VOL_EXHAUSTION"
+        elif vvix_curr >= 115.0 and vvix_pt >= 3.0:
+            vvix_divergence = "VOL_ACCELERATION"
+
+    short_vol_notes = []
+    if is_front_kink and ratio_9d_30d is not None:
+        short_vol_notes.append(f"9D/30D Kink {ratio_9d_30d:.3f}")
+    if vvix_curr >= 120.0:
+        short_vol_notes.append(f"VVIX Extreme {vvix_curr:.1f}")
+    if vvix_divergence == "VOL_EXHAUSTION":
+        short_vol_notes.append("VVIX Exhaustion Roll-Over")
+    elif vvix_divergence == "VOL_ACCELERATION":
+        short_vol_notes.append("VVIX Acceleration")
+    short_vol_suffix = f" [{' | '.join(short_vol_notes)}]" if short_vol_notes else ""
+
     if is_dual_alert:
         confluence_tag = "CAPITULATION DUAL ALERT"
         confluence_desc = "High-Conviction Mean-Reversion Long: Overvix Triggered + Vol Curve Inverted (Backwardation)"
         if is_futures_full_inv:
             confluence_desc += " [VIX Futures: Full Backwardation]"
+        confluence_desc += conf_suffix + short_vol_suffix
     elif is_volcano_alert:
         confluence_tag = "VOLCANO SHOCK WARNING"
         skew_txt = f"Norm RR={spx_rr_norm:.2f} (+{spx_rr_val:.2f} pts)" if (spx_rr_norm is not None and spx_rr_val is not None) else f"+{spx_rr_val:.2f} pts"
-        confluence_desc = f"Volcano Confluence: Implied Correlation is coiled ({cor1m_val:.1f} < 8.0) while 30D 25Δ Skew is elevated ({skew_txt}). High risk of correlation shock."
+        confluence_desc = f"Volcano Confluence: Implied Correlation is coiled ({cor1m_val:.1f} < 8.0) while 30D 25Δ Skew is elevated ({skew_txt}). High risk of correlation shock.{short_vol_suffix}"
     elif is_coiled_alert:
         confluence_tag = "DISPERSION COILED (< 8.0)"
-        confluence_desc = f"Extreme Single-Stock Dispersion (COR1M: {cor1m_val:.2f} < 8.0). Index volatility compressed; vulnerable to correlation shock."
+        confluence_desc = f"Extreme Single-Stock Dispersion (COR1M: {cor1m_val:.2f} < 8.0). Index volatility compressed; vulnerable to correlation shock.{short_vol_suffix}"
     elif is_overvix_alert:
         confluence_tag = "OVERVIX ALERT"
-        confluence_desc = f"Spot-Vol Shock: VIX is {residual_pts:+.2f} pts above expected line."
+        confluence_desc = f"Spot-Vol Shock: VIX is {residual_pts:+.2f} pts above expected line.{conf_suffix}{short_vol_suffix}"
     elif is_inversion_alert:
         confluence_tag = "FULL CURVE BACKWARDATION" if is_futures_full_inv else "TERM STRUCTURE INVERTED"
         if is_futures_full_inv:
-            confluence_desc = f"Deep Systemic Stress: VIX/VIX3M Inverted ({ratio:.4f}) + VIX Futures in Full Backwardation (M1/M2: {vix_futures_payload.get('m1_m2_pct', 0.0):+.2f}%)."
+            confluence_desc = f"Deep Systemic Stress: VIX/VIX3M Inverted ({ratio:.4f}) + VIX Futures in Full Backwardation (M1/M2: {vix_futures_payload.get('m1_m2_pct', 0.0):+.2f}%).{short_vol_suffix}"
         else:
-            confluence_desc = f"Backwardation: Front-month VIX exceeds 90-day VIX3M (Ratio: {ratio:.4f})."
+            confluence_desc = f"Backwardation: Front-month VIX exceeds 90-day VIX3M (Ratio: {ratio:.4f}).{short_vol_suffix}"
     elif is_flattening:
         confluence_tag = "CURVE FLATTENING"
-        confluence_desc = f"Pre-Panic: Volatility curve flattening towards 1.00 (Ratio: {ratio:.4f})."
+        confluence_desc = f"Pre-Panic: Volatility curve flattening towards 1.00 (Ratio: {ratio:.4f}).{short_vol_suffix}"
     else:
         confluence_tag = "NORMAL REGIME"
-        confluence_desc = f"Normal Contango: Vol term structure normal ({ratio:.4f}). Normal spot-vol ({residual_pts:+.2f} pts)."
+        confluence_desc = f"Normal Contango: Vol term structure normal ({ratio:.4f}). Normal spot-vol ({residual_pts:+.2f} pts).{short_vol_suffix}"
 
     # Master Confluence Signals (NDX)
     if is_overvxned and is_inverted:
@@ -3315,6 +3780,13 @@ def compute_live_payload() -> Dict[str, Any]:
         gth_overvix = {
             "expected_vix_pt": round(expected_vix_pt, 2),
             "residual_pts": round(residual_pts, 2),
+            "raw_residual_pts": round(raw_residual_pts, 2),
+            "clean_residual_pts": ov_conf["clean_residual_pts"],
+            "calendar_effect_pts": ov_conf["calendar_effect_pts"],
+            "cal_mode": state.overvix_cal_mode,
+            "calendar": cal_adj,
+            "confirmation": ov_conf,
+            "split": ov_split,
             "is_overvixed": is_overvixed,
             "status": "OVERVIXED" if is_overvixed else "NORMAL"
         }
@@ -3366,8 +3838,33 @@ def compute_live_payload() -> Dict[str, Any]:
         g_x = ((syn_spx_raw - g_ref_spx) / g_ref_spx) * 100.0 if g_ref_spx > 0 else 0.0
         g_y = g_vix_raw - g_ref_vix
         g_exp = g_intercept + g_slope * g_x
-        g_res = g_y - g_exp
+        g_raw_res = g_y - g_exp
+        g_cal_adj = estimate_calendar_adjustment(gth_sess_date or today_et, prior_date_for_cal, g_ref_vix, state.calendar_params)
+        g_ov_conf = evaluate_overvix_confirmation(
+            raw_residual_pts=g_raw_res,
+            expected_vix_pt=g_exp,
+            vix_pt_change=g_y,
+            calendar_adj=g_cal_adj,
+            threshold_pts=state.spx_threshold_pts,
+            vx30_metrics=vix_futures_payload.get("vx30"),
+            vix3m_pt_change=vix3m_pt,
+            beta_vix3m=state.calendar_params.get("beta_vix3m", 0.55),
+            is_backwardation=is_inverted,
+        )
+        g_res = g_ov_conf["clean_residual_pts"] if state.overvix_cal_mode == "calendar_clean" else g_raw_res
         g_over = bool(g_res >= state.spx_threshold_pts)
+        is_premarket_gth = (dtime(3, 15) <= now_et.time() < dtime(9, 15))
+        g_split = compute_overnight_intraday_split(
+            prior_spx=g_ref_spx,
+            prior_vix=g_ref_vix,
+            open_spx=None if is_premarket_gth else split_open_spx,
+            open_vix=None if is_premarket_gth else split_open_vix,
+            curr_spx=syn_spx_raw,
+            curr_vix=g_vix_raw,
+            slope=g_slope,
+            intercept=g_intercept,
+            open_time=split_open_time,
+        )
 
         gth_syn_spx = round(syn_spx_raw, 2)
         gth_pct = round(g_x, 2)
@@ -3379,6 +3876,13 @@ def compute_live_payload() -> Dict[str, Any]:
         gth_overvix = {
             "expected_vix_pt": round(g_exp, 2),
             "residual_pts": round(g_res, 2),
+            "raw_residual_pts": round(g_raw_res, 2),
+            "clean_residual_pts": g_ov_conf["clean_residual_pts"],
+            "calendar_effect_pts": g_ov_conf["calendar_effect_pts"],
+            "cal_mode": state.overvix_cal_mode,
+            "calendar": g_cal_adj,
+            "confirmation": g_ov_conf,
+            "split": g_split,
             "is_overvixed": g_over,
             "status": "OVERVIXED" if g_over else "NORMAL"
         }
@@ -3465,6 +3969,13 @@ def compute_live_payload() -> Dict[str, Any]:
             gth_overvix = {
                 "expected_vix_pt": round(g_exp, 2),
                 "residual_pts": round(g_res, 2),
+                "raw_residual_pts": round(g_res, 2),
+                "clean_residual_pts": ov_conf["clean_residual_pts"],
+                "calendar_effect_pts": ov_conf["calendar_effect_pts"],
+                "cal_mode": state.overvix_cal_mode,
+                "calendar": cal_adj,
+                "confirmation": ov_conf,
+                "split": ov_split,
                 "is_overvixed": g_over,
                 "status": "OVERVIXED" if g_over else "NORMAL"
             }
@@ -3479,6 +3990,13 @@ def compute_live_payload() -> Dict[str, Any]:
             gth_overvix = {
                 "expected_vix_pt": round(expected_vix_pt, 2),
                 "residual_pts": round(residual_pts, 2),
+                "raw_residual_pts": round(raw_residual_pts, 2),
+                "clean_residual_pts": ov_conf["clean_residual_pts"],
+                "calendar_effect_pts": ov_conf["calendar_effect_pts"],
+                "cal_mode": state.overvix_cal_mode,
+                "calendar": cal_adj,
+                "confirmation": ov_conf,
+                "split": ov_split,
                 "is_overvixed": is_overvixed,
                 "status": "OVERVIXED" if is_overvixed else "NORMAL"
             }
@@ -3607,14 +4125,44 @@ def compute_live_payload() -> Dict[str, Any]:
                 "current": round(vix3m_curr, 2),
                 "pt_change": round(vix3m_pt, 2),
                 "source": vix3m_src if is_live_rth else f"OFFICIAL SETTLEMENT{src_suffix}"
+            },
+            "vix9d": {
+                "current": round(vix9d_curr, 2) if vix9d_curr > 0 else None,
+                "pt_change": round(vix9d_pt, 2) if vix9d_curr > 0 else None,
+                "source": vix9d_src if is_live_rth else f"OFFICIAL SETTLEMENT{src_suffix}"
+            },
+            "vvix": {
+                "current": round(vvix_curr, 2) if vvix_curr > 0 else None,
+                "pt_change": round(vvix_pt, 2) if vvix_curr > 0 else None,
+                "source": vvix_src if is_live_rth else f"OFFICIAL SETTLEMENT{src_suffix}"
             }
         },
         "reference_closes": {
             "spx": round(state.latest_spx_close, 2),
             "vix": round(state.latest_vix_close, 2),
             "vix3m": round(state.latest_vix3m_close, 2),
+            "vix9d": round(state.latest_vix9d_close, 2) if state.latest_vix9d_close > 0 else None,
+            "vvix": round(state.latest_vvix_close, 2) if state.latest_vvix_close > 0 else None,
             "ndx": round(state.latest_ndx_close, 2),
             "vxn": round(state.latest_vxn_close, 2),
+        },
+        "vix9d": {
+            "current": round(vix9d_curr, 2) if vix9d_curr > 0 else None,
+            "pt_change": round(vix9d_pt, 2) if vix9d_curr > 0 else None,
+            "ratio_9d_30d": round(ratio_9d_30d, 4) if ratio_9d_30d is not None else None,
+            "is_front_kink": is_front_kink,
+            "regime": vix9d_regime,
+            "intraday_high_ratio": round(state.intraday_high_ratio_9d_30d, 4) if state.intraday_high_ratio_9d_30d > 0 else None,
+            "intraday_low_ratio": round(state.intraday_low_ratio_9d_30d, 4) if state.intraday_low_ratio_9d_30d > 0 else None,
+        },
+        "vvix": {
+            "current": round(vvix_curr, 2) if vvix_curr > 0 else None,
+            "pt_change": round(vvix_pt, 2) if vvix_curr > 0 else None,
+            "vvix_vix_ratio": round(vvix_vix_ratio, 3) if vvix_vix_ratio is not None else None,
+            "regime": vvix_regime,
+            "divergence": vvix_divergence,
+            "intraday_high": round(state.intraday_high_vvix, 2) if state.intraday_high_vvix > 0 else None,
+            "intraday_low": round(state.intraday_low_vvix, 2) if state.intraday_low_vvix > 0 else None,
         },
         "model": {
             "r_squared": round(state.r_squared, 4),
@@ -3622,11 +4170,19 @@ def compute_live_payload() -> Dict[str, Any]:
             "vol_slope": round(state.vol_slope, 4),
             "intercept": round(state.intercept, 4),
             "window_days": state.window_days,
-            "threshold_pts": round(state.spx_threshold_pts, 2)
+            "threshold_pts": round(state.spx_threshold_pts, 2),
+            "overvix_cal_mode": state.overvix_cal_mode
         },
         "overvix": {
             "expected_vix_pt": round(expected_vix_pt, 2),
             "residual_pts": round(residual_pts, 2),
+            "raw_residual_pts": round(raw_residual_pts, 2),
+            "clean_residual_pts": ov_conf["clean_residual_pts"],
+            "calendar_effect_pts": ov_conf["calendar_effect_pts"],
+            "cal_mode": state.overvix_cal_mode,
+            "calendar": cal_adj,
+            "confirmation": ov_conf,
+            "split": ov_split,
             "is_overvixed": is_overvixed,
             "status": "OVERVIXED" if is_overvixed else "NORMAL"
         },
@@ -3866,6 +4422,8 @@ async def lifespan(app: FastAPI):
             if state.spx_contract: state.ib.cancelMktData(state.spx_contract)
             if state.vix_contract: state.ib.cancelMktData(state.vix_contract)
             if state.vix3m_contract: state.ib.cancelMktData(state.vix3m_contract)
+            if state.vix9d_contract and state.vix9d_contract.conId: state.ib.cancelMktData(state.vix9d_contract)
+            if state.vvix_contract and state.vvix_contract.conId: state.ib.cancelMktData(state.vvix_contract)
             if state.ndx_contract: state.ib.cancelMktData(state.ndx_contract)
             if state.vxn_contract: state.ib.cancelMktData(state.vxn_contract)
             if state.es_contract: state.ib.cancelMktData(state.es_contract)
@@ -4022,20 +4580,40 @@ async def get_bootstrap():
     corr_ndx_1y = format_corr_df(state.df_ndx_vxn_1y, 'ndx_pct', 'vxn_pt', is_daily=True)
     corr_ndx_max = format_corr_df(state.df_ndx_vxn_max, 'ndx_pct', 'vxn_pt', is_daily=True)
 
-    # Format Term Structure across 8 horizons
+    # Format Term Structure across 8 horizons (includes nullable VIX9D & VVIX series)
     def format_ts_df(df, is_daily=False):
         if df.empty or 'vix' not in df.columns or 'vix3m' not in df.columns:
-            return {"times": [], "dates": [], "vix": [], "vix3m": [], "ratio": []}
+            return {
+                "times": [], "dates": [], "vix": [], "vix3m": [], "ratio": [],
+                "vix9d": [], "ratio_9d_30d": [], "vvix": [], "vvix_vix_ratio": []
+            }
         if is_daily:
             times = [str(d)[:10] for d in df.index]
         else:
             times = to_eastern_dt_list(df.index)
+
+        def _nullable_col(col_name: str, decimals: int):
+            if col_name not in df.columns:
+                return []
+            out = []
+            for val in df[col_name].tolist():
+                try:
+                    fv = float(val)
+                    out.append(round(fv, decimals) if math.isfinite(fv) else None)
+                except (TypeError, ValueError):
+                    out.append(None)
+            return out
+
         return {
             "times": times,
             "dates": times,
             "vix": [round(float(v), 2) for v in df['vix'].tolist()],
             "vix3m": [round(float(v), 2) for v in df['vix3m'].tolist()],
-            "ratio": [round(float(v), 4) for v in df['ratio'].tolist()] if 'ratio' in df.columns else []
+            "ratio": [round(float(v), 4) for v in df['ratio'].tolist()] if 'ratio' in df.columns else [],
+            "vix9d": _nullable_col('vix9d', 2),
+            "ratio_9d_30d": _nullable_col('ratio_9d_30d', 4),
+            "vvix": _nullable_col('vvix', 2),
+            "vvix_vix_ratio": _nullable_col('vvix_vix_ratio', 3),
         }
 
     ts_1d = format_ts_df(state.df_ts_1d)
@@ -4374,6 +4952,7 @@ class ConfigRequest(BaseModel):
     vrp_mode: Optional[str] = None
     vrp_fixed_pts: Optional[float] = None
     fair_vix_blend: Optional[str] = None
+    overvix_cal_mode: Optional[str] = None
 
 
 @app.post("/api/config")
@@ -4400,6 +4979,8 @@ async def post_config(req: ConfigRequest):
     if req.fair_vix_blend in ("equal", "r2_weighted", "pdv_only", "quad_only") and req.fair_vix_blend != state.fair_vix_blend:
         state.fair_vix_blend = req.fair_vix_blend
         fv_changed = True
+    if req.overvix_cal_mode in ("raw", "calendar_clean"):
+        state.overvix_cal_mode = req.overvix_cal_mode
 
     if req.window is not None and req.window != state.window_days:
         state.window_days = int(req.window)
@@ -4423,6 +5004,7 @@ async def post_config(req: ConfigRequest):
         "vrp_mode": state.vrp_mode,
         "vrp_fixed_pts": state.vrp_fixed_pts,
         "fair_vix_blend": state.fair_vix_blend,
+        "overvix_cal_mode": state.overvix_cal_mode,
     }
 
 
