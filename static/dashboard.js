@@ -2804,7 +2804,7 @@ function renderTermStructureChart(tf = '1D') {
       name: '9D / 30D',
       mode: 'lines',
       connectgaps: false,
-      line: { color: '#F472B6', width: 1.5, dash: 'dash' },
+      line: { color: '#F472B6', width: 1.8, dash: '3px,2px' },
       xaxis: 'x',
       yaxis: 'y2',
       hoverinfo: 'skip'
@@ -3477,7 +3477,7 @@ function harmonizeIntradayWithSettlements(c, isNdx, targetTf = currentCorrTf) {
   const latestDayCompleted = isDaySessionCompleted(latestDay, latestDayIndices);
 
   if (latestDayCompleted) {
-    if (!officialCloses[latestDay] && cachedBootstrap && cachedBootstrap.reference_closes) {
+    if (!officialCloses[latestDay] && cachedBootstrap && cachedBootstrap.reference_closes && cachedBootstrap.reference_closes.date === latestDay) {
       const refSpot = isNdx
         ? (cachedBootstrap.reference_closes ? cachedBootstrap.reference_closes.ndx : (cachedBootstrap.ndx && cachedBootstrap.ndx.market ? cachedBootstrap.ndx.market.current : null))
         : (cachedBootstrap.reference_closes ? cachedBootstrap.reference_closes.spx : (cachedBootstrap.market && cachedBootstrap.market.spx ? cachedBootstrap.market.spx.current : null));

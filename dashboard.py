@@ -272,6 +272,7 @@ class DashboardState:
         self.ndx_intercept: float = 0.0
 
         # Reference closes (SPX / VIX / VIX3M / VIX9D / VVIX)
+        self.latest_ref_date: Optional[str] = None
         self.latest_spx_close: float = 0.0
         self.latest_vix_close: float = 0.0
         self.latest_vix3m_close: float = 0.0
@@ -1559,6 +1560,7 @@ def compute_spotvol_baselines(df_daily: pd.DataFrame, active_sess_date: Optional
     state.r_squared = float(r_value ** 2)
     state.vol_slope = float(1.0 / slope) if slope != 0 else 0.0
 
+    state.latest_ref_date = str(state.df_spotvol.index[-1])[:10]
     state.latest_spx_close = float(state.df_spotvol['spx_close'].iloc[-1])
     state.latest_vix_close = float(state.df_spotvol['vix_close'].iloc[-1])
     state.prior_spx_close = float(state.df_spotvol['spx_close'].iloc[-2]) if len(state.df_spotvol) > 1 else state.latest_spx_close
@@ -1824,7 +1826,54 @@ def apply_multi_timeframe_pool(dfs_pool: Dict[str, pd.DataFrame], df_daily: pd.D
                     state.prior_vvix_close = float(vv_valid.iloc[-2]) if len(vv_valid) > 1 else state.latest_vvix_close
 
 
-async def hydrate_deep_history_background(active_sess_date: Optional[str], today_et: str):
+def _is_core_cache_fresh(
+    existing_cache: Optional[Dict[str, Any]],
+    today_et: str,
+    expected_daily_date: Optional[str] = None,
+) -> bool:
+    """Return True only when disk cache matches today_et and includes all expected completed sessions."""
+    if not isinstance(existing_cache, dict):
+        return False
+    existing_dfs_1m = existing_cache.get('dfs_1m') or {}
+    existing_dfs_pool = existing_cache.get('dfs_pool') or {}
+    existing_df_daily = existing_cache.get('df_daily', pd.DataFrame())
+    if not isinstance(existing_df_daily, pd.DataFrame) or len(existing_df_daily) < 650:
+        return False
+    latest_daily_date = max((str(x)[:10] for x in existing_df_daily.index), default='')
+    daily_up_to_date = (not expected_daily_date) or (latest_daily_date >= expected_daily_date)
+    return bool(
+        existing_cache.get('cache_date', '') >= today_et
+        and daily_up_to_date
+        and not existing_dfs_pool.get('spx', pd.DataFrame()).empty
+        and not existing_dfs_1m.get('spx', pd.DataFrame()).empty
+    )
+
+
+def _day_last_from_bars(
+    bars_10d: Any,
+    bars_1d: Any,
+    col_name: str,
+    target_date: str,
+    active_sess_date: Optional[str],
+    fallback_val: float,
+) -> float:
+    """Extract the last bar close for target_date from 10D bars, falling back to 1D bars or fallback_val."""
+    for s_bars, only_if_active in ((bars_10d, False), (bars_1d, True)):
+        if only_if_active and target_date != active_sess_date:
+            continue
+        ser = s_bars if isinstance(s_bars, pd.Series) else safe_to_series(s_bars, col_name)
+        if ser is not None and not ser.empty:
+            day_ser = ser.loc[[str(idx)[:10] == target_date for idx in ser.index]].dropna()
+            if not day_ser.empty:
+                return float(day_ser.iloc[-1])
+    return fallback_val
+
+
+async def hydrate_deep_history_background(
+    active_sess_date: Optional[str],
+    today_et: str,
+    expected_daily_date: Optional[str] = None,
+):
     """
     Background worker that fetches 1M (5-min), 6M (30-min) and 3Y (1-day) bars from IBKR in paced batches
     (<= 5 simultaneous requests with pause to prevent IBKR error 162 pacing violations),
@@ -1851,11 +1900,8 @@ async def hydrate_deep_history_background(active_sess_date: Optional[str], today
         existing_dfs_pool = existing_cache.get('dfs_pool', {})
         existing_df_daily = existing_cache.get('df_daily', pd.DataFrame())
 
-        core_cache_fresh = (
-            existing_cache.get('cache_date', '') >= today_et
-            and len(existing_df_daily) >= 650
-            and not existing_dfs_pool.get('spx', pd.DataFrame()).empty
-            and not existing_dfs_1m.get('spx', pd.DataFrame()).empty
+        core_cache_fresh = _is_core_cache_fresh(
+            existing_cache, today_et, expected_daily_date=expected_daily_date
         )
 
         dfs_1m = dict(existing_dfs_1m) if isinstance(existing_dfs_1m, dict) else {}
@@ -2107,6 +2153,7 @@ async def refresh_historical_data():
         cache_data = load_history_cache()
         need_background_hydration = False
         daily_ref_df = pd.DataFrame()
+        cached_df_daily = pd.DataFrame()
         cached_dfs = {}
         cached_dfs_1m = {}
         has_today_in_1m = False
@@ -2172,9 +2219,6 @@ async def refresh_historical_data():
             compute_spotvol_baselines(df_daily_init, active_sess_date, today_et)
             need_background_hydration = True
 
-        if need_background_hydration and not state.is_hydrating_deep_history and (time.time() - state.last_deep_hydration_ts >= 600.0):
-            asyncio.create_task(hydrate_deep_history_background(active_sess_date, today_et))
-
         # 2B. Compute ES-SPX Official Settlement Basis & Stitch 1D_GTH / 5D_GTH / 10D_GTH
         _merge_daily_ohlc(safe_to_ohlc_df(b_spx_d, 'spx'))
         s_spx_d = safe_to_series(b_spx_d, 'spx')
@@ -2205,6 +2249,9 @@ async def refresh_historical_data():
         # Synchronize daily baseline DataFrame with official CBOE / exchange settlement daily closes
         rth_finished_today = (now_et.time() >= dtime(16, 0))
         if spx_map and vix_map and not daily_ref_df.empty:
+            daily_ref_df = daily_ref_df.copy()
+            daily_ref_df.index = [str(x)[:10] for x in daily_ref_df.index]
+            daily_ref_df = daily_ref_df[~daily_ref_df.index.duplicated(keep='last')]
             changed_any = False
             for d_str, spx_val in spx_map.items():
                 if d_str in vix_map:
@@ -2214,15 +2261,10 @@ async def refresh_historical_data():
                             daily_ref_df.loc[d_str, 'spx'] = spx_val
                             daily_ref_df.loc[d_str, 'vix'] = vix_val
                             changed_any = True
-                    elif rth_finished_today and d_str == today_et:
-                        df_v3_temp = safe_to_series(b1_vix3m, 'vix3m')
-                        df_n1_temp = safe_to_series(b1_ndx, 'ndx')
-                        df_vx1_temp = safe_to_series(b1_vxn, 'vxn')
-                        df_v9_temp = safe_to_series(b1_vix9d, 'vix9d')
-                        df_vv_temp = safe_to_series(b1_vvix, 'vvix')
-                        vix3m_val = float(df_v3_temp.iloc[-1]) if not df_v3_temp.empty else (state.latest_vix3m_close or vix_val)
-                        ndx_val = float(df_n1_temp.iloc[-1]) if not df_n1_temp.empty else (state.latest_ndx_close or 0.0)
-                        vxn_val = float(df_vx1_temp.iloc[-1]) if not df_vx1_temp.empty else (state.latest_vxn_close or vix_val)
+                    elif (d_str < today_et) or (rth_finished_today and d_str == today_et):
+                        vix3m_val = _day_last_from_bars(b10_vix3m, b1_vix3m, 'vix3m', d_str, active_sess_date, state.latest_vix3m_close or vix_val)
+                        ndx_val = _day_last_from_bars(b10_ndx, b1_ndx, 'ndx', d_str, active_sess_date, state.latest_ndx_close or 0.0)
+                        vxn_val = _day_last_from_bars(b10_vxn, b1_vxn, 'vxn', d_str, active_sess_date, state.latest_vxn_close or vix_val)
                         row_dict = {
                             'spx': spx_val,
                             'vix': vix_val,
@@ -2231,9 +2273,9 @@ async def refresh_historical_data():
                             'vxn': vxn_val
                         }
                         if 'vix9d' in daily_ref_df.columns:
-                            row_dict['vix9d'] = float(df_v9_temp.iloc[-1]) if not df_v9_temp.empty else (state.latest_vix9d_close or np.nan)
+                            row_dict['vix9d'] = _day_last_from_bars(b10_vix9d, b1_vix9d, 'vix9d', d_str, active_sess_date, state.latest_vix9d_close or np.nan)
                         if 'vvix' in daily_ref_df.columns:
-                            row_dict['vvix'] = float(df_vv_temp.iloc[-1]) if not df_vv_temp.empty else (state.latest_vvix_close or np.nan)
+                            row_dict['vvix'] = _day_last_from_bars(b10_vvix, b1_vvix, 'vvix', d_str, active_sess_date, state.latest_vvix_close or np.nan)
                         daily_ref_df.loc[d_str] = row_dict
                         daily_ref_df.sort_index(inplace=True)
                         changed_any = True
@@ -2242,10 +2284,20 @@ async def refresh_historical_data():
                 compute_spotvol_baselines(daily_ref_df, active_sess_date, today_et)
                 apply_multi_timeframe_pool(cached_dfs, daily_ref_df, active_sess_date, today_et, dfs_1m=cached_dfs_1m)
                 try:
-                    c_date = today_et if has_today_in_1m else (cache_data.get('cache_date') if cache_data else '2000-01-01')
-                    save_history_cache(cached_dfs, daily_ref_df, c_date, dfs_1m=cached_dfs_1m)
+                    c_date = (today_et if (has_today_in_1m and not need_background_hydration)
+                              else (cache_data.get('cache_date', '2000-01-01') if cache_data else '2000-01-01'))
+                    save_history_cache(cached_dfs, daily_ref_df, c_date, dfs_1m=cached_dfs_1m, df_daily_ohlc=state.df_daily_ohlc)
                 except Exception as save_err:
                     print(f"[Cache Save Warning] {save_err}")
+
+        if latest_comp_date and not cached_df_daily.empty:
+            cached_last_daily = max((str(x)[:10] for x in cached_df_daily.index), default='')
+            if cached_last_daily < latest_comp_date:
+                need_background_hydration = True
+                state.last_deep_hydration_ts = 0.0
+
+        if need_background_hydration and not state.is_hydrating_deep_history and (time.time() - state.last_deep_hydration_ts >= 600.0):
+            asyncio.create_task(hydrate_deep_history_background(active_sess_date, today_et, expected_daily_date=latest_comp_date))
 
         if latest_comp_date:
             state.eod_spx_close = spx_map.get(latest_comp_date)
@@ -2494,7 +2546,8 @@ async def refresh_historical_data():
                     else:
                         cached_dfs_1m[k] = df_new
             try:
-                save_history_cache(cached_dfs or {}, daily_ref_df, today_et, dfs_1m=cached_dfs_1m)
+                c_date_to_save = (cache_data.get('cache_date', '2000-01-01') if (need_background_hydration and cache_data) else today_et)
+                save_history_cache(cached_dfs or {}, daily_ref_df, c_date_to_save, dfs_1m=cached_dfs_1m, df_daily_ohlc=state.df_daily_ohlc)
             except Exception as e:
                 print(f"[Cache Update Warning] {e}")
 
@@ -4138,6 +4191,7 @@ def compute_live_payload() -> Dict[str, Any]:
             }
         },
         "reference_closes": {
+            "date": state.latest_ref_date,
             "spx": round(state.latest_spx_close, 2),
             "vix": round(state.latest_vix_close, 2),
             "vix3m": round(state.latest_vix3m_close, 2),
