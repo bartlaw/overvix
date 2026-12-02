@@ -166,5 +166,31 @@ body {
   scrollbar-width: none;
 }
 
+/* Chart Panel Fullscreen Mode */
+.chart-fullscreen-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.86);
+  backdrop-filter: blur(4px);
+  z-index: 55;
+}
+.chart-card-fullscreen {
+  position: fixed !important;
+  inset: 12px !important;
+  z-index: 60 !important;
+  width: auto !important;
+  height: calc(100vh - 24px) !important;
+  max-height: calc(100vh - 24px) !important;
+  background-color: #0b1120 !important;
+  border-color: rgba(56, 189, 248, 0.45) !important;
+  box-shadow: 0 25px 60px rgba(0, 0, 0, 0.75) !important;
+  overflow: hidden !important;
+}
+.chart-card-fullscreen .chart-container {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  height: 100% !important;
+}
+
 
 

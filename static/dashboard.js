@@ -2349,6 +2349,7 @@ function buildTsCustomdata(times, vix, vix3m, ratio, vix9d = [], ratio9d = []) {
     const spreadStr = (spread !== null) ? (spread >= 0 ? `+${spread.toFixed(2)} pts` : `${spread.toFixed(2)} pts`) : '-';
     const v9dStr = (typeof v9 === 'number' && !isNaN(v9)) ? v9.toFixed(2) : '-';
     const ratio9dStr = (typeof r9 === 'number' && !isNaN(r9)) ? r9.toFixed(4) : '-';
+    const vixStr = (typeof v === 'number' && !isNaN(v)) ? v.toFixed(2) : '-';
 
     let regimeBadge = '';
     if (typeof r === 'number' && !isNaN(r)) {
@@ -2364,7 +2365,7 @@ function buildTsCustomdata(times, vix, vix3m, ratio, vix9d = [], ratio9d = []) {
       ? `<br>VIX9D (9d): <b>${v9dStr}</b> · 9D/30D: <b>${ratio9dStr}</b>`
       : '';
 
-    return [v3mStr, ratioStr, spreadStr, regimeBadge, shortLine];
+    return [v3mStr, ratioStr, spreadStr, regimeBadge, shortLine, vixStr];
   });
 }
 
@@ -2375,6 +2376,7 @@ function buildVvixCustomdata(times, vvix, vix, vvixRatio) {
     const r = Array.isArray(vvixRatio) ? vvixRatio[i] : null;
     const vStr = (typeof v === 'number' && !isNaN(v)) ? v.toFixed(2) : '-';
     const rStr = (typeof r === 'number' && !isNaN(r)) ? `${r.toFixed(3)}x` : '-';
+    const vvStr = (typeof vv === 'number' && !isNaN(vv)) ? vv.toFixed(2) : '-';
 
     let regimeBadge = '';
     if (typeof vv === 'number' && !isNaN(vv)) {
@@ -2389,7 +2391,7 @@ function buildVvixCustomdata(times, vvix, vix, vvixRatio) {
       }
     }
 
-    return [vStr, rStr, regimeBadge];
+    return [vStr, rStr, regimeBadge, vvStr];
   });
 }
 
@@ -2402,6 +2404,7 @@ function buildTechVolCustomdata(times, vxn, vix, spread, ratio) {
     const viStr = (typeof vi === 'number' && !isNaN(vi)) ? vi.toFixed(2) : '-';
     const spStr = (typeof sp === 'number' && !isNaN(sp)) ? (sp >= 0 ? `+${sp.toFixed(2)} pts` : `${sp.toFixed(2)} pts`) : '-';
     const rStr = (typeof r === 'number' && !isNaN(r)) ? r.toFixed(4) : '-';
+    const vxStr = (typeof vx === 'number' && !isNaN(vx)) ? vx.toFixed(2) : '-';
     
     let regimeBadge = '';
     if (typeof sp === 'number' && !isNaN(sp)) {
@@ -2414,7 +2417,7 @@ function buildTechVolCustomdata(times, vxn, vix, spread, ratio) {
       }
     }
 
-    return [viStr, spStr, rStr, regimeBadge];
+    return [viStr, spStr, rStr, regimeBadge, vxStr];
   });
 }
 
@@ -2463,12 +2466,16 @@ function renderTechVolChart(tf = currentTimeframe) {
   const traceSpread = {
     x: times,
     y: spread,
+    customdata: techCustomdata,
     name: 'Tech Spread (VXN - VIX)',
     mode: 'lines',
     line: { color: '#F59E0B', width: 2 },
     xaxis: 'x',
     yaxis: 'y2',
-    hoverinfo: 'skip'
+    hovertemplate:
+      `<b>%{x|${timeHoverFmt}}</b>%{customdata[3]}<br>` +
+      `Spread (VXN-VIX): <b>%{customdata[1]}</b> · Ratio: <b>%{customdata[2]}</b><br>` +
+      `VXN (Tech): <b>%{customdata[4]}</b> · VIX (Broad): <b>%{customdata[0]}</b><extra></extra>`
   };
 
   const traceEquilibrium = {
@@ -2600,7 +2607,7 @@ function renderTermStructureChart(tf = '1D') {
     const traceVixOverlay = {
       x: times,
       y: vix,
-      name: 'VIX (30d R)',
+      name: 'VIX',
       mode: 'lines',
       line: { color: '#00E5FF', width: 1.2, dash: 'dot' },
       opacity: 0.78,
@@ -2612,13 +2619,16 @@ function renderTermStructureChart(tf = '1D') {
     const traceVvixRatio = {
       x: times,
       y: vvixRatio,
+      customdata: vvCustomdata,
       name: 'VVIX / VIX',
       mode: 'lines',
       connectgaps: false,
       line: { color: '#F59E0B', width: 1.8 },
       xaxis: 'x',
       yaxis: 'y2',
-      hoverinfo: 'skip'
+      hovertemplate:
+        `<b>%{x|${timeHoverFmt}}</b>%{customdata[2]}<br>` +
+        `VVIX / VIX: <b>%{y:.3f}x</b> · VVIX: <b>%{customdata[3]}</b> · VIX (30d): <b>%{customdata[0]}</b><extra></extra>`
     };
 
     const traceElevated = {
@@ -2753,12 +2763,16 @@ function renderTermStructureChart(tf = '1D') {
   const traceRatio = {
     x: times,
     y: ratio,
+    customdata: tsCustomdata,
     name: 'Ratio (VIX/VIX3M)',
     mode: 'lines',
     line: { color: '#E6D385', width: 2 },
     xaxis: 'x',
     yaxis: 'y2',
-    hoverinfo: 'skip'
+    hovertemplate:
+      `<b>%{x|${timeHoverFmt}}</b>%{customdata[3]}<br>` +
+      `Ratio (VIX/VIX3M): <b>%{y:.4f}</b> · Spread: <b>%{customdata[2]}</b><br>` +
+      `VIX (30d): <b>%{customdata[5]}</b> · VIX3M (90d): <b>%{customdata[0]}</b>%{customdata[4]}<extra></extra>`
   };
 
   const traceFlattening = {
@@ -4275,10 +4289,10 @@ function computeZeroAlignedDualRanges(assetPct, volPt, isVolInverted, isBeta = i
   return { range1, range2, alpha };
 }
 
-function computeDualRibbonSeries(times, assetPct, volPt, beta, alpha = 0) {
+function computeDualRibbonSeries(times, assetPct, volPt, beta) {
   if (!times || times.length === 0 || !assetPct || !volPt) return null;
 
-  const vScaled = volPt.map(v => (typeof v === 'number' && !isNaN(v)) ? ((-v + alpha) / beta) : null);
+  const vScaled = volPt.map(v => (typeof v === 'number' && !isNaN(v)) ? (-v / beta) : null);
 
   const vArr = [];
   const minArr = [];
@@ -5056,9 +5070,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
   // Red when Spot < Vol (Negative Overvix Residual: Vol spiked / panic)
   let dualRibbonTraces = null;
   if (isBetaScaled && isVolInverted && times.length > 0) {
-    const isSessionBaseline = (corrAnchor.mode === 'prior_close' || corrAnchor.mode === 'daily_reset' || (!isAnchored && targetTf === '1D'));
-    const alpha = isSessionBaseline ? rawIntercept : 0;
-    const ribbonData = computeDualRibbonSeries(times, assetPct, volPt, beta, alpha);
+    const ribbonData = computeDualRibbonSeries(times, assetPct, volPt, beta);
     if (ribbonData && ribbonData.xArr.length > 0) {
       const traceVolRef1 = {
         x: ribbonData.xArr,
@@ -5386,7 +5398,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
           const assetPct_d = assetPct.slice(seg.start, seg.end);
           const volPt_d = volPt.slice(seg.start, seg.end);
 
-          const ribbonData = computeDualRibbonSeries(times_d, assetPct_d, volPt_d, beta, alpha);
+          const ribbonData = computeDualRibbonSeries(times_d, assetPct_d, volPt_d, beta);
           if (ribbonData && ribbonData.xArr.length > 0) {
             plotTraces.push(
               {
@@ -9167,9 +9179,10 @@ function updateUI(data) {
             x: [dt.times, dt.times, dt.times],
             y: [dt.vxn, dt.vix, dt.spread]
           }, [0, 1, 2]);
+          const techCd = buildTechVolCustomdata(dt.times, dt.vxn, dt.vix, dt.spread, dt.ratio);
           Plotly.restyle('term-structure-chart', {
-            customdata: [buildTechVolCustomdata(dt.times, dt.vxn, dt.vix, dt.spread, dt.ratio)]
-          }, [0]);
+            customdata: [techCd, techCd]
+          }, [0, 2]);
           if (dt.times.length > 0) {
             Plotly.restyle('term-structure-chart', {
               x: [[dt.times[0], liveDt], [dt.times[0], liveDt]]
@@ -9250,9 +9263,10 @@ function updateUI(data) {
                 x: [d1.times, d1.times, d1.times],
                 y: [d1.vvix, d1.vix, d1.vvix_vix_ratio]
               }, [0, 1, 2]);
+              const vvCd = buildVvixCustomdata(d1.times, d1.vvix, d1.vix, d1.vvix_vix_ratio);
               Plotly.restyle('term-structure-chart', {
-                customdata: [buildVvixCustomdata(d1.times, d1.vvix, d1.vix, d1.vvix_vix_ratio)]
-              }, [0]);
+                customdata: [vvCd, vvCd]
+              }, [0, 2]);
               if (d1.times.length > 0) {
                 Plotly.restyle('term-structure-chart', {
                   x: [[d1.times[0], liveDt], [d1.times[0], liveDt], [d1.times[0], liveDt]]
@@ -9269,9 +9283,10 @@ function updateUI(data) {
                 x: [d1.times, d1.times, d1.times, d1.times, d1.times],
                 y: [d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d]
               }, [0, 1, 2, 5, 6]);
+              const tsCd9 = buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d);
               Plotly.restyle('term-structure-chart', {
-                customdata: [buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d)]
-              }, [0]);
+                customdata: [tsCd9, tsCd9]
+              }, [0, 2]);
               if (d1.times.length > 0) {
                 Plotly.restyle('term-structure-chart', {
                   x: [[d1.times[0], liveDt], [d1.times[0], liveDt]]
@@ -9282,9 +9297,10 @@ function updateUI(data) {
                 x: [d1.times, d1.times, d1.times],
                 y: [d1.vix, d1.vix3m, d1.ratio]
               }, [0, 1, 2]);
+              const tsCd = buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d);
               Plotly.restyle('term-structure-chart', {
-                customdata: [buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d)]
-              }, [0]);
+                customdata: [tsCd, tsCd]
+              }, [0, 2]);
               if (d1.times.length > 0) {
                 Plotly.restyle('term-structure-chart', {
                   x: [[d1.times[0], liveDt], [d1.times[0], liveDt]]
@@ -10405,6 +10421,91 @@ function setupTermStructureModeControls() {
   }
 }
 
+function setupChartFullscreenButtons() {
+  const FS_ICON_EXPAND = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2H2v4M10 2h4v4M6 14H2v-4M10 14h4v-4"/></svg>';
+  const FS_ICON_COLLAPSE = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h4V2M14 6h-4V2M2 10h4v4M14 10h-4v4"/></svg>';
+  const backdrop = document.getElementById('chart-fullscreen-backdrop');
+  let activeFs = null;
+
+  const resizeChartSafe = (chartId) => {
+    const el = document.getElementById(chartId);
+    if (!el || typeof Plotly === 'undefined') return;
+    if (el._crosshairV) el._crosshairV.style.display = 'none';
+    if (el._crosshairH) el._crosshairH.style.display = 'none';
+    const doResize = () => {
+      try {
+        Plotly.Plots.resize(el);
+      } catch (err) {
+        console.warn('[Fullscreen] Plotly resize warning:', err);
+      }
+    };
+    requestAnimationFrame(doResize);
+    setTimeout(doResize, 80);
+  };
+
+  const exitChartFullscreen = () => {
+    if (!activeFs) return;
+    const { cardEl, chartId, btnEl } = activeFs;
+    activeFs = null;
+    if (cardEl) cardEl.classList.remove('chart-card-fullscreen');
+    if (backdrop) backdrop.classList.add('hidden');
+    document.body.style.overflow = '';
+    if (btnEl) {
+      btnEl.innerHTML = FS_ICON_EXPAND;
+      btnEl.title = 'Fullscreen';
+      btnEl.classList.remove('text-cyan-300', 'bg-slate-800/80', 'border-slate-700/80');
+    }
+    resizeChartSafe(chartId);
+  };
+
+  const enterChartFullscreen = (cardEl, chartId, btnEl) => {
+    if (!cardEl || !chartId) return;
+    if (activeFs) {
+      if (activeFs.cardEl === cardEl) {
+        exitChartFullscreen();
+        return;
+      }
+      exitChartFullscreen();
+    }
+    cardEl.classList.add('chart-card-fullscreen');
+    if (backdrop) backdrop.classList.remove('hidden');
+    document.body.style.overflow = 'hidden';
+    if (btnEl) {
+      btnEl.innerHTML = FS_ICON_COLLAPSE;
+      btnEl.title = 'Exit Fullscreen (ESC)';
+      btnEl.classList.add('text-cyan-300', 'bg-slate-800/80', 'border-slate-700/80');
+    }
+    activeFs = { cardEl, chartId, btnEl };
+    resizeChartSafe(chartId);
+  };
+
+  document.querySelectorAll('.btn-chart-fs').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const cardId = btn.getAttribute('data-fs-card');
+      const chartId = btn.getAttribute('data-fs-chart');
+      const cardEl = cardId ? document.getElementById(cardId) : btn.closest('div[class*="rounded-xl"]');
+      enterChartFullscreen(cardEl, chartId, btn);
+    });
+  });
+
+  if (backdrop) {
+    backdrop.addEventListener('click', exitChartFullscreen);
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && activeFs) {
+      exitChartFullscreen();
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (activeFs) {
+      resizeChartSafe(activeFs.chartId);
+    }
+  });
+}
+
 // Start Dashboard on load
 window.addEventListener('DOMContentLoaded', () => {
   setupTimeframeButtons();
@@ -10416,6 +10517,7 @@ window.addEventListener('DOMContentLoaded', () => {
   setupOvervixModeTabs();
   setupTermStructureModeControls();
   setupFairVixMonitorControls();
+  setupChartFullscreenButtons();
   initHistoricalControls();
   bootstrapData();
 });
