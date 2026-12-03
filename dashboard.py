@@ -1466,10 +1466,89 @@ def build_gth_stitched_df(
     return {
         "df": df,
         "session_date": session_date,
-        "ref_spx": ref_s,
-        "ref_vix": ref_v,
+        "ref_spx": ref_spx,
+        "ref_vix": ref_vix,
         "rolling_corr": float(df['rolling_corr'].iloc[-1]),
     }
+
+
+def merge_1d_gth_into_5m_df(
+    df_5m: pd.DataFrame,
+    df_1d_gth: pd.DataFrame,
+    max_dates: int,
+    roll_win: int = 78,
+    min_p: int = 20,
+) -> Tuple[pd.DataFrame, float]:
+    """Resample 1-min 1D GTH bars into 5-min closes and merge into a multi-day GTH DataFrame."""
+    fallback_corr = (
+        float(df_5m['rolling_corr'].iloc[-1])
+        if df_5m is not None and not df_5m.empty and 'rolling_corr' in df_5m.columns
+        else -0.75
+    )
+    if df_1d_gth is None or df_1d_gth.empty:
+        return (df_5m, fallback_corr)
+
+    cols = ['spx', 'vix', 'is_gth'] if 'is_gth' in df_1d_gth.columns else ['spx', 'vix']
+    src_1d = df_1d_gth[cols].dropna(subset=['spx', 'vix']).copy()
+    if src_1d.empty:
+        return (df_5m, fallback_corr)
+    if 'is_gth' not in src_1d.columns:
+        src_1d['is_gth'] = 1
+
+    buckets = []
+    valid_mask = []
+    for idx in src_1d.index:
+        ts = str(idx)
+        if len(ts) >= 16:
+            try:
+                mm = (int(ts[14:16]) // 5) * 5
+                buckets.append(f"{ts[:14]}{mm:02d}")
+                valid_mask.append(True)
+                continue
+            except ValueError:
+                pass
+        valid_mask.append(False)
+
+    if not any(valid_mask):
+        return (df_5m, fallback_corr)
+
+    src_1d = src_1d.loc[valid_mask].copy()
+    src_1d['_bucket'] = buckets
+    resampled_1d = src_1d.groupby('_bucket', sort=True).last()
+    resampled_1d.index.name = 'date'
+
+    parts = []
+    if df_5m is not None and not df_5m.empty:
+        base_cols = ['spx', 'vix', 'is_gth'] if 'is_gth' in df_5m.columns else ['spx', 'vix']
+        base = df_5m[base_cols].dropna(subset=['spx', 'vix']).copy()
+        if 'is_gth' not in base.columns:
+            base['is_gth'] = 0
+        base.index = [str(k)[:16] for k in base.index]
+        parts.append(base)
+    parts.append(resampled_1d[['spx', 'vix', 'is_gth']])
+
+    combined = pd.concat(parts, axis=0)
+    combined = combined[~combined.index.duplicated(keep='last')].sort_index()
+    if combined.empty:
+        return (df_5m, fallback_corr)
+
+    if max_dates and max_dates > 0:
+        unique_dates = sorted({str(k)[:10] for k in combined.index})
+        if len(unique_dates) > max_dates:
+            keep_dates = set(unique_dates[-max_dates:])
+            combined = combined.loc[[str(k)[:10] in keep_dates for k in combined.index]].copy()
+
+    combined['is_gth'] = combined['is_gth'].fillna(0).astype(int)
+    ref_s = float(combined['spx'].iloc[0])
+    ref_v = float(combined['vix'].iloc[0])
+    combined['spx_pct'] = (combined['spx'] - ref_s) / ref_s * 100.0 if ref_s > 0 else 0.0
+    combined['vix_pt'] = combined['vix'] - ref_v
+    combined['spx_ret'] = np.log(combined['spx'] / combined['spx'].shift(1))
+    combined['vix_ret'] = np.log(combined['vix'] / combined['vix'].shift(1))
+    combined['rolling_corr'] = (
+        combined['spx_ret'].rolling(roll_win, min_periods=min_p).corr(combined['vix_ret']).fillna(-0.75)
+    )
+    return (combined, float(combined['rolling_corr'].iloc[-1]))
 
 
 def compute_gth_spotvol_baseline(
@@ -2325,15 +2404,17 @@ async def refresh_historical_data():
             s_spx_10d, s_vix_5d_gth, s_es_10d, basis_map, sorted_basis_dates, spx_map, vix_map,
             is_1d=False, roll_win=78, min_p=20
         )
-        state.df_spx_vix_5d_gth = gth_5d_pack["df"]
-        state.corr_5d_gth = gth_5d_pack["rolling_corr"]
+        state.df_spx_vix_5d_gth, state.corr_5d_gth = merge_1d_gth_into_5m_df(
+            gth_5d_pack["df"], state.df_spx_vix_1d_gth, max_dates=5, roll_win=78, min_p=20
+        )
 
         gth_10d_pack = build_gth_stitched_df(
             s_spx_10d, s_vix_10d_gth, s_es_10d, basis_map, sorted_basis_dates, spx_map, vix_map,
             is_1d=False, roll_win=78, min_p=20
         )
-        state.df_spx_vix_10d_gth = gth_10d_pack["df"]
-        state.corr_10d_gth = gth_10d_pack["rolling_corr"]
+        state.df_spx_vix_10d_gth, state.corr_10d_gth = merge_1d_gth_into_5m_df(
+            gth_10d_pack["df"], state.df_spx_vix_1d_gth, max_dates=10, roll_win=78, min_p=20
+        )
 
         if win_info["is_vix_gth_window"] and dtime(3, 15) <= now_et.time() < dtime(9, 30):
             gth_target_date = today_et
@@ -2594,6 +2675,8 @@ async def refresh_gth_intraday():
 
         prev_len = len(state.df_spx_vix_1d_gth) if isinstance(state.df_spx_vix_1d_gth, pd.DataFrame) else 0
         prev_last = str(state.df_spx_vix_1d_gth.index[-1]) if prev_len > 0 else ""
+        prev_5d_len = len(state.df_spx_vix_5d_gth) if isinstance(state.df_spx_vix_5d_gth, pd.DataFrame) else 0
+        prev_5d_last = str(state.df_spx_vix_5d_gth.index[-1]) if prev_5d_len > 0 else ""
 
         gth_1d_pack = build_gth_stitched_df(
             state.cached_spx_2d_series,
@@ -2614,9 +2697,17 @@ async def refresh_gth_intraday():
             state.gth_ref_spx = gth_1d_pack["ref_spx"]
             state.gth_ref_vix = gth_1d_pack["ref_vix"]
             state.current_rolling_corr_gth = gth_1d_pack["rolling_corr"]
+            state.df_spx_vix_5d_gth, state.corr_5d_gth = merge_1d_gth_into_5m_df(
+                state.df_spx_vix_5d_gth, new_df, max_dates=5, roll_win=78, min_p=20
+            )
+            state.df_spx_vix_10d_gth, state.corr_10d_gth = merge_1d_gth_into_5m_df(
+                state.df_spx_vix_10d_gth, new_df, max_dates=10, roll_win=78, min_p=20
+            )
             state.last_gth_bar_refresh_ts = time.time()
             new_last = str(new_df.index[-1])
-            if len(new_df) != prev_len or new_last != prev_last:
+            new_5d_len = len(state.df_spx_vix_5d_gth) if isinstance(state.df_spx_vix_5d_gth, pd.DataFrame) else 0
+            new_5d_last = str(state.df_spx_vix_5d_gth.index[-1]) if new_5d_len > 0 else ""
+            if len(new_df) != prev_len or new_last != prev_last or new_5d_len != prev_5d_len or new_5d_last != prev_5d_last:
                 state.hist_version += 1
     except Exception as ex:
         print(f"[GTH Sync Warning] Lightweight GTH refresh failed: {ex}")

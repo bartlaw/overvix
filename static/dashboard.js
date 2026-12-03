@@ -3490,19 +3490,31 @@ function harmonizeIntradayWithSettlements(c, isNdx, targetTf = currentCorrTf) {
   const latestDayIndices = rawDayMap[latestDay];
   const latestDayCompleted = isDaySessionCompleted(latestDay, latestDayIndices);
 
-  if (latestDayCompleted) {
-    if (!officialCloses[latestDay] && cachedBootstrap && cachedBootstrap.reference_closes && cachedBootstrap.reference_closes.date === latestDay) {
-      const refSpot = isNdx
-        ? (cachedBootstrap.reference_closes ? cachedBootstrap.reference_closes.ndx : (cachedBootstrap.ndx && cachedBootstrap.ndx.market ? cachedBootstrap.ndx.market.current : null))
-        : (cachedBootstrap.reference_closes ? cachedBootstrap.reference_closes.spx : (cachedBootstrap.market && cachedBootstrap.market.spx ? cachedBootstrap.market.spx.current : null));
-      const refVol = isNdx
-        ? (cachedBootstrap.reference_closes ? cachedBootstrap.reference_closes.vxn : (cachedBootstrap.ndx && cachedBootstrap.ndx.market && cachedBootstrap.ndx.market.vxn ? cachedBootstrap.ndx.market.vxn.current : null))
-        : (cachedBootstrap.reference_closes ? cachedBootstrap.reference_closes.vix : (cachedBootstrap.market && cachedBootstrap.market.vix ? cachedBootstrap.market.vix.current : null));
-
-      if (refSpot && refVol) {
-        officialCloses[latestDay] = { spot: refSpot, vol: refVol };
+  const refClosesObj = (cachedBootstrap && cachedBootstrap.reference_closes) ? cachedBootstrap.reference_closes : null;
+  const refDate = refClosesObj && refClosesObj.date ? refClosesObj.date : null;
+  const seedOfficialCloseFromBootstrap = (targetDate) => {
+    if (!targetDate || officialCloses[targetDate]) return;
+    if (!refClosesObj || refDate !== targetDate) return;
+    const refSpot = isNdx
+      ? (refClosesObj.ndx ?? (cachedBootstrap.ndx && cachedBootstrap.ndx.market ? cachedBootstrap.ndx.market.current : null))
+      : (refClosesObj.spx ?? (cachedBootstrap.market && cachedBootstrap.market.spx ? cachedBootstrap.market.spx.current : null));
+    const refVol = isNdx
+      ? (refClosesObj.vxn ?? (cachedBootstrap.ndx && cachedBootstrap.ndx.market && cachedBootstrap.ndx.market.vxn ? cachedBootstrap.ndx.market.vxn.current : null))
+      : (refClosesObj.vix ?? (cachedBootstrap.market && cachedBootstrap.market.vix ? cachedBootstrap.market.vix.current : null));
+    if (refSpot && refVol) {
+      officialCloses[targetDate] = { spot: refSpot, vol: refVol };
+      if (!dailyDatesList.includes(targetDate)) {
+        dailyDatesList = dailyDatesList.concat([targetDate]).sort();
       }
     }
+  };
+
+  if (refDate && (refDate !== latestDay || latestDayCompleted)) {
+    seedOfficialCloseFromBootstrap(refDate);
+  }
+
+  if (latestDayCompleted) {
+    seedOfficialCloseFromBootstrap(latestDay);
   } else {
     delete officialCloses[latestDay];
   }
@@ -3707,10 +3719,12 @@ function computeAnchoredSeries(c, isNdx, targetTf = currentCorrTf) {
     const latestDay = days[days.length - 1];
 
     // Determine prior close anchor for each day
+    const gthSessionDate = (cachedBootstrap && cachedBootstrap.gth) ? cachedBootstrap.gth.session_date : null;
+    const hasGthRef = Boolean(isGthActive && cachedBootstrap && cachedBootstrap.gth && cachedBootstrap.gth.ref_spx && cachedBootstrap.gth.ref_vix);
     const dayPriorCloses = {};
     for (let k = 0; k < days.length; k++) {
       const d = days[k];
-      if (d === latestDay && isGthActive && cachedBootstrap && cachedBootstrap.gth && cachedBootstrap.gth.ref_spx && cachedBootstrap.gth.ref_vix) {
+      if (hasGthRef && gthSessionDate && d === gthSessionDate) {
         dayPriorCloses[d] = {
           spot: cachedBootstrap.gth.ref_spx,
           vol: cachedBootstrap.gth.ref_vix
@@ -3731,21 +3745,16 @@ function computeAnchoredSeries(c, isNdx, targetTf = currentCorrTf) {
           };
         }
       } else {
-        // Day 0: look up latest official close prior to d
+        // Day 0: look up latest official close strictly prior to d
         let refSpot = null;
         let refVol = null;
-        if (isGthActive && cachedBootstrap && cachedBootstrap.gth && cachedBootstrap.gth.ref_spx && cachedBootstrap.gth.ref_vix) {
-          refSpot = cachedBootstrap.gth.ref_spx;
-          refVol = cachedBootstrap.gth.ref_vix;
-        } else {
-          for (let j = dailyDatesList.length - 1; j >= 0; j--) {
-            if (dailyDatesList[j] < d) {
-              const entry = officialCloses[dailyDatesList[j]];
-              if (entry) {
-                refSpot = entry.spot;
-                refVol = entry.vol;
-                break;
-              }
+        for (let j = dailyDatesList.length - 1; j >= 0; j--) {
+          if (dailyDatesList[j] < d) {
+            const entry = officialCloses[dailyDatesList[j]];
+            if (entry) {
+              refSpot = entry.spot;
+              refVol = entry.vol;
+              break;
             }
           }
         }
@@ -9333,65 +9342,83 @@ function updateUI(data) {
       // For multi-day horizons (5D, 10D, 1M), percentage and point changes must be calculated
       // relative to the start of the horizon (spot_raw[0] / vol_raw[0]), NOT today's single-day move!
       if (!isSingleDay) {
-        if (spotRawVal !== null && spotRawVal !== undefined && Array.isArray(crObj.spot_raw) && crObj.spot_raw.length > 0) {
-          const refSpot = crObj.spot_raw[0];
+        const refSpotArr = (Array.isArray(crObj.spx_raw) && crObj.spx_raw.length > 0) ? crObj.spx_raw : crObj.spot_raw;
+        const refVolArr = (Array.isArray(crObj.vix_raw) && crObj.vix_raw.length > 0) ? crObj.vix_raw : crObj.vol_raw;
+        if (spotRawVal !== null && spotRawVal !== undefined && Array.isArray(refSpotArr) && refSpotArr.length > 0) {
+          const refSpot = refSpotArr[0];
           if (refSpot && refSpot > 0) {
             pctVal = ((spotRawVal - refSpot) / refSpot) * 100.0;
           }
         }
-        if (volRawVal !== null && volRawVal !== undefined && Array.isArray(crObj.vol_raw) && crObj.vol_raw.length > 0) {
-          const refVol = crObj.vol_raw[0];
+        if (volRawVal !== null && volRawVal !== undefined && Array.isArray(refVolArr) && refVolArr.length > 0) {
+          const refVol = refVolArr[0];
           if (refVol !== null && refVol !== undefined) {
             ptVal = volRawVal - refVol;
           }
         }
       }
 
+      const syncRawArrays = (mode) => {
+        const pairs = [
+          [spotRawVal, ['spot_raw', 'spx_raw']],
+          [volRawVal, ['vol_raw', 'vix_raw']],
+          [gthFlag, ['is_gth']]
+        ];
+        pairs.forEach(([val, keys]) => {
+          if (val === undefined) return;
+          keys.forEach(k => {
+            if (!Array.isArray(crObj[k])) return;
+            if (mode === 'reset') {
+              crObj[k].length = 0;
+              crObj[k].push(val);
+            } else if (mode === 'replace' && crObj[k].length > 0) {
+              crObj[k][crObj[k].length - 1] = val;
+            } else {
+              crObj[k].push(val);
+            }
+          });
+        });
+      };
+
       if (crObj.times.length > 0) {
         const lastT = crObj.times[crObj.times.length - 1];
         const lastDate = lastT.slice(0, 10);
+        const sameBar = isSingleDay
+          ? (lastT === liveDt || lastT.slice(11, 16) === liveDt.slice(11, 16))
+          : (to5mBucket(lastT) === to5mBucket(liveDt));
         if (liveDate === lastDate) {
-          if (lastT === liveDt || lastT.slice(11, 16) === liveDt.slice(11, 16)) {
+          if (sameBar) {
+            if (!isSingleDay) crObj.times[crObj.times.length - 1] = liveDt;
             crObj.spx_pct[crObj.spx_pct.length - 1] = pctVal;
             crObj.vix_pt[crObj.vix_pt.length - 1] = ptVal;
             crObj.rolling_corr[crObj.rolling_corr.length - 1] = corrVal;
-            if (crObj.spot_raw) crObj.spot_raw[crObj.spot_raw.length - 1] = spotRawVal;
-            if (crObj.vol_raw) crObj.vol_raw[crObj.vol_raw.length - 1] = volRawVal;
-            if (crObj.is_gth && gthFlag !== undefined) crObj.is_gth[crObj.is_gth.length - 1] = gthFlag;
+            syncRawArrays('replace');
           } else {
             crObj.times.push(liveDt);
             crObj.spx_pct.push(pctVal);
             crObj.vix_pt.push(ptVal);
             crObj.rolling_corr.push(corrVal);
-            if (crObj.spot_raw) crObj.spot_raw.push(spotRawVal);
-            if (crObj.vol_raw) crObj.vol_raw.push(volRawVal);
-            if (crObj.is_gth && gthFlag !== undefined) crObj.is_gth.push(gthFlag);
+            syncRawArrays('push');
           }
         } else if (isSingleDay) {
           crObj.times = [liveDt];
           crObj.spx_pct = [pctVal];
           crObj.vix_pt = [ptVal];
           crObj.rolling_corr = [corrVal];
-          if (crObj.spot_raw) crObj.spot_raw = [spotRawVal];
-          if (crObj.vol_raw) crObj.vol_raw = [volRawVal];
-          if (crObj.is_gth && gthFlag !== undefined) crObj.is_gth = [gthFlag];
+          syncRawArrays('reset');
         } else {
           crObj.times.push(liveDt);
           crObj.spx_pct.push(pctVal);
           crObj.vix_pt.push(ptVal);
           crObj.rolling_corr.push(corrVal);
-          if (crObj.spot_raw) crObj.spot_raw.push(spotRawVal);
-          if (crObj.vol_raw) crObj.vol_raw.push(volRawVal);
-          if (crObj.is_gth && gthFlag !== undefined) crObj.is_gth.push(gthFlag);
+          syncRawArrays('push');
         }
       } else {
         crObj.times.push(liveDt);
         crObj.spx_pct.push(pctVal);
         crObj.vix_pt.push(ptVal);
         crObj.rolling_corr.push(corrVal);
-        if (crObj.spot_raw) crObj.spot_raw.push(spotRawVal);
-        if (crObj.vol_raw) crObj.vol_raw.push(volRawVal);
-        if (crObj.is_gth && gthFlag !== undefined) crObj.is_gth.push(gthFlag);
+        syncRawArrays('push');
       }
     };
 
@@ -9557,6 +9584,127 @@ function updateUI(data) {
 // DATA BOOTSTRAP & WEBSOCKET CONNECTION
 // ==============================================================================
 
+function to5mBucket(ts) {
+  if (!ts || ts.length < 16) return ts || '';
+  const mm = parseInt(ts.slice(14, 16), 10);
+  if (isNaN(mm)) return ts.slice(0, 16);
+  return `${ts.slice(0, 14)}${String(Math.floor(mm / 5) * 5).padStart(2, '0')}`;
+}
+
+function syncMultiDayGthFrom1D() {
+  const src1d = cachedCorrGth['1D'];
+  if (!src1d || !Array.isArray(src1d.times) || src1d.times.length === 0) return;
+
+  const sRaw1d = (Array.isArray(src1d.spx_raw) && src1d.spx_raw.length === src1d.times.length) ? src1d.spx_raw : src1d.spot_raw;
+  const vRaw1d = (Array.isArray(src1d.vix_raw) && src1d.vix_raw.length === src1d.times.length) ? src1d.vix_raw : src1d.vol_raw;
+  if (!Array.isArray(sRaw1d) || !Array.isArray(vRaw1d)) return;
+
+  const resampledMap = new Map();
+  for (let i = 0; i < src1d.times.length; i++) {
+    const ts = src1d.times[i];
+    const sVal = sRaw1d[i];
+    const vVal = vRaw1d[i];
+    if (!ts || ts.length < 16 || typeof sVal !== 'number' || typeof vVal !== 'number' || isNaN(sVal) || isNaN(vVal)) continue;
+    const bucket = to5mBucket(ts);
+    resampledMap.set(bucket, {
+      time: bucket,
+      spot: sVal,
+      vol: vVal,
+      corr: (Array.isArray(src1d.rolling_corr) && typeof src1d.rolling_corr[i] === 'number') ? src1d.rolling_corr[i] : -0.75,
+      isGth: (Array.isArray(src1d.is_gth) && src1d.is_gth[i] !== undefined) ? src1d.is_gth[i] : 1
+    });
+  }
+  if (resampledMap.size === 0) return;
+
+  const buckets1d = Array.from(resampledMap.keys()).sort();
+  const last1dBucket = buckets1d[buckets1d.length - 1];
+  const last1dEntry = resampledMap.get(last1dBucket);
+
+  [['5D', 5], ['10D', 10]].forEach(([tf, maxDays]) => {
+    const target = cachedCorrGth[tf];
+    if (!target || !Array.isArray(target.times) || target.times.length === 0) return;
+
+    const tgtSpot = (Array.isArray(target.spx_raw) && target.spx_raw.length === target.times.length) ? target.spx_raw : target.spot_raw;
+    const tgtVol = (Array.isArray(target.vix_raw) && target.vix_raw.length === target.times.length) ? target.vix_raw : target.vol_raw;
+    if (!Array.isArray(tgtSpot) || !Array.isArray(tgtVol)) return;
+
+    const existingSet = new Set(target.times);
+    const hasMissing = buckets1d.some(b => !existingSet.has(b));
+    const lastIdx = target.times.length - 1;
+    const lastTgtTime = target.times[lastIdx];
+    const lastDiffers = (lastTgtTime < last1dBucket) || (
+      lastTgtTime === last1dBucket && (tgtSpot[lastIdx] !== last1dEntry.spot || tgtVol[lastIdx] !== last1dEntry.vol)
+    );
+    if (!hasMissing && !lastDiffers) return;
+
+    const mergedMap = new Map();
+    for (let i = 0; i < target.times.length; i++) {
+      const t = target.times[i];
+      const s = tgtSpot[i];
+      const v = tgtVol[i];
+      if (!t || typeof s !== 'number' || typeof v !== 'number') continue;
+      mergedMap.set(t, {
+        time: t,
+        spot: s,
+        vol: v,
+        corr: (Array.isArray(target.rolling_corr) && typeof target.rolling_corr[i] === 'number') ? target.rolling_corr[i] : -0.75,
+        isGth: (Array.isArray(target.is_gth) && target.is_gth[i] !== undefined) ? target.is_gth[i] : 0
+      });
+    }
+    resampledMap.forEach((val, key) => {
+      mergedMap.set(key, val);
+    });
+
+    const sortedKeys = Array.from(mergedMap.keys()).sort();
+    const uniqueDays = [];
+    const daySeen = new Set();
+    for (let i = 0; i < sortedKeys.length; i++) {
+      const d = sortedKeys[i].slice(0, 10);
+      if (!daySeen.has(d)) {
+        daySeen.add(d);
+        uniqueDays.push(d);
+      }
+    }
+    const keepDays = new Set(uniqueDays.slice(-maxDays));
+    const finalKeys = sortedKeys.filter(k => keepDays.has(k.slice(0, 10)));
+    if (finalKeys.length === 0) return;
+
+    const refSpot = mergedMap.get(finalKeys[0]).spot;
+    const refVol = mergedMap.get(finalKeys[0]).vol;
+    const times = [];
+    const spxPct = [];
+    const vixPt = [];
+    const spotRaw = [];
+    const volRaw = [];
+    const rollingCorr = [];
+    const isGth = [];
+
+    for (let i = 0; i < finalKeys.length; i++) {
+      const row = mergedMap.get(finalKeys[i]);
+      times.push(row.time);
+      spxPct.push(refSpot > 0 ? Math.round(((row.spot - refSpot) / refSpot * 100.0) * 100) / 100 : 0);
+      vixPt.push(Math.round((row.vol - refVol) * 100) / 100);
+      spotRaw.push(row.spot);
+      volRaw.push(row.vol);
+      rollingCorr.push(row.corr);
+      isGth.push(row.isGth);
+    }
+
+    target.times = times;
+    target.dates = times.slice();
+    target.spx_pct = spxPct;
+    target.vix_pt = vixPt;
+    target.ndx_pct = spxPct.slice();
+    target.vxn_pt = vixPt.slice();
+    target.spot_raw = spotRaw;
+    target.vol_raw = volRaw;
+    target.spx_raw = spotRaw.slice();
+    target.vix_raw = volRaw.slice();
+    target.rolling_corr = rollingCorr;
+    target.is_gth = isGth;
+  });
+}
+
 async function bootstrapData() {
   try {
     const res = await fetch('/api/bootstrap');
@@ -9647,6 +9795,7 @@ async function bootstrapData() {
       if (data.intraday_correlation['5D_GTH']) cachedCorrGth['5D'] = data.intraday_correlation['5D_GTH'];
       if (data.intraday_correlation['10D_GTH']) cachedCorrGth['10D'] = data.intraday_correlation['10D_GTH'];
       if (data.intraday_correlation.metrics_gth) cachedCorrGth.metrics = data.intraday_correlation.metrics_gth;
+      syncMultiDayGthFrom1D();
     }
     if (data.overvix && data.overvix.intraday_trail_gth) {
       cachedTrailGth = data.overvix.intraday_trail_gth;
