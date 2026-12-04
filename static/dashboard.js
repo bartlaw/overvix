@@ -4775,7 +4775,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
       paper_bgcolor: 'transparent',
       plot_bgcolor: 'transparent',
       autosize: true,
-      height: 510,
+      height: getChartLayoutHeight('correlation-chart', 510),
       hovermode: 'x',
       dragmode: false,
       clickmode: 'event',
@@ -5698,7 +5698,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
       paper_bgcolor: 'transparent',
       plot_bgcolor: 'transparent',
       autosize: true,
-      height: 510,
+      height: getChartLayoutHeight('correlation-chart', 510),
       hovermode: 'x',
       dragmode: false,
       clickmode: 'event',
@@ -6736,6 +6736,9 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
   const spotPctDailyArr = [];
   const volPtDailyArr = [];
   const fairPtDailyArr = [];
+  const pdvPtDailyArr = [];
+  const m4PtDailyArr = [];
+  const harPtDailyArr = [];
   const stickyX = [];
   const stickyY = [];
   const stickyLineByIdx = {};
@@ -6825,8 +6828,14 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
     spotPctDailyArr.push(typeof baseSpotPct[i] === 'number' ? baseSpotPct[i] : sPct);
     const vHorizonPt = (vVal !== null) ? (vVal - firstRefVol) : 0;
     const fHorizonPt = (cFair !== null) ? (cFair - firstRefVol) : null;
+    const pHorizonPt = (fPdv !== null) ? (fPdv - firstRefVol) : null;
+    const m4HorizonPt = (fM4 !== null) ? (fM4 - firstRefVol) : null;
+    const hHorizonPt = (fHar !== null) ? (fHar - firstRefVol) : null;
     volPtDailyArr.push(Number(vHorizonPt.toFixed(2)));
     fairPtDailyArr.push(fHorizonPt !== null ? Number(fHorizonPt.toFixed(2)) : null);
+    pdvPtDailyArr.push(pHorizonPt !== null ? Number(pHorizonPt.toFixed(2)) : null);
+    m4PtDailyArr.push(m4HorizonPt !== null ? Number(m4HorizonPt.toFixed(2)) : null);
+    harPtDailyArr.push(hHorizonPt !== null ? Number(hHorizonPt.toFixed(2)) : null);
 
     if (cRes !== null && cRes > 0 && ovRes > 0 && sPct > 0 && vVal !== null) {
       stickyX.push(tStr);
@@ -6931,6 +6940,51 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
     harArr[i] !== null ? harArr[i].toFixed(2) : '-'
   ]);
 
+  const appendFvOptionalTraces = (tSeg, seg, sIdx, pdvSeries, m4Series, harSeries, yAxis) => {
+    if (showFvComponents) {
+      traces.push(
+        {
+          x: tSeg,
+          y: pdvSeries.slice(seg.start, seg.end),
+          name: 'PDV-4',
+          legendgroup: 'fv_pdv',
+          showlegend: (sIdx === 0),
+          mode: 'lines',
+          line: { color: '#10B981', width: 1.5, dash: 'dot' },
+          xaxis: 'x',
+          yaxis: yAxis,
+          hoverinfo: 'skip'
+        },
+        {
+          x: tSeg,
+          y: m4Series.slice(seg.start, seg.end),
+          name: 'EWM Quad',
+          legendgroup: 'fv_quad',
+          showlegend: (sIdx === 0),
+          mode: 'lines',
+          line: { color: '#A855F7', width: 1.5, dash: 'dot' },
+          xaxis: 'x',
+          yaxis: yAxis,
+          hoverinfo: 'skip'
+        }
+      );
+    }
+    if (showFvHarSignal) {
+      traces.push({
+        x: tSeg,
+        y: harSeries.slice(seg.start, seg.end),
+        name: 'HAR-RV (Signal)',
+        legendgroup: 'fv_har',
+        showlegend: (sIdx === 0),
+        mode: 'lines',
+        line: { color: '#84CC16', width: 1.5, dash: 'dashdot' },
+        xaxis: 'x',
+        yaxis: yAxis,
+        hoverinfo: 'skip'
+      });
+    }
+  };
+
   if (currentFvDisplayMode === 'beta') {
     fvSegs.forEach((seg, sIdx) => {
       const tSeg = times.slice(seg.start, seg.end);
@@ -6972,6 +7026,7 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
           hoverinfo: 'skip'
         }
       );
+      appendFvOptionalTraces(tSeg, seg, sIdx, pdvPtDailyArr, m4PtDailyArr, harPtDailyArr, 'y2');
     });
     traces.push({
       x: times,
@@ -6983,7 +7038,7 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
       xaxis: 'x',
       yaxis: 'y2',
       showlegend: false,
-      hovertemplate: `<b>%{x|${timeHoverFmt}}</b>%{customdata[6]}<br>${assetLabel}: <b>%{customdata[7]}</b> · ${volLabel}: <b>%{customdata[0]}</b> (%{customdata[8]} pts)<br>${basisInfo.shortName}: <b>%{customdata[1]}</b> (Gap: <b>%{customdata[4]} pts</b>)%{customdata[9]}<extra></extra>`
+      hovertemplate: `<b>%{x|${timeHoverFmt}}</b>%{customdata[6]}<br>${assetLabel}: <b>%{customdata[7]}</b> · ${volLabel}: <b>%{customdata[0]}</b> (%{customdata[8]} pts)<br>${basisInfo.shortName}: <b>%{customdata[1]}</b> (Gap: <b>%{customdata[4]} pts</b>)<br>PDV-4: <b>%{customdata[2]}</b> · EWM Quad: <b>%{customdata[3]}</b> · HAR-RV: <b>%{customdata[10]}</b>%{customdata[9]}<extra></extra>`
     });
   } else {
     fvSegs.forEach((seg, sIdx) => {
@@ -7016,48 +7071,7 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
           hoverinfo: 'skip'
         }
       );
-      if (showFvComponents) {
-        traces.push(
-          {
-            x: tSeg,
-            y: pdvArr.slice(seg.start, seg.end),
-            name: 'PDV-4',
-            legendgroup: 'fv_pdv',
-            showlegend: (sIdx === 0),
-            mode: 'lines',
-            line: { color: '#10B981', width: 1.5, dash: 'dot' },
-            xaxis: 'x',
-            yaxis: 'y',
-            hoverinfo: 'skip'
-          },
-          {
-            x: tSeg,
-            y: m4Arr.slice(seg.start, seg.end),
-            name: 'EWM Quad',
-            legendgroup: 'fv_quad',
-            showlegend: (sIdx === 0),
-            mode: 'lines',
-            line: { color: '#A855F7', width: 1.5, dash: 'dot' },
-            xaxis: 'x',
-            yaxis: 'y',
-            hoverinfo: 'skip'
-          }
-        );
-      }
-      if (showFvHarSignal) {
-        traces.push({
-          x: tSeg,
-          y: harArr.slice(seg.start, seg.end),
-          name: 'HAR-RV (Signal)',
-          legendgroup: 'fv_har',
-          showlegend: (sIdx === 0),
-          mode: 'lines',
-          line: { color: '#84CC16', width: 1.5, dash: 'dashdot' },
-          xaxis: 'x',
-          yaxis: 'y',
-          hoverinfo: 'skip'
-        });
-      }
+      appendFvOptionalTraces(tSeg, seg, sIdx, pdvArr, m4Arr, harArr, 'y');
     });
     traces.push({
       x: times,
@@ -7149,7 +7163,14 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
   let rangeY2 = null;
   if (currentFvDisplayMode === 'beta') {
     const validS = spotPctDailyArr.filter(v => typeof v === 'number' && !isNaN(v));
-    const vAll = volPtDailyArr.concat(fairPtDailyArr).filter(v => typeof v === 'number' && !isNaN(v));
+    let vRawAll = volPtDailyArr.concat(fairPtDailyArr);
+    if (showFvComponents) {
+      vRawAll = vRawAll.concat(pdvPtDailyArr, m4PtDailyArr);
+    }
+    if (showFvHarSignal) {
+      vRawAll = vRawAll.concat(harPtDailyArr);
+    }
+    const vAll = vRawAll.filter(v => typeof v === 'number' && !isNaN(v));
     const sMin = validS.length ? Math.min(...validS) : -1;
     const sMax = validS.length ? Math.max(...validS) : 1;
     const vMin = vAll.length ? Math.min(...vAll) : -2;
@@ -7201,7 +7222,7 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
     paper_bgcolor: 'transparent',
     plot_bgcolor: 'transparent',
     autosize: true,
-    height: 510,
+    height: getChartLayoutHeight('fair-vix-chart', 510),
     hovermode: 'x',
     dragmode: false,
     hoverdistance: 20,
@@ -10570,6 +10591,15 @@ function setupTermStructureModeControls() {
   }
 }
 
+function getChartLayoutHeight(chartId, defaultHeight = 510) {
+  const el = document.getElementById(chartId);
+  if (el && el.closest('.chart-card-fullscreen')) {
+    const h = Math.floor(el.getBoundingClientRect().height);
+    if (h > 200) return h;
+  }
+  return defaultHeight;
+}
+
 function setupChartFullscreenButtons() {
   const FS_ICON_EXPAND = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2H2v4M10 2h4v4M6 14H2v-4M10 14h4v-4"/></svg>';
   const FS_ICON_COLLAPSE = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h4V2M14 6h-4V2M2 10h4v4M14 10h-4v4"/></svg>';
@@ -10581,15 +10611,47 @@ function setupChartFullscreenButtons() {
     if (!el || typeof Plotly === 'undefined') return;
     if (el._crosshairV) el._crosshairV.style.display = 'none';
     if (el._crosshairH) el._crosshairH.style.display = 'none';
+    if (el._fsResizeTimer) {
+      clearTimeout(el._fsResizeTimer);
+      el._fsResizeTimer = null;
+    }
+    if (el._fsResizeRaf) {
+      cancelAnimationFrame(el._fsResizeRaf);
+      el._fsResizeRaf = null;
+    }
+
     const doResize = () => {
       try {
-        Plotly.Plots.resize(el);
+        void el.offsetWidth;
+        if (chartId === 'correlation-chart' || chartId === 'fair-vix-chart') {
+          Plotly.relayout(el, {
+            autosize: true,
+            width: null,
+            height: getChartLayoutHeight(chartId, 510)
+          });
+        } else {
+          Plotly.Plots.resize(el);
+        }
       } catch (err) {
         console.warn('[Fullscreen] Plotly resize warning:', err);
       }
     };
-    requestAnimationFrame(doResize);
-    setTimeout(doResize, 80);
+
+    el._fsResizeRaf = requestAnimationFrame(() => {
+      el._fsResizeRaf = null;
+      doResize();
+    });
+    el._fsResizeTimer = setTimeout(() => {
+      el._fsResizeTimer = null;
+      const svg = el.querySelector('svg.main-svg');
+      const rect = el.getBoundingClientRect();
+      if (!svg || !rect.width || !rect.height) return;
+      const svgW = parseFloat(svg.getAttribute('width') || '0');
+      const svgH = parseFloat(svg.getAttribute('height') || '0');
+      if (Math.abs(svgW - rect.width) > 4 || Math.abs(svgH - rect.height) > 4) {
+        doResize();
+      }
+    }, 120);
   };
 
   const exitChartFullscreen = () => {
