@@ -1466,8 +1466,8 @@ def build_gth_stitched_df(
     return {
         "df": df,
         "session_date": session_date,
-        "ref_spx": ref_spx,
-        "ref_vix": ref_vix,
+        "ref_spx": ref_s,
+        "ref_vix": ref_v,
         "rolling_corr": float(df['rolling_corr'].iloc[-1]),
     }
 
