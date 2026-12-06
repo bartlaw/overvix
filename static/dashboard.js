@@ -20,6 +20,10 @@ let currentAssetPair = 'SPX'; // 'SPX' | 'NDX'
 let tsChartMode = 'ts'; // 'ts' (9D/30D/90D Term Structure) | 'vvix' (Vol-of-Vol Monitor)
 let showVix9dOnChart = true; // Overlay VIX9D (9d) & 9D/30D ratio in Term Structure mode
 let lastTsChartSig = ''; // Tracks active trace layout in #term-structure-chart for safe live WS restyle
+let showCorrSwingDiv = true; // Overlay close-only Swing Sentiment Divergence markers (3M-MAX)
+let cachedSwingDivSpx = null;
+let cachedSwingDivNdx = null;
+let currentSdConfig = { min_days: 5, max_days: 30, min_vix_pts: 0.40, max_spot_dist_pct: 2.5 };
 
 // Historical Mode State
 let currentViewMode = 'live'; // 'live' | 'historical'
@@ -450,6 +454,7 @@ let lastCompositeBlendMode = 'r2_weighted'; // 'r2_weighted' | 'equal'
 let showFvComponents = true;
 let showFvHarSignal = false;
 let showFvOvervixFlow = false;
+let showFvExpirations = true;
 let isMouseHoveringFvChart = false;
 let pendingLiveFvRender = false;
 let currentVrpMode = 'auto';
@@ -511,6 +516,7 @@ const VoiceManager = {
   lastAlertTime: Date.now(),   // Start cooldown timer at page load to prevent instant triggers
   cooldownMs: 60000,
   lastTroughKey: null,
+  lastSwingDivKey: null,
   isInitialized: false,
   selectedVoiceURI: localStorage.getItem('overvix_voice_uri') || '',
 
@@ -579,6 +585,26 @@ const VoiceManager = {
         const phrase = `New ${volLabel} high. ${assetName} ${dir} ${absPct} percent, ${volLabel} at ${vixLevel.toFixed(2)}.`;
         this.speak(phrase);
       }
+    }
+  },
+
+  checkSwingDivergenceAlert(sdPayload, assetName) {
+    if (!sdPayload || !sdPayload.active || sdPayload.phase !== 'CLOSE_WINDOW') return;
+    if (cachedBootstrap && cachedBootstrap.is_historical) return;
+    const act = sdPayload.active;
+    const key = `${sdPayload.session_date || ''}_${act.direction}_${act.anchor_date}`;
+    const now = Date.now();
+    if (!this.isInitialized || (now - this.pageLoadedAt < this.startupGracePeriodMs)) {
+      this.lastSwingDivKey = key;
+      return;
+    }
+    if (!this.enabled || key === this.lastSwingDivKey) return;
+    if (now - this.lastAlertTime >= this.cooldownMs) {
+      this.lastAlertTime = now;
+      this.lastSwingDivKey = key;
+      const dirTxt = (act.direction === 'BULLISH_LONG') ? 'Bullish long' : 'Bearish short';
+      const volLbl = sdPayload.vol_label || 'VIX';
+      this.speak(`${dirTxt} swing divergence holding into close on ${assetName}. ${volLbl} ${act.vol.toFixed(2)} versus ${act.anchor_date}.`);
     }
   }
 };
@@ -748,6 +774,14 @@ btnSettings.addEventListener('click', () => {
   if (selVrpMode) selVrpMode.value = currentVrpMode;
   if (inpVrpFixed) inpVrpFixed.value = currentVrpFixedPts;
   if (selFvBlend) selFvBlend.value = currentFvBlend;
+  const inpSdMinD = document.getElementById('input-sd-min-days');
+  const inpSdMaxD = document.getElementById('input-sd-max-days');
+  const inpSdMinV = document.getElementById('input-sd-min-vix');
+  const inpSdMaxS = document.getElementById('input-sd-max-spot');
+  if (inpSdMinD) inpSdMinD.value = currentSdConfig.min_days;
+  if (inpSdMaxD) inpSdMaxD.value = currentSdConfig.max_days;
+  if (inpSdMinV) inpSdMinV.value = currentSdConfig.min_vix_pts;
+  if (inpSdMaxS) inpSdMaxS.value = currentSdConfig.max_spot_dist_pct;
   updateVoiceStatusUI();
   populateVoiceSelector();
   modalSettings.classList.remove('hidden');
@@ -768,6 +802,10 @@ btnSaveSettings.addEventListener('click', async () => {
   const vrpMode = vrpModeEl ? vrpModeEl.value : currentVrpMode;
   const vrpFixed = vrpFixedEl ? parseFloat(vrpFixedEl.value) : currentVrpFixedPts;
   const fvBlend = fvBlendEl ? fvBlendEl.value : currentFvBlend;
+  const sdMinD = parseInt((document.getElementById('input-sd-min-days') || {}).value, 10);
+  const sdMaxD = parseInt((document.getElementById('input-sd-max-days') || {}).value, 10);
+  const sdMinV = parseFloat((document.getElementById('input-sd-min-vix') || {}).value);
+  const sdMaxS = parseFloat((document.getElementById('input-sd-max-spot') || {}).value);
 
   try {
     const res = await fetch('/api/config', {
@@ -781,16 +819,29 @@ btnSaveSettings.addEventListener('click', async () => {
         interval: interval,
         vrp_mode: vrpMode,
         vrp_fixed_pts: isNaN(vrpFixed) ? 4.0 : vrpFixed,
-        fair_vix_blend: fvBlend
+        fair_vix_blend: fvBlend,
+        swing_div_min_days: isNaN(sdMinD) ? currentSdConfig.min_days : sdMinD,
+        swing_div_max_days: isNaN(sdMaxD) ? currentSdConfig.max_days : sdMaxD,
+        swing_div_min_vix_pts: isNaN(sdMinV) ? currentSdConfig.min_vix_pts : sdMinV,
+        swing_div_max_spot_dist_pct: isNaN(sdMaxS) ? currentSdConfig.max_spot_dist_pct : sdMaxS
       })
     });
     if (res.ok) {
+      const cfgResp = await res.json();
       currentSpxThreshold = spxThresh;
       currentNdxThreshold = ndxThresh;
       currentOvCalMode = ovCalMode;
       currentVrpMode = vrpMode;
       currentVrpFixedPts = isNaN(vrpFixed) ? 4.0 : vrpFixed;
       currentFvBlend = fvBlend;
+      if (typeof cfgResp.swing_div_min_days === 'number') {
+        currentSdConfig = {
+          min_days: cfgResp.swing_div_min_days,
+          max_days: cfgResp.swing_div_max_days,
+          min_vix_pts: cfgResp.swing_div_min_vix_pts,
+          max_spot_dist_pct: cfgResp.swing_div_max_spot_dist_pct
+        };
+      }
       syncFvBasisFromBlend(currentFvBlend);
       updateFvBasisButtonsUI();
       currentThreshold = (currentAssetPair === 'NDX') ? currentNdxThreshold : currentSpxThreshold;
@@ -4622,6 +4673,8 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
       corrTfPill.textContent = `${conf.pillText} • Daily Scanner`;
     }
 
+    const swingDivMap = getSwingDivMapByDate(isNdx);
+
     const customDaily = times.map((d, i) => {
       const s = rawSpot[i];
       const v = rawVol[i];
@@ -4640,7 +4693,13 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
       const alertTag = (isSettle && typeof r === 'number' && r >= thresh)
         ? `  <span style='color:#FF5370;font-weight:bold'>🚨 ALERT</span>`
         : ((isSettle && typeof r === 'number' && r <= -thresh) ? `  <span style='color:#06B6D4;font-weight:bold'>📉 CRUSH</span>` : '');
-      return [sRawStr, spStr, vRawStr, vpStr, rStr, bStr, settleTag + alertTag, assetLabel, volLabel];
+      const sdObj = swingDivMap.get(d);
+      const sdTag = sdObj
+        ? (sdObj.direction === 'BULLISH_LONG'
+          ? `  <span style='color:#10B981;font-weight:bold'>▲ Bullish Swing Div (${sdObj.vol_excess_pts >= 0 ? '+' : ''}${sdObj.vol_excess_pts.toFixed(2)} ${volLabel} vs ${sdObj.anchor_date})</span>`
+          : `  <span style='color:#F43F5E;font-weight:bold'>▼ Bearish Swing Div (${sdObj.vol_excess_pts.toFixed(2)} ${volLabel} vs ${sdObj.anchor_date})</span>`)
+        : '';
+      return [sRawStr, spStr, vRawStr, vpStr, rStr, bStr, settleTag + alertTag + sdTag, assetLabel, volLabel];
     });
 
     const barColors = resids.map((r, i) => {
@@ -4770,6 +4829,14 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
       );
     }
 
+    const sdOverlay = buildCorrSwingDivOverlay(times, rawSpot, rawVol, rawSpot, isNdx, assetLabel, volLabel, []);
+    sdOverlay.traces.forEach(tr => longTraces.push(tr));
+    const sdShapes = sdOverlay.initialShapes;
+    const corrChartEl = document.getElementById('correlation-chart');
+    if (corrChartEl) {
+      corrChartEl._sdHoverMeta = sdOverlay.hoverMeta;
+    }
+
     const hasSpan = Boolean(dStart && dEnd && dStart !== dEnd);
     const longLayout = {
       paper_bgcolor: 'transparent',
@@ -4787,6 +4854,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
         align: 'left'
       },
       margin: { l: 55, r: 60, t: 25, b: 35 },
+      shapes: sdShapes,
       xaxis: {
         anchor: 'y3',
         type: 'date',
@@ -4846,6 +4914,8 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
     }).then(attachCorrelationChartClickListener);
     return;
   }
+  const corrChartElIntra = document.getElementById('correlation-chart');
+  if (corrChartElIntra) corrChartElIntra._sdHoverMeta = null;
   const isMultiDayIntradayTf = (targetTf === '5D' || targetTf === '10D' || targetTf === '1M');
   const sessionSegs = isMultiDayIntradayTf ? buildSessionSegments(times) : [];
   const xTitle = gthChartOn
@@ -5692,6 +5762,12 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
       }
     }
 
+    const sdOverlayIntra = (targetTf !== '1D')
+      ? buildCorrSwingDivOverlay(times, assetPct, volPt, anchoredSeries.spotRaw, isNdx, assetLabel, volLabel, anchorShapes)
+      : { traces: [], initialShapes: anchorShapes, hoverMeta: null };
+    sdOverlayIntra.traces.forEach(tr => plotTraces.push(tr));
+    if (corrChartElIntra) corrChartElIntra._sdHoverMeta = sdOverlayIntra.hoverMeta;
+
     const hasSpan = Boolean(dStart && dEnd && dStart !== dEnd);
 
     const layout = {
@@ -5778,7 +5854,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
         y: 1.12,
         font: { color: '#94A3B8', size: 10 }
       },
-      shapes: anchorShapes,
+      shapes: sdOverlayIntra.initialShapes,
       annotations: anchorAnnotations,
       showlegend: true
     };
@@ -5798,10 +5874,34 @@ function attachCorrelationChartClickListener() {
   setupCorrHoverTracking();
   attachDualPaneCrosshair('correlation-chart', 'rgba(0, 229, 255, 0.35)');
 
-  // Re-bind plotly_click on the chart element (Plotly.newPlot clears internal events on gd)
+  // Re-bind plotly events on the chart element (Plotly.newPlot clears internal events on gd)
   if (typeof chartEl.removeAllListeners === 'function') {
     chartEl.removeAllListeners('plotly_click');
+    chartEl.removeAllListeners('plotly_hover');
+    chartEl.removeAllListeners('plotly_unhover');
   }
+  chartEl.on('plotly_hover', function(eventData) {
+    const meta = chartEl._sdHoverMeta;
+    if (!meta || !eventData || !eventData.points || eventData.points.length === 0) return;
+    const hoverDate = String(eventData.points[0].x || '').slice(0, 10);
+    const targetItem = meta.byDate.get(hoverDate) || meta.defaultItem;
+    const nextKey = targetItem ? targetItem.date : '';
+    if (nextKey === meta.currentKey) return;
+    meta.currentKey = nextKey;
+    Plotly.relayout(chartEl, {
+      shapes: (meta.baseShapes || []).concat(buildSwingDivConnectorShapes(targetItem))
+    });
+  });
+  chartEl.on('plotly_unhover', function() {
+    const meta = chartEl._sdHoverMeta;
+    if (!meta) return;
+    const defKey = meta.defaultItem ? meta.defaultItem.date : '';
+    if (meta.currentKey === defKey) return;
+    meta.currentKey = defKey;
+    Plotly.relayout(chartEl, {
+      shapes: (meta.baseShapes || []).concat(buildSwingDivConnectorShapes(meta.defaultItem))
+    });
+  });
   chartEl.on('plotly_click', function(eventData) {
     if (Date.now() - lastAnchorClickTimestamp < 300) return;
     if (!eventData || !eventData.points || eventData.points.length === 0) return;
@@ -5810,7 +5910,7 @@ function attachCorrelationChartClickListener() {
     const validNames = ['SPX % Move', 'SPX % Since Anchor', 'NDX % Move', 'NDX % Since Anchor',
                         'VIX Point Move', 'VIX Pt Since Anchor', 'VXN Point Move', 'VXN Pt Since Anchor',
                         'Daily Reset', 'Overvix Residual', 'Over-VXN Residual', 'VIX Highs', 'VXN Highs',
-                        'Overvix Alert Close', 'Over-VXN Alert Close'];
+                        'Overvix Alert Close', 'Over-VXN Alert Close', 'Swing Long Div', 'Swing Short Div'];
     let chosenPt = eventData.points.find(p => p.data && validNames.some(name => p.data.name && p.data.name.includes(name)));
     if (!chosenPt) {
       // Pick any trace that is not a 2-point helper/boundary line
@@ -6626,6 +6726,20 @@ function setupFairVixMonitorControls() {
   renderFairVixMonitorChart(currentFvTf);
     });
   }
+  const btnExpirations = document.getElementById('btn-fv-expirations');
+  if (btnExpirations) {
+    btnExpirations.className = showFvExpirations
+      ? "px-2.5 py-1.5 rounded-md text-xs font-semibold bg-sky-500 text-black shadow-sm transition whitespace-nowrap"
+      : idleMode;
+    btnExpirations.addEventListener('click', () => {
+      showFvExpirations = !showFvExpirations;
+      btnExpirations.className = showFvExpirations
+        ? "px-2.5 py-1.5 rounded-md text-xs font-semibold bg-sky-500 text-black shadow-sm transition whitespace-nowrap"
+        : idleMode;
+      lastFvLiveSig = '';
+      renderFairVixMonitorChart(currentFvTf);
+    });
+  }
 
   if (chartEl && !chartEl._hasFvHoverTracking) {
     chartEl._hasFvHoverTracking = true;
@@ -6640,6 +6754,149 @@ function setupFairVixMonitorControls() {
       }
     });
   }
+}
+
+function formatUtcDateStr(dt) {
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getThirdFridayUtc(year, month1to12) {
+  const firstDow = new Date(Date.UTC(year, month1to12 - 1, 1)).getUTCDay();
+  const firstFri = 1 + ((5 - firstDow + 7) % 7);
+  return new Date(Date.UTC(year, month1to12 - 1, firstFri + 14));
+}
+
+function adjustToPrecedingTradingDay(dateUtc, tradingDatesSet, minDate, maxDate) {
+  const origStr = formatUtcDateStr(dateUtc);
+  if (!tradingDatesSet || tradingDatesSet.size === 0 || origStr < minDate || origStr > maxDate) {
+    return origStr;
+  }
+  if (tradingDatesSet.has(origStr)) return origStr;
+  for (let offset = 1; offset <= 4; offset++) {
+    const prev = new Date(dateUtc.getTime() - offset * 86400000);
+    const dow = prev.getUTCDay();
+    if (dow === 0 || dow === 6) continue;
+    const prevStr = formatUtcDateStr(prev);
+    if (tradingDatesSet.has(prevStr)) return prevStr;
+  }
+  return origStr;
+}
+
+function buildExpirationOverlay(times, targetTf, dailyDatesList = []) {
+  const shapes = [];
+  const annotations = [];
+  const opexSet = new Set();
+  const vixExpSet = new Set();
+  if (!Array.isArray(times) || times.length === 0) {
+    return { shapes, annotations, opexSet, vixExpSet };
+  }
+
+  const dateToFirstTime = new Map();
+  for (let i = 0; i < times.length; i++) {
+    const dStr = (times[i] || '').slice(0, 10);
+    if (dStr && !dateToFirstTime.has(dStr)) {
+      dateToFirstTime.set(dStr, times[i]);
+    }
+  }
+  const tradingDatesSet = new Set(Array.isArray(dailyDatesList) ? dailyDatesList : []);
+  dateToFirstTime.forEach((_, d) => tradingDatesSet.add(d));
+  const sortedKnown = Array.from(tradingDatesSet).sort();
+  const minKnown = sortedKnown[0] || '';
+  const maxKnown = sortedKnown[sortedKnown.length - 1] || '';
+
+  const startD = (times[0] || '').slice(0, 10);
+  const endD = (times[times.length - 1] || '').slice(0, 10);
+  if (startD.length < 7 || endD.length < 7) {
+    return { shapes, annotations, opexSet, vixExpSet };
+  }
+
+  let curY = parseInt(startD.slice(0, 4), 10);
+  let curM = parseInt(startD.slice(5, 7), 10);
+  const endY = parseInt(endD.slice(0, 4), 10);
+  const endM = parseInt(endD.slice(5, 7), 10);
+  const useShortLabel = ['1Y', 'MAX', 'YTD'].includes(targetTf);
+
+  while (curY < endY || (curY === endY && curM <= endM)) {
+    const opexUtc = getThirdFridayUtc(curY, curM);
+    const opexDate = adjustToPrecedingTradingDay(opexUtc, tradingDatesSet, minKnown, maxKnown);
+
+    const nextM = curM === 12 ? 1 : curM + 1;
+    const nextY = curM === 12 ? curY + 1 : curY;
+    const nextThirdFri = getThirdFridayUtc(nextY, nextM);
+    const vixExpUtc = new Date(nextThirdFri.getTime() - 30 * 86400000);
+    const vixExpDate = adjustToPrecedingTradingDay(vixExpUtc, tradingDatesSet, minKnown, maxKnown);
+
+    if (dateToFirstTime.has(vixExpDate)) {
+      vixExpSet.add(vixExpDate);
+      const xPos = dateToFirstTime.get(vixExpDate);
+      shapes.push({
+        type: 'line',
+        xref: 'x',
+        yref: 'paper',
+        x0: xPos,
+        x1: xPos,
+        y0: 0,
+        y1: 1,
+        line: { color: 'rgba(244, 114, 182, 0.55)', width: 1.3, dash: 'dot' },
+        layer: 'below'
+      });
+      annotations.push({
+        xref: 'x',
+        yref: 'paper',
+        x: xPos,
+        y: 1.0,
+        yanchor: 'top',
+        text: useShortLabel ? 'VIX' : 'VIX Exp',
+        showarrow: false,
+        font: { color: '#F472B6', size: 9, family: 'monospace', weight: 'bold' },
+        bgcolor: 'rgba(15, 23, 42, 0.85)',
+        bordercolor: 'rgba(244, 114, 182, 0.45)',
+        borderwidth: 1,
+        borderpad: 1.5
+      });
+    }
+
+    if (dateToFirstTime.has(opexDate)) {
+      opexSet.add(opexDate);
+      const xPos = dateToFirstTime.get(opexDate);
+      shapes.push({
+        type: 'line',
+        xref: 'x',
+        yref: 'paper',
+        x0: xPos,
+        x1: xPos,
+        y0: 0,
+        y1: 1,
+        line: { color: 'rgba(56, 189, 248, 0.50)', width: 1.3, dash: 'dashdot' },
+        layer: 'below'
+      });
+      annotations.push({
+        xref: 'x',
+        yref: 'paper',
+        x: xPos,
+        y: 0.94,
+        yanchor: 'top',
+        text: useShortLabel ? 'OPX' : 'OPEX',
+        showarrow: false,
+        font: { color: '#38BDF8', size: 9, family: 'monospace', weight: 'bold' },
+        bgcolor: 'rgba(15, 23, 42, 0.85)',
+        bordercolor: 'rgba(56, 189, 248, 0.45)',
+        borderwidth: 1,
+        borderpad: 1.5
+      });
+    }
+
+    curM += 1;
+    if (curM > 12) {
+      curM = 1;
+      curY += 1;
+    }
+  }
+
+  return { shapes, annotations, opexSet, vixExpSet };
 }
 
 function renderFairVixMonitorChart(tf = currentFvTf) {
@@ -6921,24 +7178,41 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
   const fvSessionSegs = isMultiDayIntradayTf ? buildSessionSegments(times) : [];
   const useFvBreaks = (fvSessionSegs.length > 1);
   const fvSegs = useFvBreaks ? fvSessionSegs : [{ start: 0, end: n, day: '', startTime: times[0] }];
+  const expOverlay = showFvExpirations
+    ? buildExpirationOverlay(times, targetTf, dailyDatesList)
+    : { shapes: [], annotations: [], opexSet: new Set(), vixExpSet: new Set() };
+  const fvSwingDivMap = getSwingDivMapByDate(isNdx);
+
   const traces = [];
-  const customUpper = times.map((t, i) => [
-    liveVolArr[i] !== null ? liveVolArr[i].toFixed(2) : '-',
-    compFairArr[i] !== null ? compFairArr[i].toFixed(2) : '-',
-    pdvArr[i] !== null ? pdvArr[i].toFixed(2) : '-',
-    m4Arr[i] !== null ? m4Arr[i].toFixed(2) : '-',
-    compResArr[i] !== null ? ((compResArr[i] >= 0 ? '+' : '') + compResArr[i].toFixed(2)) : '-',
-    ovResArr[i] !== null ? ((ovResArr[i] >= 0 ? '+' : '') + ovResArr[i].toFixed(2)) : '-',
-    settlementMap[t] ? "  <span style='color:#38BDF8;font-weight:bold'>🏛️ Official Close</span>" : "",
-    (typeof spotPctDailyArr[i] === 'number' && !isNaN(spotPctDailyArr[i]))
-      ? ((spotPctDailyArr[i] >= 0 ? '+' : '') + spotPctDailyArr[i].toFixed(2) + '%')
-      : '-',
-    (typeof volPtDailyArr[i] === 'number' && !isNaN(volPtDailyArr[i]))
-      ? ((volPtDailyArr[i] >= 0 ? '+' : '') + volPtDailyArr[i].toFixed(2))
-      : '-',
-    stickyLineByIdx[i] || "",
-    harArr[i] !== null ? harArr[i].toFixed(2) : '-'
-  ]);
+  const customUpper = times.map((t, i) => {
+    const dStr = (t || '').slice(0, 10);
+    const settleTag = settlementMap[t] ? "  <span style='color:#38BDF8;font-weight:bold'>🏛️ Official Close</span>" : "";
+    const vixExpTag = expOverlay.vixExpSet.has(dStr) ? "  <span style='color:#F472B6;font-weight:bold'>📌 VIX Exp</span>" : "";
+    const opexTag = expOverlay.opexSet.has(dStr) ? "  <span style='color:#38BDF8;font-weight:bold'>📌 OPEX</span>" : "";
+    const sdItem = fvSwingDivMap.get(dStr);
+    const sdTag = sdItem
+      ? (sdItem.direction === 'BULLISH_LONG'
+        ? "  <span style='color:#10B981;font-weight:bold'>▲ Long Swing Div</span>"
+        : "  <span style='color:#F43F5E;font-weight:bold'>▼ Short Swing Div</span>")
+      : "";
+    return [
+      liveVolArr[i] !== null ? liveVolArr[i].toFixed(2) : '-',
+      compFairArr[i] !== null ? compFairArr[i].toFixed(2) : '-',
+      pdvArr[i] !== null ? pdvArr[i].toFixed(2) : '-',
+      m4Arr[i] !== null ? m4Arr[i].toFixed(2) : '-',
+      compResArr[i] !== null ? ((compResArr[i] >= 0 ? '+' : '') + compResArr[i].toFixed(2)) : '-',
+      ovResArr[i] !== null ? ((ovResArr[i] >= 0 ? '+' : '') + ovResArr[i].toFixed(2)) : '-',
+      settleTag + vixExpTag + opexTag + sdTag,
+      (typeof spotPctDailyArr[i] === 'number' && !isNaN(spotPctDailyArr[i]))
+        ? ((spotPctDailyArr[i] >= 0 ? '+' : '') + spotPctDailyArr[i].toFixed(2) + '%')
+        : '-',
+      (typeof volPtDailyArr[i] === 'number' && !isNaN(volPtDailyArr[i]))
+        ? ((volPtDailyArr[i] >= 0 ? '+' : '') + volPtDailyArr[i].toFixed(2))
+        : '-',
+      stickyLineByIdx[i] || "",
+      harArr[i] !== null ? harArr[i].toFixed(2) : '-'
+    ];
+  });
 
   const appendFvOptionalTraces = (tSeg, seg, sIdx, pdvSeries, m4Series, harSeries, yAxis) => {
     if (showFvComponents) {
@@ -7207,6 +7481,10 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
     const gthOverlay = buildGthShadingOverlay(times, targetTf);
     fvShapes.push(...gthOverlay.shapes);
     fvAnnotations.push(...gthOverlay.annotations);
+  }
+  if (expOverlay.shapes.length > 0) {
+    fvShapes.push(...expOverlay.shapes);
+    fvAnnotations.push(...expOverlay.annotations);
   }
 
   let fvRangebreaks = tfConf.rangebreaks || [];
@@ -7787,6 +8065,374 @@ function updateVixFuturesUI(vf, spotVix) {
 // ==============================================================================
 // REAL-TIME UPDATE DISPATCHER
 // ==============================================================================
+
+function getActiveSwingDivPayload(data = null, isNdx = (currentAssetPair === 'NDX')) {
+  const src = data || (currentViewMode === 'historical' && cachedHistoricalData ? cachedHistoricalData : (lastLiveUpdatePayload || cachedBootstrap));
+  let sd = null;
+  if (src) {
+    if (isNdx) {
+      sd = (src.ndx && src.ndx.swing_divergence) ? src.ndx.swing_divergence : null;
+    } else if (!src.is_historical && isGthEnabled && src.gth && (src.session_status === 'GTH_ACTIVE' || src.session_status === 'OVERNIGHT_ES_ONLY') && src.gth.swing_divergence) {
+      sd = src.gth.swing_divergence;
+    } else {
+      sd = src.swing_divergence || null;
+    }
+  }
+  const histCache = isNdx ? cachedSwingDivNdx : cachedSwingDivSpx;
+  if (!sd) return histCache;
+  if ((!Array.isArray(sd.historical) || sd.historical.length === 0) && histCache && Array.isArray(histCache.historical)) {
+    return { ...sd, historical: histCache.historical };
+  }
+  return sd;
+}
+
+function buildSwingDivConnectorShapes(sdItem) {
+  if (!sdItem) return [];
+  const shapes = [];
+  const isB = (sdItem.direction === 'BULLISH_LONG');
+  if (sdItem.spotAnchorX && sdItem.plotX && typeof sdItem.spotAnchorY === 'number' && !isNaN(sdItem.spotAnchorY) && typeof sdItem.plotSpotY === 'number' && !isNaN(sdItem.plotSpotY)) {
+    shapes.push({
+      type: 'line',
+      xref: 'x',
+      yref: 'y',
+      x0: sdItem.spotAnchorX,
+      x1: sdItem.plotX,
+      y0: sdItem.spotAnchorY,
+      y1: sdItem.plotSpotY,
+      line: {
+        color: isB ? 'rgba(16, 185, 129, 0.78)' : 'rgba(244, 63, 94, 0.78)',
+        width: 1.7,
+        dash: 'dot'
+      },
+      layer: 'above'
+    });
+  }
+  if (sdItem.volAnchorX && sdItem.plotX && typeof sdItem.volAnchorY === 'number' && !isNaN(sdItem.volAnchorY) && typeof sdItem.plotVolY === 'number' && !isNaN(sdItem.plotVolY)) {
+    shapes.push({
+      type: 'line',
+      xref: 'x',
+      yref: 'y2',
+      x0: sdItem.volAnchorX,
+      x1: sdItem.plotX,
+      y0: sdItem.volAnchorY,
+      y1: sdItem.plotVolY,
+      line: {
+        color: 'rgba(251, 191, 36, 0.85)',
+        width: 1.7,
+        dash: 'dash'
+      },
+      layer: 'above'
+    });
+  }
+  return shapes;
+}
+
+function buildCorrSwingDivOverlay(times, spotYSeries, volYSeries, rawSpotSeries, isNdx, assetLabel, volLabel, baseShapes = []) {
+  const safeBase = Array.isArray(baseShapes) ? baseShapes.slice() : [];
+  const swingDivMap = getSwingDivMapByDate(isNdx);
+  if (!showCorrSwingDiv || swingDivMap.size === 0 || !Array.isArray(times) || times.length === 0) {
+    return { traces: [], initialShapes: safeBase, hoverMeta: null };
+  }
+
+  const dayLastIdxMap = new Map();
+  for (let i = 0; i < times.length; i++) {
+    const dStr = String(times[i] || '').slice(0, 10);
+    if (dStr) dayLastIdxMap.set(dStr, i);
+  }
+
+  const visibleSdByDate = new Map();
+  const bullX = [], bullY = [], bullText = [];
+  const bearX = [], bearY = [], bearText = [];
+  let latestSd = null;
+
+  dayLastIdxMap.forEach((idx, d) => {
+    const sdItem = swingDivMap.get(d);
+    const sPlotVal = spotYSeries[idx];
+    const vPlotVal = volYSeries ? volYSeries[idx] : null;
+    if (!sdItem || typeof sPlotVal !== 'number' || isNaN(sPlotVal)) return;
+
+    const plotX = times[idx];
+    const spotRefDate = sdItem.spot_anchor_date || sdItem.anchor_date;
+    const volRefDate = sdItem.anchor_date;
+    const saIdx = spotRefDate ? dayLastIdxMap.get(spotRefDate) : undefined;
+    const vaIdx = volRefDate ? dayLastIdxMap.get(volRefDate) : undefined;
+
+    const spotAnchorX = (saIdx !== undefined) ? times[saIdx] : null;
+    const spotAnchorY = (saIdx !== undefined && typeof spotYSeries[saIdx] === 'number' && !isNaN(spotYSeries[saIdx])) ? spotYSeries[saIdx] : null;
+    const volAnchorX = (vaIdx !== undefined) ? times[vaIdx] : null;
+    const volAnchorY = (vaIdx !== undefined && volYSeries && typeof volYSeries[vaIdx] === 'number' && !isNaN(volYSeries[vaIdx])) ? volYSeries[vaIdx] : null;
+
+    const enrichedSd = {
+      ...sdItem,
+      date: d,
+      plotX,
+      plotSpotY: sPlotVal,
+      plotVolY: (typeof vPlotVal === 'number' && !isNaN(vPlotVal)) ? vPlotVal : null,
+      spotAnchorX,
+      spotAnchorY,
+      volAnchorX,
+      volAnchorY
+    };
+    visibleSdByDate.set(d, enrichedSd);
+    latestSd = enrichedSd;
+
+    const displaySpot = (rawSpotSeries && typeof rawSpotSeries[idx] === 'number' && !isNaN(rawSpotSeries[idx]))
+      ? rawSpotSeries[idx]
+      : sdItem.spot;
+    const spotDispStr = (typeof displaySpot === 'number' && !isNaN(displaySpot))
+      ? displaySpot.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : '--';
+    const fwdStr = (typeof sdItem.fwd_5d_pct === 'number' || typeof sdItem.fwd_10d_pct === 'number')
+      ? `<br>Fwd ${assetLabel}: 5D <b>${typeof sdItem.fwd_5d_pct === 'number' ? (sdItem.fwd_5d_pct >= 0 ? '+' : '') + sdItem.fwd_5d_pct.toFixed(2) + '%' : '--'}</b> | 10D <b>${typeof sdItem.fwd_10d_pct === 'number' ? (sdItem.fwd_10d_pct >= 0 ? '+' : '') + sdItem.fwd_10d_pct.toFixed(2) + '%' : '--'}</b>`
+      : '';
+    const hTxt = (sdItem.direction === 'BULLISH_LONG'
+      ? `<b>▲ Bullish Swing Div (${sdItem.strength})</b> — ${d}`
+      : `<b>▼ Bearish Swing Div (${sdItem.strength})</b> — ${d}`) +
+      `<br>${volLabel} ${sdItem.vol.toFixed(2)} (<b>${sdItem.vol_excess_pts >= 0 ? '+' : ''}${sdItem.vol_excess_pts.toFixed(2)} pts</b> vs ${volRefDate} @ ${sdItem.ref_vol.toFixed(2)})` +
+      `<br>${assetLabel} ${spotDispStr} (<b>${sdItem.spot_margin_pct >= 0 ? '+' : ''}${sdItem.spot_margin_pct.toFixed(2)}%</b> vs ${spotRefDate} @ ${sdItem.ref_spot.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})${fwdStr}`;
+
+    if (sdItem.direction === 'BULLISH_LONG') {
+      bullX.push(plotX);
+      bullY.push(sPlotVal);
+      bullText.push(hTxt);
+    } else {
+      bearX.push(plotX);
+      bearY.push(sPlotVal);
+      bearText.push(hTxt);
+    }
+  });
+
+  const traces = [];
+  if (bullX.length > 0) {
+    traces.push({
+      x: bullX,
+      y: bullY,
+      text: bullText,
+      mode: 'markers',
+      name: 'Swing Long Div ▲',
+      marker: { color: '#10B981', size: 10, symbol: 'triangle-up', line: { color: '#ECFDF5', width: 1.2 } },
+      xaxis: 'x',
+      yaxis: 'y',
+      hovertemplate: '%{text}<extra></extra>'
+    });
+  }
+  if (bearX.length > 0) {
+    traces.push({
+      x: bearX,
+      y: bearY,
+      text: bearText,
+      mode: 'markers',
+      name: 'Swing Short Div ▼',
+      marker: { color: '#F43F5E', size: 10, symbol: 'triangle-down', line: { color: '#FFF1F2', width: 1.2 } },
+      xaxis: 'x',
+      yaxis: 'y',
+      hovertemplate: '%{text}<extra></extra>'
+    });
+  }
+
+  const initialShapes = safeBase.concat(buildSwingDivConnectorShapes(latestSd));
+  const hoverMeta = (visibleSdByDate.size > 0)
+    ? {
+        byDate: visibleSdByDate,
+        defaultItem: latestSd || null,
+        baseShapes: safeBase,
+        currentKey: (latestSd && latestSd.date) ? latestSd.date : ''
+      }
+    : null;
+
+  return { traces, initialShapes, hoverMeta };
+}
+
+function getSwingDivMapByDate(isNdx = (currentAssetPair === 'NDX')) {
+  const map = new Map();
+  const sd = getActiveSwingDivPayload(null, isNdx);
+  if (!sd) return map;
+  if (Array.isArray(sd.historical)) {
+    sd.historical.forEach(item => {
+      if (item && item.date) map.set(item.date, item);
+    });
+  }
+  if (sd.active && sd.session_date && !map.has(sd.session_date)) {
+    map.set(sd.session_date, { ...sd.active, date: sd.session_date });
+  }
+  return map;
+}
+
+function setupSwingDivControls() {
+  const btnRadar = document.getElementById('btn-swing-div-radar');
+  const popover = document.getElementById('popover-swing-div');
+  const btnCorrSd = document.getElementById('btn-corr-swing-div');
+
+  if (btnRadar && popover) {
+    btnRadar.addEventListener('click', (e) => {
+      e.stopPropagation();
+      popover.classList.toggle('hidden');
+    });
+    popover.addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', () => {
+      if (!popover.classList.contains('hidden')) {
+        popover.classList.add('hidden');
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !popover.classList.contains('hidden')) {
+        popover.classList.add('hidden');
+      }
+    });
+  }
+
+  if (btnCorrSd) {
+    const syncBtnStyle = () => {
+      btnCorrSd.className = showCorrSwingDiv
+        ? "px-2.5 py-1.5 rounded-md text-xs font-semibold bg-emerald-500/90 text-black shadow-sm transition whitespace-nowrap"
+        : "px-2.5 py-1.5 rounded-md text-xs font-semibold text-slate-400 hover:text-white transition whitespace-nowrap";
+    };
+    syncBtnStyle();
+    btnCorrSd.addEventListener('click', () => {
+      showCorrSwingDiv = !showCorrSwingDiv;
+      syncBtnStyle();
+      renderCorrelationChart(currentCorrMode, currentCorrTf);
+    });
+  }
+}
+
+function updateSwingDivUI(data) {
+  const isNdx = (currentAssetPair === 'NDX');
+  const sd = getActiveSwingDivPayload(data, isNdx);
+  const btn = document.getElementById('btn-swing-div-radar');
+  const dot = document.getElementById('swing-div-pill-dot');
+  const pillTxt = document.getElementById('swing-div-pill-text');
+  const phaseEl = document.getElementById('pop-sd-phase');
+  const activeBox = document.getElementById('pop-sd-active');
+  const watchBullEl = document.getElementById('pop-sd-watch-bull');
+  const watchBearEl = document.getElementById('pop-sd-watch-bear');
+  const histCountEl = document.getElementById('pop-sd-hist-count');
+  const histBody = document.getElementById('pop-sd-history-body');
+  if (!sd || !btn || !pillTxt || !dot) return;
+
+  const assetLbl = sd.asset_label || (isNdx ? 'NDX' : 'SPX');
+  const volLbl = sd.vol_label || (isNdx ? 'VXN' : 'VIX');
+  const act = sd.active;
+  const phase = (act && act.phase) || sd.phase || 'INTRADAY_WATCH';
+  const shortPhase = phase === 'CLOSE_CONFIRMED' ? 'CLOSE' : (phase === 'CLOSE_WINDOW' ? 'CLOSE WIN' : 'WATCH');
+
+  if (act) {
+    const isBull = (act.direction === 'BULLISH_LONG');
+    const pulseCls = (phase === 'CLOSE_WINDOW') ? ' animate-pulse' : '';
+    btn.className = isBull
+      ? `flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-bold bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/80 shadow-sm transition cursor-pointer${pulseCls}`
+      : `flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-bold bg-rose-950/90 hover:bg-rose-900 text-rose-300 border border-rose-500/80 shadow-sm transition cursor-pointer${pulseCls}`;
+    dot.className = isBull ? 'w-2 h-2 rounded-full bg-emerald-400' : 'w-2 h-2 rounded-full bg-rose-400';
+    pillTxt.textContent = `${isBull ? '▲ LONG' : '▼ SHORT'} DIV · ${shortPhase}`;
+
+    if (phaseEl) {
+      phaseEl.textContent = `${act.strength} · ${shortPhase}`;
+      phaseEl.className = isBull
+        ? 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-950 text-emerald-300 border border-emerald-600'
+        : 'px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-950 text-rose-300 border border-rose-600';
+    }
+
+    if (activeBox) {
+      const conf = act.confluence || {};
+      const tags = [];
+      if (typeof conf.overvix_resid === 'number') tags.push(`Overvix ${conf.overvix_resid >= 0 ? '+' : ''}${conf.overvix_resid.toFixed(2)} pts`);
+      if (typeof conf.fair_vix_gap === 'number') tags.push(`Fair Gap ${conf.fair_vix_gap >= 0 ? '+' : ''}${conf.fair_vix_gap.toFixed(2)} pts`);
+      if (typeof conf.ts_ratio === 'number') tags.push(`VIX/3M ${conf.ts_ratio.toFixed(3)}`);
+      if (conf.calendar_tag && conf.calendar_tag !== 'NORMAL') tags.push(`${conf.calendar_tag} (${typeof conf.calendar_effect_pts === 'number' ? (conf.calendar_effect_pts >= 0 ? '+' : '') + conf.calendar_effect_pts.toFixed(2) : '--'})`);
+
+      activeBox.className = isBull
+        ? 'rounded-lg bg-emerald-950/30 border border-emerald-700/70 p-2.5 mb-2.5 text-[11px]'
+        : 'rounded-lg bg-rose-950/30 border border-rose-700/70 p-2.5 mb-2.5 text-[11px]';
+      activeBox.innerHTML = `
+        <div class="flex items-center justify-between mb-1">
+          <span class="font-bold ${isBull ? 'text-emerald-300' : 'text-rose-300'}">${act.headline}</span>
+          <span class="font-mono text-[10px] text-slate-300">${act.sessions_ago}d vs ${act.anchor_date}</span>
+        </div>
+        <p class="text-slate-200 leading-snug mb-1.5">${act.description}</p>
+        <div class="text-[10px] font-mono text-amber-300/90 mb-1">${act.invalidation_text}</div>
+        ${tags.length ? `<div class="flex flex-wrap gap-1 mt-1">${tags.map(t => `<span class="px-1.5 py-0.5 rounded bg-slate-900/90 border border-slate-700 text-[9px] font-mono text-slate-300">${t}</span>`).join('')}</div>` : ''}
+      `;
+    }
+
+    VoiceManager.checkSwingDivergenceAlert(sd, assetLbl);
+  } else {
+    btn.className = "flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 transition cursor-pointer";
+    dot.className = "w-2 h-2 rounded-full bg-slate-500";
+    pillTxt.textContent = "Swing Radar";
+
+    if (phaseEl) {
+      phaseEl.textContent = `QUIET (${shortPhase})`;
+      phaseEl.className = "px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-800 text-slate-400 border border-slate-700";
+    }
+    if (activeBox) {
+      activeBox.className = "rounded-lg bg-slate-950/80 border border-slate-800 p-2.5 mb-2.5 text-[11px]";
+      activeBox.innerHTML = `<p class="text-slate-400">No active close-only divergence on <strong class="text-slate-200">${assetLbl} / ${volLbl}</strong> (${currentSdConfig.min_days}–${currentSdConfig.max_days}D lookback, &ge;${currentSdConfig.min_vix_pts.toFixed(2)} pts). Nearest pivots monitored below.</p>`;
+    }
+  }
+
+  const wl = sd.watch_levels || {};
+  const bw = wl.bullish;
+  const sw = wl.bearish;
+  if (watchBullEl) {
+    if (bw) {
+      watchBullEl.innerHTML = `
+        <div class="text-emerald-400 font-bold uppercase mb-0.5">▲ Long Watch (Fear)</div>
+        <div class="text-slate-200">Anchor <span class="text-white">${bw.anchor_date}</span> (${bw.sessions_ago}d)</div>
+        <div class="text-slate-300">${volLbl} &ge; <span class="text-emerald-300 font-bold">${bw.trigger_vol.toFixed(2)}</span> (${bw.vol_dist_pts >= 0 ? '+' : ''}${bw.vol_dist_pts.toFixed(2)} away)</div>
+        <div class="text-slate-400">${assetLbl} hold &ge; ${bw.ref_spot.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${bw.spot_margin_pct >= 0 ? '+' : ''}${bw.spot_margin_pct.toFixed(2)}%)</div>
+      `;
+    } else {
+      watchBullEl.innerHTML = `<div class="text-emerald-400 font-bold uppercase mb-0.5">▲ Long Watch</div><div class="text-slate-500">No prior VIX swing high in window.</div>`;
+    }
+  }
+  if (watchBearEl) {
+    if (sw) {
+      watchBearEl.innerHTML = `
+        <div class="text-rose-400 font-bold uppercase mb-0.5">▼ Short Watch (Complacency)</div>
+        <div class="text-slate-200">Anchor <span class="text-white">${sw.anchor_date}</span> (${sw.sessions_ago}d)</div>
+        <div class="text-slate-300">${volLbl} &le; <span class="text-rose-300 font-bold">${sw.trigger_vol.toFixed(2)}</span> (${sw.vol_dist_pts >= 0 ? '+' : ''}${sw.vol_dist_pts.toFixed(2)} away)</div>
+        <div class="text-slate-400">${assetLbl} stall &le; ${sw.ref_spot.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${sw.spot_margin_pct >= 0 ? '+' : ''}${sw.spot_margin_pct.toFixed(2)}%)</div>
+      `;
+    } else {
+      watchBearEl.innerHTML = `<div class="text-rose-400 font-bold uppercase mb-0.5">▼ Short Watch</div><div class="text-slate-500">No prior VIX swing low in window.</div>`;
+    }
+  }
+
+  const histList = Array.isArray(sd.historical) ? sd.historical : [];
+  if (histCountEl) histCountEl.textContent = `${histList.length} total`;
+  if (histBody) {
+    if (histList.length === 0) {
+      histBody.innerHTML = '<tr><td colspan="5" class="py-2 px-2 text-center text-slate-500">No close-confirmed historical divergences found.</td></tr>';
+    } else {
+      const recent = histList.slice(-10).reverse();
+      histBody.innerHTML = recent.map(item => {
+        const isB = item.direction === 'BULLISH_LONG';
+        const badge = isB ? '<span class="text-emerald-400 font-bold">▲ LONG</span>' : '<span class="text-rose-400 font-bold">▼ SHORT</span>';
+        const f5 = (typeof item.fwd_5d_pct === 'number') ? `${item.fwd_5d_pct >= 0 ? '+' : ''}${item.fwd_5d_pct.toFixed(1)}%` : '--';
+        const f10 = (typeof item.fwd_10d_pct === 'number') ? `${item.fwd_10d_pct >= 0 ? '+' : ''}${item.fwd_10d_pct.toFixed(1)}%` : '--';
+        return `
+          <tr class="hover:bg-slate-800/60 cursor-pointer transition sd-hist-row" data-sd-date="${item.date}">
+            <td class="py-1 px-1.5 text-cyan-300 underline decoration-slate-700">${item.date}</td>
+            <td class="py-1 px-1.5">${badge}</td>
+            <td class="py-1 px-1.5 text-slate-400">${item.anchor_date.slice(5)}</td>
+            <td class="py-1 px-1.5 text-right">${item.vol_excess_pts >= 0 ? '+' : ''}${item.vol_excess_pts.toFixed(2)} / ${item.spot_margin_pct >= 0 ? '+' : ''}${item.spot_margin_pct.toFixed(2)}%</td>
+            <td class="py-1 px-1.5 text-right text-slate-300">${f5} / ${f10}</td>
+          </tr>
+        `;
+      }).join('');
+      histBody.querySelectorAll('.sd-hist-row').forEach(tr => {
+        tr.addEventListener('click', () => {
+          const d = tr.getAttribute('data-sd-date');
+          const popEl = document.getElementById('popover-swing-div');
+          if (popEl) popEl.classList.add('hidden');
+          if (d && typeof loadHistoricalSession === 'function') {
+            loadHistoricalSession(d);
+          }
+        });
+      });
+    }
+  }
+}
 
 function updateUI(data) {
   // If this is a live tick from WebSocket, track it
@@ -8899,6 +9545,7 @@ function updateUI(data) {
 
   // Update Overvix Residual Metric & Status Pill
   updateCorrMetricDisplay();
+  updateSwingDivUI(data);
 
   // Time & Tags
   const now = new Date();
@@ -9824,6 +10471,15 @@ async function bootstrapData() {
     if (data.ndx && data.ndx.correlation && data.ndx.correlation.metrics) {
       cachedCorrNdx.metrics = data.ndx.correlation.metrics;
     }
+    if (data.swing_divergence) {
+      cachedSwingDivSpx = data.swing_divergence;
+      if (data.swing_divergence.config) {
+        currentSdConfig = { ...currentSdConfig, ...data.swing_divergence.config };
+      }
+    }
+    if (data.ndx && data.ndx.swing_divergence) {
+      cachedSwingDivNdx = data.ndx.swing_divergence;
+    }
 
     syncTsHeaderUI();
     updateGthToggleUI(data);
@@ -10728,6 +11384,7 @@ window.addEventListener('DOMContentLoaded', () => {
   setupOvervixModeTabs();
   setupTermStructureModeControls();
   setupFairVixMonitorControls();
+  setupSwingDivControls();
   setupChartFullscreenButtons();
   initHistoricalControls();
   bootstrapData();

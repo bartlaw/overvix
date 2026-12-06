@@ -90,6 +90,15 @@ from calendar_artifact_engine import (
     evaluate_overvix_confirmation,
     compute_overnight_intraday_split,
 )
+from swing_divergence_engine import (
+    DEFAULT_SWING_MIN_DAYS,
+    DEFAULT_SWING_MAX_DAYS,
+    DEFAULT_SWING_MIN_VIX_PTS,
+    DEFAULT_SWING_MAX_SPOT_DIST_PCT,
+    normalize_swing_config,
+    get_cached_historical_divergences,
+    evaluate_live_swing_divergence,
+)
 
 # ==============================================================================
 # CONFIGURATION DEFAULTS
@@ -349,10 +358,24 @@ class DashboardState:
         self.calendar_params: Dict[str, Any] = {}
         self.overvix_cal_mode: str = "raw"
 
+        # Close-Only Swing Sentiment Divergence Parameters
+        self.swing_div_min_days: int = DEFAULT_SWING_MIN_DAYS
+        self.swing_div_max_days: int = DEFAULT_SWING_MAX_DAYS
+        self.swing_div_min_vix_pts: float = DEFAULT_SWING_MIN_VIX_PTS
+        self.swing_div_max_spot_dist_pct: float = DEFAULT_SWING_MAX_SPOT_DIST_PCT
+
         # Active WebSockets
         self.active_websockets: List[WebSocket] = []
 
         self.load_user_config()
+
+    def get_swing_config(self) -> Dict[str, Any]:
+        return {
+            "min_days": self.swing_div_min_days,
+            "max_days": self.swing_div_max_days,
+            "min_vix_pts": self.swing_div_min_vix_pts,
+            "max_spot_dist_pct": self.swing_div_max_spot_dist_pct,
+        }
 
     def load_user_config(self) -> None:
         """Load persisted user settings from disk, falling back cleanly to defaults."""
@@ -390,6 +413,16 @@ class DashboardState:
                 self.fair_vix_blend = cfg['fair_vix_blend']
             if cfg.get('overvix_cal_mode') in ('raw', 'calendar_clean'):
                 self.overvix_cal_mode = cfg['overvix_cal_mode']
+            norm_swing = normalize_swing_config(
+                min_days=cfg.get('swing_div_min_days', self.swing_div_min_days),
+                max_days=cfg.get('swing_div_max_days', self.swing_div_max_days),
+                min_vix_pts=cfg.get('swing_div_min_vix_pts', self.swing_div_min_vix_pts),
+                max_spot_dist_pct=cfg.get('swing_div_max_spot_dist_pct', self.swing_div_max_spot_dist_pct),
+            )
+            self.swing_div_min_days = norm_swing["min_days"]
+            self.swing_div_max_days = norm_swing["max_days"]
+            self.swing_div_min_vix_pts = norm_swing["min_vix_pts"]
+            self.swing_div_max_spot_dist_pct = norm_swing["max_spot_dist_pct"]
         except Exception as e:
             print(f"[Config Warning] Failed loading {USER_CONFIG_PATH}: {e}")
 
@@ -404,6 +437,10 @@ class DashboardState:
             'vrp_fixed_pts': self.vrp_fixed_pts,
             'fair_vix_blend': self.fair_vix_blend,
             'overvix_cal_mode': self.overvix_cal_mode,
+            'swing_div_min_days': self.swing_div_min_days,
+            'swing_div_max_days': self.swing_div_max_days,
+            'swing_div_min_vix_pts': self.swing_div_min_vix_pts,
+            'swing_div_max_spot_dist_pct': self.swing_div_max_spot_dist_pct,
         }
         try:
             os.makedirs(os.path.dirname(USER_CONFIG_PATH), exist_ok=True)
@@ -4195,6 +4232,77 @@ def compute_live_payload() -> Dict[str, Any]:
         threshold_pts=state.ndx_threshold_pts,
     )
 
+    swing_cfg = state.get_swing_config()
+    now_hhmm = curr_time_str[:5]
+    spx_swing_ctx = {
+        "overvix_resid": round(residual_pts, 2),
+        "fair_vix_gap": fair_vix_rth.get("gap_pts"),
+        "ts_ratio": round(ratio, 4),
+        "calendar_tag": cal_adj.get("session_tag"),
+        "calendar_effect_pts": cal_adj.get("calendar_effect_pts"),
+    }
+    spx_swing_div = evaluate_live_swing_divergence(
+        state.df_daily,
+        live_spot=spx_curr,
+        live_vol=vix_curr,
+        session_date=state.active_session_date or today_et,
+        now_et_hhmm=now_hhmm,
+        is_rth_active=is_live_rth,
+        is_gth_active=False,
+        spot_col="spx",
+        vol_col="vix",
+        asset_label="SPX",
+        vol_label="VIX",
+        confluence_ctx=spx_swing_ctx,
+        **swing_cfg,
+    )
+    gth_swing_ctx = {
+        "overvix_resid": gth_overvix.get("residual_pts"),
+        "fair_vix_gap": fair_vix_gth.get("gap_pts"),
+        "ts_ratio": round(ratio, 4),
+        "calendar_tag": cal_adj.get("session_tag"),
+        "calendar_effect_pts": cal_adj.get("calendar_effect_pts"),
+    }
+    gth_swing_div = evaluate_live_swing_divergence(
+        state.df_daily,
+        live_spot=gth_syn_spx,
+        live_vol=gth_vix_val,
+        session_date=gth_sess_date or today_et,
+        now_et_hhmm=now_hhmm,
+        is_rth_active=is_live_rth,
+        is_gth_active=bool(gth_is_active),
+        spot_col="spx",
+        vol_col="vix",
+        asset_label="SPX",
+        vol_label="VIX",
+        confluence_ctx=gth_swing_ctx,
+        **swing_cfg,
+    )
+    ndx_swing_ctx = {
+        "overvix_resid": round(residual_ndx_pts, 2),
+        "fair_vix_gap": fair_vix_ndx.get("gap_pts"),
+        "ts_ratio": round(ratio, 4),
+    }
+    ndx_swing_div = evaluate_live_swing_divergence(
+        state.df_daily,
+        live_spot=ndx_curr,
+        live_vol=vxn_curr,
+        session_date=state.active_session_date or today_et,
+        now_et_hhmm=now_hhmm,
+        is_rth_active=is_live_rth,
+        is_gth_active=False,
+        spot_col="ndx",
+        vol_col="vxn",
+        asset_label="NDX",
+        vol_label="VXN",
+        confluence_ctx=ndx_swing_ctx,
+        **swing_cfg,
+    )
+    if spx_swing_div.get("active") and spx_swing_div["phase"] in ("CLOSE_WINDOW", "CLOSE_CONFIRMED"):
+        act_sd = spx_swing_div["active"]
+        sd_lbl = "Bullish Swing Div" if act_sd["direction"] == "BULLISH_LONG" else "Bearish Swing Div"
+        confluence_desc += f" [{sd_lbl}: {act_sd['vol_excess_pts']:+.2f} VIX pts vs {act_sd['anchor_date']}]"
+
     payload = {
         "timestamp": curr_time_str,
         "datetime": curr_dt_str,
@@ -4246,6 +4354,7 @@ def compute_live_payload() -> Dict[str, Any]:
             },
             "overvix": gth_overvix,
             "fair_vix": fair_vix_gth,
+            "swing_divergence": gth_swing_div,
             "current_point": gth_curr_pt,
             "confluence": gth_confluence,
         },
@@ -4364,6 +4473,7 @@ def compute_live_payload() -> Dict[str, Any]:
         "rr_4m": spx_4m_rr_payload,
         "vix_futures": vix_futures_payload,
         "fair_vix": fair_vix_rth,
+        "swing_divergence": spx_swing_div,
         "confluence": {
             "tag": confluence_tag,
             "description": confluence_desc,
@@ -4412,6 +4522,7 @@ def compute_live_payload() -> Dict[str, Any]:
             "risk_reversal": None,
             "rr_4m": None,
             "fair_vix": fair_vix_ndx,
+            "swing_divergence": ndx_swing_div,
         "confluence": {
                 "tag": ndx_confluence_tag,
                 "description": ndx_confluence_desc,
@@ -4878,6 +4989,12 @@ async def get_bootstrap():
                 "blend_mode": state.fair_vix_blend,
             },
         },
+        "swing_divergence": {
+            **(live["ndx"].get("swing_divergence") or {}),
+            "historical": get_cached_historical_divergences(
+                state.df_daily, spot_col="ndx", vol_col="vxn", **state.get_swing_config()
+            ),
+        },
     }
 
     tech_vol_bootstrap = {
@@ -5006,6 +5123,12 @@ async def get_bootstrap():
                 "blend_mode": state.fair_vix_blend,
             },
         },
+        "swing_divergence": {
+            **(live.get("swing_divergence") or {}),
+            "historical": get_cached_historical_divergences(
+                state.df_daily, spot_col="spx", vol_col="vix", **state.get_swing_config()
+            ),
+        },
     }
     return _sanitize_json_floats(bootstrap_data)
 
@@ -5080,6 +5203,7 @@ async def get_historical_session(date: str):
             vrp_mode=state.vrp_mode,
             vrp_fixed_pts=state.vrp_fixed_pts,
             blend_mode=state.fair_vix_blend,
+            swing_cfg=state.get_swing_config(),
         )
         return payload
     except ValueError as ve:
@@ -5098,6 +5222,10 @@ class ConfigRequest(BaseModel):
     vrp_fixed_pts: Optional[float] = None
     fair_vix_blend: Optional[str] = None
     overvix_cal_mode: Optional[str] = None
+    swing_div_min_days: Optional[int] = None
+    swing_div_max_days: Optional[int] = None
+    swing_div_min_vix_pts: Optional[float] = None
+    swing_div_max_spot_dist_pct: Optional[float] = None
 
 
 @app.post("/api/config")
@@ -5127,11 +5255,27 @@ async def post_config(req: ConfigRequest):
     if req.overvix_cal_mode in ("raw", "calendar_clean"):
         state.overvix_cal_mode = req.overvix_cal_mode
 
+    sd_changed = False
+    if any(x is not None for x in (req.swing_div_min_days, req.swing_div_max_days, req.swing_div_min_vix_pts, req.swing_div_max_spot_dist_pct)):
+        prev_sd = state.get_swing_config()
+        norm_sd = normalize_swing_config(
+            min_days=req.swing_div_min_days if req.swing_div_min_days is not None else state.swing_div_min_days,
+            max_days=req.swing_div_max_days if req.swing_div_max_days is not None else state.swing_div_max_days,
+            min_vix_pts=req.swing_div_min_vix_pts if req.swing_div_min_vix_pts is not None else state.swing_div_min_vix_pts,
+            max_spot_dist_pct=req.swing_div_max_spot_dist_pct if req.swing_div_max_spot_dist_pct is not None else state.swing_div_max_spot_dist_pct,
+        )
+        state.swing_div_min_days = norm_sd["min_days"]
+        state.swing_div_max_days = norm_sd["max_days"]
+        state.swing_div_min_vix_pts = norm_sd["min_vix_pts"]
+        state.swing_div_max_spot_dist_pct = norm_sd["max_spot_dist_pct"]
+        sd_changed = (state.get_swing_config() != prev_sd)
+
     if req.window is not None and req.window != state.window_days:
         state.window_days = int(req.window)
         await refresh_historical_data()
-    elif fv_changed and not state.df_daily.empty:
-        compute_fair_vix_models(state.df_daily)
+    elif (fv_changed or sd_changed) and not state.df_daily.empty:
+        if fv_changed:
+            compute_fair_vix_models(state.df_daily)
         state.hist_version += 1
 
     if req.interval is not None:
@@ -5150,6 +5294,10 @@ async def post_config(req: ConfigRequest):
         "vrp_fixed_pts": state.vrp_fixed_pts,
         "fair_vix_blend": state.fair_vix_blend,
         "overvix_cal_mode": state.overvix_cal_mode,
+        "swing_div_min_days": state.swing_div_min_days,
+        "swing_div_max_days": state.swing_div_max_days,
+        "swing_div_min_vix_pts": state.swing_div_min_vix_pts,
+        "swing_div_max_spot_dist_pct": state.swing_div_max_spot_dist_pct,
     }
 
 

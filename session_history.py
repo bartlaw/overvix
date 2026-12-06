@@ -30,6 +30,10 @@ from calendar_artifact_engine import (
     evaluate_overvix_confirmation,
     compute_overnight_intraday_split,
 )
+from swing_divergence_engine import (
+    evaluate_live_swing_divergence,
+    scan_historical_swing_divergences,
+)
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), 'data', 'sessions')
 os.makedirs(CACHE_DIR, exist_ok=True)
@@ -169,6 +173,7 @@ def harmonize_session_payload(
     vrp_mode: str = "auto",
     vrp_fixed_pts: float = DEFAULT_VRP_PTS,
     blend_mode: str = "r2_weighted",
+    swing_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Harmonize historical session payload with official CBOE / exchange daily settlement closes
@@ -521,6 +526,59 @@ def harmonize_session_payload(
                 "config": {"vrp_mode": vrp_mode, "vrp_fixed_pts": vrp_fixed_pts, "blend_mode": blend_mode},
             }
 
+    sd_kwargs = dict(swing_cfg or {})
+    spx_close_sd = float(payload.get('market', {}).get('spx', {}).get('current') or 0.0)
+    vix_close_sd = float(payload.get('market', {}).get('vix', {}).get('current') or 0.0)
+    spx_sd_ctx = {
+        "overvix_resid": round(float(payload.get('overvix', {}).get('residual_pts') or 0.0), 2),
+        "fair_vix_gap": (payload.get('fair_vix') or {}).get('gap_pts'),
+        "ts_ratio": (payload.get('term_structure') or {}).get('ratio'),
+    }
+    spx_sd = evaluate_live_swing_divergence(
+        df_d,
+        live_spot=spx_close_sd,
+        live_vol=vix_close_sd,
+        session_date=target_date,
+        is_historical=True,
+        spot_col="spx",
+        vol_col="vix",
+        asset_label="SPX",
+        vol_label="VIX",
+        confluence_ctx=spx_sd_ctx,
+        **sd_kwargs,
+    )
+    spx_sd["historical"] = scan_historical_swing_divergences(
+        df_d, spot_col="spx", vol_col="vix", max_date=target_date, **sd_kwargs
+    )
+    payload['swing_divergence'] = spx_sd
+
+    if 'ndx' in payload and isinstance(payload['ndx'], dict):
+        ndx_pkg = payload['ndx']
+        ndx_close_sd = float(ndx_pkg.get('market', {}).get('current') or 0.0)
+        vxn_close_sd = float(ndx_pkg.get('market', {}).get('vxn', {}).get('current') or 0.0)
+        ndx_sd_ctx = {
+            "overvix_resid": round(float(ndx_pkg.get('overvix', {}).get('residual_pts') or 0.0), 2),
+            "fair_vix_gap": (ndx_pkg.get('fair_vix') or {}).get('gap_pts'),
+            "ts_ratio": (payload.get('term_structure') or {}).get('ratio'),
+        }
+        ndx_sd = evaluate_live_swing_divergence(
+            df_d,
+            live_spot=ndx_close_sd,
+            live_vol=vxn_close_sd,
+            session_date=target_date,
+            is_historical=True,
+            spot_col="ndx",
+            vol_col="vxn",
+            asset_label="NDX",
+            vol_label="VXN",
+            confluence_ctx=ndx_sd_ctx,
+            **sd_kwargs,
+        )
+        ndx_sd["historical"] = scan_historical_swing_divergences(
+            df_d, spot_col="ndx", vol_col="vxn", max_date=target_date, **sd_kwargs
+        )
+        ndx_pkg['swing_divergence'] = ndx_sd
+
     return payload
 
 
@@ -554,6 +612,7 @@ async def fetch_and_build_historical_session(
     vrp_mode: str = "auto",
     vrp_fixed_pts: float = DEFAULT_VRP_PTS,
     blend_mode: str = "r2_weighted",
+    swing_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Fetch and assemble full historical session payload for target_date (YYYY-MM-DD):
@@ -572,6 +631,7 @@ async def fetch_and_build_historical_session(
                 cached, df_daily, target_date,
                 df_daily_ohlc=df_daily_ohlc, vrp_mode=vrp_mode,
                 vrp_fixed_pts=vrp_fixed_pts, blend_mode=blend_mode,
+                swing_cfg=swing_cfg,
             )
             save_cached_session(target_date, cached)
             return cached
@@ -585,6 +645,7 @@ async def fetch_and_build_historical_session(
                     cached, df_daily, target_date,
                     df_daily_ohlc=df_daily_ohlc, vrp_mode=vrp_mode,
                     vrp_fixed_pts=vrp_fixed_pts, blend_mode=blend_mode,
+                    swing_cfg=swing_cfg,
                 )
                 save_cached_session(target_date, cached)
                 return cached
@@ -1018,6 +1079,7 @@ async def fetch_and_build_historical_session(
             payload, df_daily, target_date,
             df_daily_ohlc=df_daily_ohlc, vrp_mode=vrp_mode,
             vrp_fixed_pts=vrp_fixed_pts, blend_mode=blend_mode,
+            swing_cfg=swing_cfg,
         )
 
         # Save to disk cache
