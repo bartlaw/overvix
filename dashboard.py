@@ -995,6 +995,10 @@ def _extract_opt_quote_and_iv(
                 mid = round(last_p, 2)
             elif close_p is not None and close_p > 0:
                 mid = round(close_p, 2)
+            else:
+                mg_px = _valid_num(getattr(getattr(ticker, "modelGreeks", None), "optPrice", None))
+                if mg_px is not None and mg_px > 0:
+                    mid = round(mg_px, 2)
 
     iv_pct = None
     delta_val = None
@@ -1506,6 +1510,8 @@ async def fetch_expiry_25d_skew(
                 return cached_copy
 
         spot_ref, spot_src = _resolve_live_spx_ref_spot()
+        snap_events = (snap_pt.get("interval_events") if snap_pt else None) or []
+        has_tier1_ev = any(bool(ev.get("tier") == 1 or ev.get("is_custom")) for ev in snap_events if isinstance(ev, dict))
 
         # 1. Zero-cost reuse if this (exp, trading_class) is already live in state.spx_rr_tenors
         for role, t_info in (state.spx_rr_tenors or {}).items():
@@ -1549,6 +1555,7 @@ async def fetch_expiry_25d_skew(
                         put_delta=p_del,
                         atm_delta=a_del,
                         call_delta=c_del,
+                        has_tier1_event=has_tier1_ev,
                     )
                     if smile_reused:
                         res_reused = _build_result_payload(smile_reused, spot_ref, spot_src, "reused_stream")
@@ -1585,7 +1592,7 @@ async def fetch_expiry_25d_skew(
             if (snap_pt and isinstance(snap_pt.get("atm_iv"), (int, float)) and float(snap_pt["atm_iv"]) > 0)
             else float(vix_px or 20.0)
         )
-        t_yr_ovr = max(t_cal, 0.15 / 365.0) if dte_days <= 0 else None
+        t_yr_ovr = max(t_cal, 0.15 / 365.0) if dte_days <= 7 else None
         fwd_ovr = (
             float(snap_pt["forward_price"])
             if (snap_pt and isinstance(snap_pt.get("forward_price"), (int, float)) and float(snap_pt["forward_price"]) > 0)
@@ -1677,14 +1684,23 @@ async def fetch_expiry_25d_skew(
                     active_subs.append((role_name, eff_k, r_v, qc, t_obj, is_temp))
 
                 if any(item[5] for item in active_subs):
-                    for _ in range(14):
+                    for step_i in range(14):
                         await asyncio.sleep(0.25)
-                        ready_cnt = 0
+                        ready_iv_cnt = 0
+                        ready_quote_cnt = 0
                         for _, _, _, _, t_obj, _ in active_subs:
                             mg = getattr(t_obj, "modelGreeks", None)
                             if mg and getattr(mg, "impliedVol", None) and not math.isnan(mg.impliedVol) and mg.impliedVol > 0:
-                                ready_cnt += 1
-                        if ready_cnt == len(active_subs):
+                                ready_iv_cnt += 1
+                            b_px = getattr(t_obj, "bid", None)
+                            a_px = getattr(t_obj, "ask", None)
+                            l_px = getattr(t_obj, "last", None)
+                            mg_op = getattr(mg, "optPrice", None) if mg else None
+                            has_bid_ask = bool(b_px and a_px and not math.isnan(b_px) and not math.isnan(a_px) and b_px > 0 and a_px >= b_px)
+                            has_fallback_px = bool((l_px and not math.isnan(l_px) and l_px > 0) or (mg_op and not math.isnan(mg_op) and mg_op > 0))
+                            if has_bid_ask or has_fallback_px:
+                                ready_quote_cnt += 1
+                        if ready_iv_cnt == len(active_subs) and (ready_quote_cnt == len(active_subs) or step_i >= 6):
                             break
 
                 out_map: Dict[str, Dict[str, Any]] = {}
@@ -1742,6 +1758,7 @@ async def fetch_expiry_25d_skew(
                     call_delta=c_del,
                     available_strikes=avail_strikes,
                     step=step,
+                    t_yr_override=t_yr_ovr,
                 )
                 if refined:
                     r_put_k, r_atm_k, r_call_k = refined
@@ -1775,6 +1792,7 @@ async def fetch_expiry_25d_skew(
             put_delta=put_leg.get("delta"),
             atm_delta=atm_leg.get("delta"),
             call_delta=call_leg.get("delta"),
+            has_tier1_event=has_tier1_ev,
         )
         if not smile:
             return {

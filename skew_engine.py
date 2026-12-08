@@ -200,6 +200,7 @@ def refine_25d_strikes_from_greeks(
     step: float = 25.0,
     div_yield: float = 0.015,
     carry_rate: float = 0.03,
+    t_yr_override: Optional[float] = None,
 ) -> Optional[Tuple[float, float, float]]:
     """
     Re-solve ~25Δ Put, forward ATM, and ~25Δ Call strikes from live IBKR option IVs & deltas.
@@ -207,8 +208,12 @@ def refine_25d_strikes_from_greeks(
     """
     from scipy.stats import norm
 
-    dte_val = max(int(dte or 30), 1)
-    t_yr = dte_val / 365.0
+    if t_yr_override is not None and math.isfinite(t_yr_override) and float(t_yr_override) > 0:
+        t_yr = max(float(t_yr_override), 0.15 / 365.0)
+        dte_val = max(0, int(dte)) if dte is not None else max(0, int(round(t_yr * 365.0)))
+    else:
+        dte_val = max(int(dte), 1) if dte is not None else 30
+        t_yr = dte_val / 365.0
     sqrt_t = math.sqrt(t_yr)
 
     # Infer IBKR implied forward F from ATM Call (preferred), or Call/Put fallback
@@ -243,6 +248,7 @@ def refine_25d_strikes_from_greeks(
         put_vol_pct=p_vol,
         call_vol_pct=c_vol,
         forward_override=fwd,
+        t_yr_override=(t_yr if t_yr_override is not None else None),
     )
 
 
@@ -251,16 +257,36 @@ def classify_skew_regime(
     put_wing: Optional[float] = None,
     call_wing: Optional[float] = None,
     butterfly_norm: Optional[float] = None,
+    dte: Optional[int] = None,
+    has_tier1_event: bool = False,
 ) -> Dict[str, Any]:
-    """Classify ATM-normalized skew regime, Put vs Call wing driver, and Butterfly convexity."""
+    """
+    Classify ATM-normalized skew regime, Put vs Call wing driver, and Butterfly convexity.
+    For sub-25D expiries, scales Norm RR thresholds cleanly because 25Δ strike span shrinks with sqrt(T),
+    and labels short-dated Tier-1 event expiries with flat RR as TWO-SIDED EVENT instead of COMPLACENT.
+    """
+    dte_scaled = dte is not None and int(dte) < 25
+    if dte_scaled:
+        dte_eff = max(float(int(dte)), 0.35)
+        scale = max(0.38, min(1.0, (dte_eff / 30.0) ** 0.20))
+    else:
+        scale = 1.0
+
+    t_comp = round(0.22 * scale, 4)
+    t_elev = round(0.42 * scale, 4)
+    t_extr = round(0.55 * scale, 4)
+
     if norm_rr is None or not math.isfinite(norm_rr):
         regime, badge = "NORMAL", "NORMAL"
-    elif norm_rr >= 0.55:
+    elif has_tier1_event and dte is not None and int(dte) <= 7 and norm_rr < 0.25:
+        regime, badge = "EVENT_FLAT", "TWO-SIDED EVENT"
+    elif norm_rr >= t_extr:
         regime, badge = "EXTREME", "EXTREME"
-    elif norm_rr >= 0.42:
+    elif norm_rr >= t_elev:
         regime, badge = "ELEVATED", "ELEVATED"
-    elif norm_rr < 0.22:
-        regime, badge = "COMPLACENT", "COMPLACENT"
+    elif norm_rr < t_comp:
+        regime = "COMPLACENT"
+        badge = "FLAT SMILE" if (dte is not None and int(dte) <= 7) else "COMPLACENT"
     else:
         regime, badge = "NORMAL", "NORMAL"
 
@@ -304,6 +330,12 @@ def classify_skew_regime(
         "driver": driver,
         "put_share": round(float(put_share), 3),
         "convexity": convexity,
+        "regime_thresholds": {
+            "complacent": t_comp,
+            "elevated": t_elev,
+            "extreme": t_extr,
+            "dte_scaled": dte_scaled,
+        },
     }
 
 
@@ -322,6 +354,7 @@ def compute_tenor_smile(
     put_delta: Optional[float] = None,
     atm_delta: Optional[float] = None,
     call_delta: Optional[float] = None,
+    has_tier1_event: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Compute smile metrics for a single 3-leg (25Δ Put / ATM / 25Δ Call) expiration."""
     if put_iv is None or call_iv is None or put_iv <= 0 or call_iv <= 0:
@@ -357,7 +390,9 @@ def compute_tenor_smile(
             norm_slope = norm_rr / span_pct
 
     net_credit = (float(put_mid) - float(call_mid)) if (put_mid is not None and call_mid is not None) else None
-    cls_info = classify_skew_regime(norm_rr, put_wing, call_wing, butterfly_norm)
+    cls_info = classify_skew_regime(
+        norm_rr, put_wing, call_wing, butterfly_norm, dte=dte, has_tier1_event=has_tier1_event
+    )
 
     return {
         "expiration": str(expiration or ""),

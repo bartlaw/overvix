@@ -6893,9 +6893,10 @@ function buildExpirationOverlay(times, targetTf, dailyDatesList = []) {
   const shapes = [];
   const annotations = [];
   const opexSet = new Set();
+  const tripleWitchSet = new Set();
   const vixExpSet = new Set();
   if (!Array.isArray(times) || times.length === 0) {
-    return { shapes, annotations, opexSet, vixExpSet };
+    return { shapes, annotations, opexSet, tripleWitchSet, vixExpSet };
   }
 
   const dateToFirstTime = new Map();
@@ -6914,7 +6915,7 @@ function buildExpirationOverlay(times, targetTf, dailyDatesList = []) {
   const startD = (times[0] || '').slice(0, 10);
   const endD = (times[times.length - 1] || '').slice(0, 10);
   if (startD.length < 7 || endD.length < 7) {
-    return { shapes, annotations, opexSet, vixExpSet };
+    return { shapes, annotations, opexSet, tripleWitchSet, vixExpSet };
   }
 
   let curY = parseInt(startD.slice(0, 4), 10);
@@ -6965,6 +6966,8 @@ function buildExpirationOverlay(times, targetTf, dailyDatesList = []) {
 
     if (dateToFirstTime.has(opexDate)) {
       opexSet.add(opexDate);
+      const isTripleWitch = (curM === 3 || curM === 6 || curM === 9 || curM === 12);
+      if (isTripleWitch) tripleWitchSet.add(opexDate);
       const xPos = dateToFirstTime.get(opexDate);
       shapes.push({
         type: 'line',
@@ -6974,7 +6977,11 @@ function buildExpirationOverlay(times, targetTf, dailyDatesList = []) {
         x1: xPos,
         y0: 0,
         y1: 1,
-        line: { color: 'rgba(56, 189, 248, 0.50)', width: 1.3, dash: 'dashdot' },
+        line: {
+          color: isTripleWitch ? 'rgba(251, 191, 36, 0.55)' : 'rgba(56, 189, 248, 0.50)',
+          width: isTripleWitch ? 1.5 : 1.3,
+          dash: 'dashdot'
+        },
         layer: 'below'
       });
       annotations.push({
@@ -6983,11 +6990,11 @@ function buildExpirationOverlay(times, targetTf, dailyDatesList = []) {
         x: xPos,
         y: 0.94,
         yanchor: 'top',
-        text: useShortLabel ? 'OPX' : 'OPEX',
+        text: isTripleWitch ? (useShortLabel ? '★TW' : '★ TW OPEX') : (useShortLabel ? 'OPX' : 'OPEX'),
         showarrow: false,
-        font: { color: '#38BDF8', size: 9, family: 'monospace', weight: 'bold' },
+        font: { color: isTripleWitch ? '#FBBF24' : '#38BDF8', size: 9, family: 'monospace', weight: 'bold' },
         bgcolor: 'rgba(15, 23, 42, 0.85)',
-        bordercolor: 'rgba(56, 189, 248, 0.45)',
+        bordercolor: isTripleWitch ? 'rgba(251, 191, 36, 0.65)' : 'rgba(56, 189, 248, 0.45)',
         borderwidth: 1,
         borderpad: 1.5
       });
@@ -7000,7 +7007,7 @@ function buildExpirationOverlay(times, targetTf, dailyDatesList = []) {
     }
   }
 
-  return { shapes, annotations, opexSet, vixExpSet };
+  return { shapes, annotations, opexSet, tripleWitchSet, vixExpSet };
 }
 
 function renderFairVixMonitorChart(tf = currentFvTf) {
@@ -7284,7 +7291,7 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
   const fvSegs = useFvBreaks ? fvSessionSegs : [{ start: 0, end: n, day: '', startTime: times[0] }];
   const expOverlay = showFvExpirations
     ? buildExpirationOverlay(times, targetTf, dailyDatesList)
-    : { shapes: [], annotations: [], opexSet: new Set(), vixExpSet: new Set() };
+    : { shapes: [], annotations: [], opexSet: new Set(), tripleWitchSet: new Set(), vixExpSet: new Set() };
   const fvSwingDivMap = getSwingDivMapByDate(isNdx);
 
   const traces = [];
@@ -7292,7 +7299,9 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
     const dStr = (t || '').slice(0, 10);
     const settleTag = settlementMap[t] ? "  <span style='color:#38BDF8;font-weight:bold'>🏛️ Official Close</span>" : "";
     const vixExpTag = expOverlay.vixExpSet.has(dStr) ? "  <span style='color:#F472B6;font-weight:bold'>📌 VIX Exp</span>" : "";
-    const opexTag = expOverlay.opexSet.has(dStr) ? "  <span style='color:#38BDF8;font-weight:bold'>📌 OPEX</span>" : "";
+    const opexTag = (expOverlay.tripleWitchSet && expOverlay.tripleWitchSet.has(dStr))
+      ? "  <span style='color:#FBBF24;font-weight:bold'>★ Triple Witching OPEX</span>"
+      : (expOverlay.opexSet.has(dStr) ? "  <span style='color:#38BDF8;font-weight:bold'>📌 OPEX</span>" : "");
     const sdItem = fvSwingDivMap.get(dStr);
     const sdTag = sdItem
       ? (sdItem.direction === 'BULLISH_LONG'
@@ -12730,9 +12739,11 @@ function _buildOptTsSkewCardHtml(slot, sIdx) {
       ? 'bg-red-900 text-red-200 border border-red-500 animate-pulse'
       : (regime === 'ELEVATED')
         ? 'bg-amber-950/70 text-amber-300 border border-amber-800/60'
-        : (regime === 'COMPLACENT')
-          ? 'bg-cyan-950/70 text-cyan-300 border border-cyan-800/60'
-          : 'bg-slate-800 text-slate-300 border border-slate-700';
+        : (regime === 'EVENT_FLAT')
+          ? 'bg-violet-950/85 text-violet-200 border border-violet-500/70'
+          : (regime === 'COMPLACENT')
+            ? 'bg-cyan-950/70 text-cyan-300 border border-cyan-800/60'
+            : 'bg-slate-800 text-slate-300 border border-slate-700';
     regimeBadgeHtml = `<span class="text-[9px] px-1.5 py-0.5 rounded font-bold uppercase ${rCls}">${_escOptTsHtml(smile.badge || regime)}</span>`;
   }
 
@@ -12825,8 +12836,13 @@ function _buildOptTsSkewCardHtml(slot, sIdx) {
     readout = `Extreme ${dteStr} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote} ${convexity === 'FAT TAILS' ? 'Wing convexity bid up.' : ''}`;
   } else if (regime === 'ELEVATED') {
     readout = `Elevated ${dteStr} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote}`;
+  } else if (regime === 'EVENT_FLAT') {
+    const slopeNote = (normSlope !== null) ? ` despite ${fmtNum(normSlope * 100, 1)}%/1% slope` : '';
+    readout = `Two-sided event smile (${fmtNum(normRr, 2)}x ATM IV): elevated ATM & wing bid ahead of catalyst compress normalized RR${slopeNote}.`;
   } else if (regime === 'COMPLACENT') {
-    readout = `Compressed ${dteStr} skew (${fmtNum(normRr, 2)}x ATM IV). Low crash-protection premium.`;
+    readout = (smile.badge === 'FLAT SMILE')
+      ? `Flat short-dated smile (${fmtNum(normRr, 2)}x ATM IV). Narrow ${dteStr} strike span limits raw put-call spread.`
+      : `Compressed ${dteStr} skew (${fmtNum(normRr, 2)}x ATM IV). Low crash-protection premium.`;
   }
 
   return `

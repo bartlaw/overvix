@@ -15,7 +15,7 @@ from macro_calendar_engine import (
     generate_structural_events,
     get_events_in_range,
 )
-from skew_engine import compute_25d_smile_strikes, compute_tenor_smile
+from skew_engine import classify_skew_regime, compute_25d_smile_strikes, compute_tenor_smile
 from term_structure_engine import (
     DEFAULT_DIV_YIELD,
     DEFAULT_RF_RATE,
@@ -281,7 +281,29 @@ class TestExpiry25DeltaSkewHelpers(unittest.TestCase):
         self.assertAlmostEqual(smile["norm_rr"], 7.0 / 18.0, places=3)
         self.assertAlmostEqual(smile["butterfly"], -0.5, places=2)
         self.assertAlmostEqual(smile["net_credit"], 21.5, places=2)
-        self.assertEqual(smile["badge"], "NORMAL")
+        # 14D uses scaled elevated cutoff (~0.361), so 0.3889 classifies as ELEVATED
+        self.assertEqual(smile["badge"], "ELEVATED")
+
+    def test_tenor_and_event_aware_regime_classification(self):
+        # 1D FOMC with compressed Norm RR 0.17 -> TWO-SIDED EVENT, not COMPLACENT
+        cls_fomc = classify_skew_regime(0.17, put_wing=3.2, call_wing=1.0, butterfly_norm=0.045, dte=1, has_tier1_event=True)
+        self.assertEqual(cls_fomc["regime"], "EVENT_FLAT")
+        self.assertEqual(cls_fomc["badge"], "TWO-SIDED EVENT")
+
+        # 2D quiet expiry with Norm RR 0.17 -> NORMAL under DTE-scaled thresholds
+        cls_2d_quiet = classify_skew_regime(0.17, dte=2, has_tier1_event=False)
+        self.assertEqual(cls_2d_quiet["regime"], "NORMAL")
+        self.assertEqual(cls_2d_quiet["badge"], "NORMAL")
+
+        # 0DTE very flat smile -> FLAT SMILE instead of COMPLACENT
+        cls_0d = classify_skew_regime(0.07, dte=0, has_tier1_event=False)
+        self.assertEqual(cls_0d["regime"], "COMPLACENT")
+        self.assertEqual(cls_0d["badge"], "FLAT SMILE")
+
+        # Standard 30D keeps original 0.22 cutoff -> COMPLACENT
+        cls_30d = classify_skew_regime(0.18, dte=30, has_tier1_event=False)
+        self.assertEqual(cls_30d["regime"], "COMPLACENT")
+        self.assertEqual(cls_30d["badge"], "COMPLACENT")
 
 
 if __name__ == "__main__":
