@@ -876,32 +876,7 @@ btnSaveSettings.addEventListener('click', async () => {
   }
 });
 
-// Regime Guide & Playbook Modal
-const btnGuide = document.getElementById('btn-guide');
-const btnCorrGuide = document.getElementById('btn-corr-guide');
-const modalGuide = document.getElementById('modal-guide');
-const guideModalClose = document.getElementById('guide-modal-close');
-const btnCloseGuide = document.getElementById('btn-close-guide');
-
-function openGuideModal() {
-  if (modalGuide) modalGuide.classList.remove('hidden');
-}
-
-function closeGuideModal() {
-  if (modalGuide) modalGuide.classList.add('hidden');
-}
-
-if (btnGuide) btnGuide.addEventListener('click', openGuideModal);
-if (btnCorrGuide) btnCorrGuide.addEventListener('click', openGuideModal);
-if (guideModalClose) guideModalClose.addEventListener('click', closeGuideModal);
-if (btnCloseGuide) btnCloseGuide.addEventListener('click', closeGuideModal);
-
 // Close modals when clicking backdrop
-if (modalGuide) {
-  modalGuide.addEventListener('click', (e) => {
-    if (e.target === modalGuide) closeGuideModal();
-  });
-}
 if (modalSettings) {
   modalSettings.addEventListener('click', (e) => {
     if (e.target === modalSettings) modalSettings.classList.add('hidden');
@@ -911,7 +886,6 @@ if (modalSettings) {
 // Global Escape Key listener
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    closeGuideModal();
     if (modalSettings) modalSettings.classList.add('hidden');
   }
 });
