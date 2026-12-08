@@ -35,6 +35,33 @@ let optTsShowOpex = true;
 let optTsPollTimer = null;
 let cachedOptTsVersion = null;
 
+// Fullscreen-only bottom zoom rangeslider helpers for time-based charts
+const FS_RANGESLIDER_CHARTS = new Set(['term-structure-chart', 'correlation-chart', 'fair-vix-chart']);
+
+function isChartInFullscreen(chartId) {
+  const el = document.getElementById(chartId);
+  return Boolean(el && el.closest('.chart-card-fullscreen'));
+}
+
+function getFullscreenRangesliderXAxisProps(chartId) {
+  if (FS_RANGESLIDER_CHARTS.has(chartId) && isChartInFullscreen(chartId)) {
+    return {
+      fixedrange: false,
+      rangeslider: {
+        visible: true,
+        bgcolor: '#0b1120',
+        bordercolor: '#334155',
+        borderwidth: 1,
+        thickness: 0.065,
+      },
+    };
+  }
+  return {
+    fixedrange: true,
+    rangeslider: { visible: false },
+  };
+}
+
 // Historical Mode State
 let currentViewMode = 'live'; // 'live' | 'historical'
 let selectedHistoricalDate = null;
@@ -2631,7 +2658,7 @@ function renderTechVolChart(tf = currentTimeframe) {
       tickfont: { color: '#94A3B8', size: 10 },
       showgrid: true,
       nticks: 10,
-      fixedrange: true,
+      ...getFullscreenRangesliderXAxisProps('term-structure-chart'),
       showspikes: false
     },
     yaxis: {
@@ -2792,7 +2819,7 @@ function renderTermStructureChart(tf = '1D') {
         tickfont: { color: '#94A3B8', size: 10 },
         showgrid: true,
         nticks: 10,
-        fixedrange: true,
+        ...getFullscreenRangesliderXAxisProps('term-structure-chart'),
         showspikes: false
       },
       yaxis: {
@@ -2974,7 +3001,7 @@ function renderTermStructureChart(tf = '1D') {
       tickfont: { color: '#94A3B8', size: 10 },
       showgrid: true,
       nticks: 10,
-      fixedrange: true,
+      ...getFullscreenRangesliderXAxisProps('term-structure-chart'),
       showspikes: false
     },
     yaxis: {
@@ -4939,7 +4966,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
         tickfont: { color: '#94A3B8', size: 10 },
         showgrid: true,
         nticks: 10,
-        fixedrange: true,
+        ...getFullscreenRangesliderXAxisProps('correlation-chart'),
         showspikes: false
       },
       yaxis: {
@@ -5871,7 +5898,7 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
         tickfont: { color: '#94A3B8', size: 10 },
         showgrid: true,
         nticks: 10,
-        fixedrange: true,
+        ...getFullscreenRangesliderXAxisProps('correlation-chart'),
         showspikes: false
       },
       yaxis: {
@@ -7594,13 +7621,14 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
       font: { color: '#94A3B8', size: 10 }
     },
     xaxis: {
+      anchor: 'y3',
       type: 'date',
       range: hasFvSpan ? [times[0], times[n - 1]] : undefined,
       autorange: !hasFvSpan,
       rangebreaks: fvRangebreaks,
       gridcolor: '#1e293b',
       tickfont: { color: '#94A3B8', size: 10 },
-      fixedrange: true,
+      ...getFullscreenRangesliderXAxisProps('fair-vix-chart'),
       showspikes: false
     },
     shapes: fvShapes,
@@ -11851,7 +11879,7 @@ function setupChartFullscreenButtons() {
   const backdrop = document.getElementById('chart-fullscreen-backdrop');
   let activeFs = null;
 
-  const resizeChartSafe = (chartId) => {
+  const resizeChartSafe = (chartId, fsTransition = null) => {
     const el = document.getElementById(chartId);
     if (!el || typeof Plotly === 'undefined') return;
     if (el._crosshairV) el._crosshairV.style.display = 'none';
@@ -11868,13 +11896,35 @@ function setupChartFullscreenButtons() {
     const doResize = () => {
       try {
         void el.offsetWidth;
+        const isSliderChart = FS_RANGESLIDER_CHARTS.has(chartId);
+        const updateObj = {};
+
         if (chartId === 'correlation-chart' || chartId === 'fair-vix-chart') {
-          Plotly.relayout(el, {
-            autosize: true,
-            width: null,
-            height: getChartLayoutHeight(chartId, 510)
-          });
-        } else {
+          updateObj.autosize = true;
+          updateObj.width = null;
+          updateObj.height = getChartLayoutHeight(chartId, 510);
+        }
+
+        if (isSliderChart && fsTransition) {
+          const xProps = getFullscreenRangesliderXAxisProps(chartId);
+          updateObj['xaxis.fixedrange'] = xProps.fixedrange;
+          updateObj['xaxis.rangeslider'] = xProps.rangeslider;
+          if (fsTransition === 'exit') {
+            if (el._preFsXAutorange) {
+              updateObj['xaxis.autorange'] = true;
+            } else if (Array.isArray(el._preFsXRange) && el._preFsXRange.length === 2) {
+              updateObj['xaxis.range'] = [...el._preFsXRange];
+              updateObj['xaxis.autorange'] = false;
+            }
+            el._preFsXRange = null;
+            el._preFsXAutorange = false;
+          }
+        }
+
+        if (Object.keys(updateObj).length > 0) {
+          Plotly.relayout(el, updateObj);
+        }
+        if (chartId !== 'correlation-chart' && chartId !== 'fair-vix-chart') {
           Plotly.Plots.resize(el);
         }
       } catch (err) {
@@ -11911,7 +11961,7 @@ function setupChartFullscreenButtons() {
       btnEl.title = 'Fullscreen';
       btnEl.classList.remove('text-cyan-300', 'bg-slate-800/80', 'border-slate-700/80');
     }
-    resizeChartSafe(chartId);
+    resizeChartSafe(chartId, 'exit');
   };
 
   const enterChartFullscreen = (cardEl, chartId, btnEl) => {
@@ -11923,6 +11973,12 @@ function setupChartFullscreenButtons() {
       }
       exitChartFullscreen();
     }
+    const chartEl = document.getElementById(chartId);
+    if (chartEl && FS_RANGESLIDER_CHARTS.has(chartId)) {
+      const flX = chartEl._fullLayout && chartEl._fullLayout.xaxis;
+      chartEl._preFsXAutorange = Boolean(flX && flX.autorange);
+      chartEl._preFsXRange = (flX && Array.isArray(flX.range)) ? [...flX.range] : null;
+    }
     cardEl.classList.add('chart-card-fullscreen');
     if (backdrop) backdrop.classList.remove('hidden');
     document.body.style.overflow = 'hidden';
@@ -11932,7 +11988,7 @@ function setupChartFullscreenButtons() {
       btnEl.classList.add('text-cyan-300', 'bg-slate-800/80', 'border-slate-700/80');
     }
     activeFs = { cardEl, chartId, btnEl };
-    resizeChartSafe(chartId);
+    resizeChartSafe(chartId, 'enter');
   };
 
   document.querySelectorAll('.btn-chart-fs').forEach((btn) => {
