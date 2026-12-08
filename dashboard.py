@@ -1217,7 +1217,16 @@ async def fetch_spx_option_term_structure(ib_client, max_dte: int = 150) -> Opti
             for em in exp_metas:
                 tc_e = em["trading_class"]
                 strikes_e = spxw_strikes if (tc_e == "SPXW" and spxw_strikes) else (spx_strikes or spxw_strikes)
-                step_e = 5.0 if tc_e == "SPXW" else 25.0
+                if tc_e == "SPXW":
+                    exp_d_e = datetime.strptime(em["iso_date"], "%Y-%m-%d").date()
+                    next_bday_e = exp_d_e + timedelta(days=(1 if exp_d_e.weekday() < 4 else (7 - exp_d_e.weekday())))
+                    is_eom_e = (next_bday_e.month != exp_d_e.month)
+                    is_fri_e = (exp_d_e.weekday() == 4)
+                    # Cboe only lists 5-pt strikes on near-term (<=14D) or Friday/EOM SPXW expiries <=45D;
+                    # all Mon-Thu >14D and any SPXW >45D only guarantee 25-pt increments (avoid Error 200).
+                    step_e = 5.0 if (em["dte_days"] <= 14 or ((is_fri_e or is_eom_e) and em["dte_days"] <= 45)) else 25.0
+                else:
+                    step_e = 25.0
                 fwd, k_lo, k_hi = select_bracketing_strikes(spot_ref, em["t_cal"], strikes_e, step=step_e)
                 expiry_plans.append({
                     "em": em,
@@ -1361,6 +1370,49 @@ async def fetch_spx_option_term_structure(ib_client, max_dte: int = 150) -> Opti
                             }
                 finally:
                     for _, q_c, _, _ in batch_tickers:
+                        cid = getattr(q_c, "conId", None)
+                        if cid and cid not in protected_con_ids:
+                            try:
+                                ib_client.cancelMktData(q_c)
+                            except Exception:
+                                pass
+
+            # Retry once for any cold-start legs that missed modelGreeks (prevents single-leg skew spikes in FIV)
+            retry_items = [
+                (lk, qualified_map[lk], all_leg_tcal.get(lk, 0.1))
+                for lk in sorted(needed_keys)
+                if (lk not in leg_quotes or leg_quotes[lk].get("src") == "bs_mid") and lk in qualified_map
+            ]
+            for r_start in range(0, len(retry_items), 15):
+                if not ib_client.isConnected():
+                    break
+                r_batch = retry_items[r_start:r_start + 15]
+                r_tickers: List[Tuple[Tuple[str, float, str], Any, float, Any]] = []
+                try:
+                    for lk, q_c, t_cal_leg in r_batch:
+                        t_obj = ib_client.reqMktData(q_c, '', False, False)
+                        r_tickers.append((lk, q_c, t_cal_leg, t_obj))
+                    for _ in range(12):
+                        await asyncio.sleep(0.25)
+                        ready_mg_cnt = sum(
+                            1 for _, _, _, t_obj in r_tickers
+                            if (mg := getattr(t_obj, "modelGreeks", None))
+                            and getattr(mg, "impliedVol", None)
+                            and not math.isnan(mg.impliedVol)
+                            and mg.impliedVol > 0
+                        )
+                        if ready_mg_cnt == len(r_tickers):
+                            break
+                    for lk, _, t_cal_leg, t_obj in r_tickers:
+                        iv_p, bid_p, ask_p, mid_p, del_p, src_p = _extract_opt_quote_and_iv(
+                            t_obj, spot_ref, lk[1], t_cal_leg, fallback_iv_source="modelGreeks"
+                        )
+                        if iv_p is not None and (lk not in leg_quotes or src_p != "bs_mid"):
+                            leg_quotes[lk] = {
+                                "iv": iv_p, "bid": bid_p, "ask": ask_p, "mid": mid_p, "delta": del_p, "src": src_p or "modelGreeks"
+                            }
+                finally:
+                    for _, q_c, _, _ in r_tickers:
                         cid = getattr(q_c, "conId", None)
                         if cid and cid not in protected_con_ids:
                             try:
@@ -2277,9 +2329,6 @@ async def connect_and_init_ibkr(host: str, port: int, client_id: int):
     # 5. Resolve & Subscribe to Standard Monthly VIX Futures Contracts (M1 .. M8)
     await resolve_and_subscribe_vix_futures(state.ib)
 
-    # 6. Initial SPX Options Term Structure & Forward IV Snapshot (non-blocking background task)
-    asyncio.create_task(fetch_spx_option_term_structure(state.ib))
-
     for _ in range(8):
         await asyncio.sleep(0.2)
         _, s1 = get_current_price(state.spx_ticker, state.latest_spx_close)
@@ -2289,6 +2338,9 @@ async def connect_and_init_ibkr(host: str, port: int, client_id: int):
         _, s5 = get_current_price(state.vxn_ticker, state.latest_vxn_close)
         if all(s in LIVE_TICK_SOURCES for s in (s1, s2, s3, s4, s5)):
             break
+
+    # 6. Initial SPX Options Term Structure & Forward IV Snapshot (after live SPX/ES ticks settle)
+    asyncio.create_task(fetch_spx_option_term_structure(state.ib))
 
     now_init_et = datetime.now(ET_TZ)
     if classify_market_window(now_init_et)["is_rth_window"]:
