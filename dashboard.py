@@ -352,6 +352,8 @@ class DashboardState:
         self.df_daily_ohlc = pd.DataFrame()
         self.fair_vix_spx: Dict[str, Any] = {}
         self.fair_vix_ndx: Dict[str, Any] = {}
+        self.fair_vix_spx_next: Dict[str, Any] = {}
+        self.fair_vix_ndx_next: Dict[str, Any] = {}
         self.vrp_mode: str = DEFAULT_VRP_MODE
         self.vrp_fixed_pts: float = DEFAULT_VRP_PTS
         self.fair_vix_blend: str = DEFAULT_FAIR_VIX_BLEND
@@ -1737,7 +1739,7 @@ def compute_spotvol_baselines(df_daily: pd.DataFrame, active_sess_date: Optional
         f"β_VIX3M={state.calendar_params.get('beta_vix3m', 0.55):.3f} (N={state.calendar_params.get('sample_days', 0)})"
     )
 
-    compute_fair_vix_models(df_daily, today_et)
+    compute_fair_vix_models(df_daily, today_et, active_sess_date)
 
 
 def _merge_daily_ohlc(new_ohlc: pd.DataFrame):
@@ -1754,13 +1756,19 @@ def _merge_daily_ohlc(new_ohlc: pd.DataFrame):
     state.df_daily_ohlc = merged.sort_index()
 
 
-def compute_fair_vix_models(df_daily: pd.DataFrame, today_et: Optional[str] = None):
+def compute_fair_vix_models(df_daily: pd.DataFrame, today_et: Optional[str] = None, active_sess_date: Optional[str] = None):
     """Recompute Method 2 (RV+VRP) and Method 4 (60D Quadratic Drawdown) models for SPX/VIX & NDX/VXN."""
     if df_daily is None or df_daily.empty:
         return
     now_et = datetime.now(ET_TZ)
     eff_today = today_et or now_et.strftime('%Y-%m-%d')
-    rth_finished = (now_et.time() >= dtime(16, 0))
+    is_rth_now = (now_et.weekday() < 5) and (dtime(9, 30) <= now_et.time() < dtime(16, 0))
+    eff_active_rth = active_sess_date or state.active_session_date
+    if not eff_active_rth:
+        if not is_rth_now and not df_daily.empty:
+            eff_active_rth = str(df_daily.index[-1])[:10]
+        else:
+            eff_active_rth = eff_today
     ohlc_df = state.df_daily_ohlc if not state.df_daily_ohlc.empty else None
 
     state.fair_vix_spx = compute_fair_vix_asset_model(
@@ -1772,8 +1780,8 @@ def compute_fair_vix_models(df_daily: pd.DataFrame, today_et: Optional[str] = No
         vrp_mode=state.vrp_mode,
         vrp_fixed_pts=state.vrp_fixed_pts,
         blend_mode=state.fair_vix_blend,
-        as_of_date=eff_today,
-        inclusive_as_of=rth_finished,
+        as_of_date=eff_active_rth,
+        inclusive_as_of=False,
     )
     state.fair_vix_ndx = compute_fair_vix_asset_model(
         df_daily=df_daily,
@@ -1784,9 +1792,38 @@ def compute_fair_vix_models(df_daily: pd.DataFrame, today_et: Optional[str] = No
         vrp_mode=state.vrp_mode,
         vrp_fixed_pts=state.vrp_fixed_pts,
         blend_mode=state.fair_vix_blend,
-        as_of_date=eff_today,
-        inclusive_as_of=rth_finished,
+        as_of_date=eff_active_rth,
+        inclusive_as_of=False,
     )
+
+    if eff_today > eff_active_rth and now_et.weekday() < 5:
+        state.fair_vix_spx_next = compute_fair_vix_asset_model(
+            df_daily=df_daily,
+            df_ohlc=ohlc_df,
+            spot_col='spx',
+            vol_col='vix',
+            window_days=state.window_days,
+            vrp_mode=state.vrp_mode,
+            vrp_fixed_pts=state.vrp_fixed_pts,
+            blend_mode=state.fair_vix_blend,
+            as_of_date=eff_today,
+            inclusive_as_of=False,
+        )
+        state.fair_vix_ndx_next = compute_fair_vix_asset_model(
+            df_daily=df_daily,
+            df_ohlc=ohlc_df,
+            spot_col='ndx',
+            vol_col='vxn',
+            window_days=state.window_days,
+            vrp_mode=state.vrp_mode,
+            vrp_fixed_pts=state.vrp_fixed_pts,
+            blend_mode=state.fair_vix_blend,
+            as_of_date=eff_today,
+            inclusive_as_of=False,
+        )
+    else:
+        state.fair_vix_spx_next = state.fair_vix_spx
+        state.fair_vix_ndx_next = state.fair_vix_ndx
 
 
 def harmonize_daily_close_with_rth(df_daily: pd.DataFrame, active_sess_date: Optional[str]) -> pd.DataFrame:
@@ -4206,8 +4243,19 @@ def compute_live_payload() -> Dict[str, Any]:
         rth_session_started = True
         gth_session_started = True
 
+    use_next_rth = bool(is_live_rth and state.active_session_date and today_et > state.active_session_date)
+    spx_rth_pack = (state.fair_vix_spx_next or state.fair_vix_spx) if use_next_rth else state.fair_vix_spx
+    ndx_rth_pack = (state.fair_vix_ndx_next or state.fair_vix_ndx) if use_next_rth else state.fair_vix_ndx
+    use_next_gth = bool(
+        gth_status == "GTH_ACTIVE"
+        and gth_sess_date == today_et
+        and state.active_session_date
+        and today_et > state.active_session_date
+    )
+    spx_gth_pack = (state.fair_vix_spx_next or state.fair_vix_spx) if use_next_gth else state.fair_vix_spx
+
     fair_vix_rth = evaluate_live_fair_vix(
-        state.fair_vix_spx,
+        spx_rth_pack,
         spot_val=spx_curr,
         vol_val=vix_curr,
         spot_pct=curr_x,
@@ -4216,7 +4264,7 @@ def compute_live_payload() -> Dict[str, Any]:
     )
     gth_ov_res = gth_overvix.get("residual_pts")
     fair_vix_gth = evaluate_live_fair_vix(
-        state.fair_vix_spx,
+        spx_gth_pack,
         spot_val=gth_syn_spx,
         vol_val=gth_vix_val,
         spot_pct=gth_pct,
@@ -4224,7 +4272,7 @@ def compute_live_payload() -> Dict[str, Any]:
         threshold_pts=state.spx_threshold_pts,
     )
     fair_vix_ndx = evaluate_live_fair_vix(
-        state.fair_vix_ndx,
+        ndx_rth_pack,
         spot_val=ndx_curr,
         vol_val=vxn_curr,
         spot_pct=curr_ndx_x,
@@ -4909,6 +4957,25 @@ async def get_bootstrap():
     tech_vol_1y = format_tech_vol_df(state.df_tech_vol_1y, is_daily=True)
     tech_vol_max = format_tech_vol_df(state.df_tech_vol_max, is_daily=True)
 
+    # Resolve session-aligned Fair VIX model packs for RTH, NDX, and live Pre-Market GTH
+    now_et_boot = datetime.now(ET_TZ)
+    today_et_boot = now_et_boot.strftime('%Y-%m-%d')
+    use_next_rth_boot = bool(
+        live.get("session_status") == "REGULAR_RTH"
+        and state.active_session_date
+        and today_et_boot > state.active_session_date
+    )
+    gth_live_boot = live.get("gth") or {}
+    use_next_gth_boot = bool(
+        gth_live_boot.get("session_status") == "GTH_ACTIVE"
+        and gth_live_boot.get("session_date") == today_et_boot
+        and state.active_session_date
+        and today_et_boot > state.active_session_date
+    )
+    spx_rth_pack_boot = (state.fair_vix_spx_next or state.fair_vix_spx) if use_next_rth_boot else state.fair_vix_spx
+    ndx_rth_pack_boot = (state.fair_vix_ndx_next or state.fair_vix_ndx) if use_next_rth_boot else state.fair_vix_ndx
+    spx_gth_pack_boot = (state.fair_vix_spx_next or state.fair_vix_spx) if use_next_gth_boot else state.fair_vix_spx
+
     # Attach datasets to live NDX and Tech Vol sub-objects
     ndx_bootstrap = {
         **live["ndx"],
@@ -4980,9 +5047,10 @@ async def get_bootstrap():
         },
         "fair_vix": {
             **(live["ndx"].get("fair_vix") or {}),
-            "scatter_60d": state.fair_vix_ndx.get("scatter_60d", {}),
-            "curve": state.fair_vix_ndx.get("curve", {}),
-            "daily_params": state.fair_vix_ndx.get("daily_params", {}),
+            "last_settled_date": ndx_rth_pack_boot.get("last_settled_date", ""),
+            "scatter_60d": ndx_rth_pack_boot.get("scatter_60d", {}),
+            "curve": ndx_rth_pack_boot.get("curve", {}),
+            "daily_params": ndx_rth_pack_boot.get("daily_params", {}),
             "config": {
                 "vrp_mode": state.vrp_mode,
                 "vrp_fixed_pts": state.vrp_fixed_pts,
@@ -5112,11 +5180,22 @@ async def get_bootstrap():
         "ndx": ndx_bootstrap,
         "tech_vol": tech_vol_bootstrap,
         "vix_futures": live.get("vix_futures"),
+        "gth": {
+            **gth_live_boot,
+            "fair_vix": {
+                **(gth_live_boot.get("fair_vix") or {}),
+                "last_settled_date": spx_gth_pack_boot.get("last_settled_date", ""),
+                "scatter_60d": spx_gth_pack_boot.get("scatter_60d", {}),
+                "curve": spx_gth_pack_boot.get("curve", {}),
+                "daily_params": spx_gth_pack_boot.get("daily_params", {}),
+            },
+        },
         "fair_vix": {
             **(live.get("fair_vix") or {}),
-            "scatter_60d": state.fair_vix_spx.get("scatter_60d", {}),
-            "curve": state.fair_vix_spx.get("curve", {}),
-            "daily_params": state.fair_vix_spx.get("daily_params", {}),
+            "last_settled_date": spx_rth_pack_boot.get("last_settled_date", ""),
+            "scatter_60d": spx_rth_pack_boot.get("scatter_60d", {}),
+            "curve": spx_rth_pack_boot.get("curve", {}),
+            "daily_params": spx_rth_pack_boot.get("daily_params", {}),
             "config": {
                 "vrp_mode": state.vrp_mode,
                 "vrp_fixed_pts": state.vrp_fixed_pts,
@@ -5275,7 +5354,7 @@ async def post_config(req: ConfigRequest):
         await refresh_historical_data()
     elif (fv_changed or sd_changed) and not state.df_daily.empty:
         if fv_changed:
-            compute_fair_vix_models(state.df_daily)
+            compute_fair_vix_models(state.df_daily, active_sess_date=state.active_session_date)
         state.hist_version += 1
 
     if req.interval is not None:

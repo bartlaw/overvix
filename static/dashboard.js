@@ -2858,7 +2858,7 @@ function renderTermStructureChart(tf = '1D') {
       name: 'VIX9D (9d)',
       mode: 'lines',
       connectgaps: false,
-      line: { color: '#F472B6', width: 1.5 },
+      line: { color: '#F472B6', width: 1 },
       xaxis: 'x',
       yaxis: 'y',
       hoverinfo: 'skip'
@@ -2869,7 +2869,7 @@ function renderTermStructureChart(tf = '1D') {
       name: '9D / 30D',
       mode: 'lines',
       connectgaps: false,
-      line: { color: '#F472B6', width: 1.8, dash: '3px,2px' },
+      line: { color: '#F472B6', width: 1 },
       xaxis: 'x',
       yaxis: 'y2',
       hoverinfo: 'skip'
@@ -6010,10 +6010,14 @@ function getActiveFairVixPayload(data) {
   return data.fair_vix || null;
 }
 
-function getActiveFairVixModelBoot() {
+function getActiveFairVixModelBoot(bootOverride = null) {
   const isNdx = (currentAssetPair === 'NDX');
-  const activeBoot = (currentViewMode === 'historical' && cachedHistoricalData) ? cachedHistoricalData : cachedBootstrap;
+  const activeBoot = bootOverride || ((currentViewMode === 'historical' && cachedHistoricalData) ? cachedHistoricalData : cachedBootstrap);
   if (!activeBoot) return {};
+  const liveRef = (currentViewMode === 'live' && lastLiveUpdatePayload) ? lastLiveUpdatePayload : activeBoot;
+  if (!isNdx && !activeBoot.is_historical && isGthEnabled && liveRef && liveRef.session_status === 'GTH_ACTIVE' && activeBoot.gth && activeBoot.gth.fair_vix && activeBoot.gth.fair_vix.curve) {
+    return activeBoot.gth.fair_vix;
+  }
   return (isNdx ? (activeBoot.ndx && activeBoot.ndx.fair_vix) : activeBoot.fair_vix) || {};
 }
 
@@ -6364,7 +6368,7 @@ function renderFairVixScatterChart(bootstrap) {
   const volLbl = isNdx ? 'VXN' : 'VIX';
   const thr = isNdx ? currentNdxThreshold : currentSpxThreshold;
   const gthMode = (!isNdx && !bootstrap.is_historical && isGthEnabled);
-  const fvBoot = (isNdx ? (bootstrap.ndx && bootstrap.ndx.fair_vix) : bootstrap.fair_vix) || {};
+  const fvBoot = getActiveFairVixModelBoot(bootstrap);
   const activePayload = lastLiveUpdatePayload || bootstrap;
   const fvLive = getActiveFairVixPayload(activePayload) || fvBoot;
   const sc = fvBoot.scatter_60d || {};
