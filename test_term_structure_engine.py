@@ -352,6 +352,28 @@ class TestExpiry25DeltaSkewHelpers(unittest.TestCase):
         self.assertLess(ord_p, ord_a)
         self.assertGreater(ord_c, ord_a)
 
+    def test_zero_dte_excluded_from_summary_but_anchors_1d_fiv(self):
+        # 10:30 AM ET intraday: 0DTE (Dec 8) precedes 1D (Dec 9) & 2D (Dec 10)
+        now_et = datetime(2026, 12, 8, 10, 30, tzinfo=ET_TZ)
+        exps = select_term_structure_expirations(["20261208", "20261209", "20261210"], [], now_et, max_dte=15)
+        self.assertEqual([e["dte_days"] for e in exps], [0, 1, 2])
+        raw_pts = [
+            {**exps[0], "atm_strike": 7240.0, "atm_iv": 10.5},
+            {**exps[1], "atm_strike": 7245.0, "atm_iv": 18.8},
+            {**exps[2], "atm_strike": 7245.0, "atm_iv": 20.1},
+        ]
+        curve = compute_term_structure_curve(raw_pts, spot=7240.0, now_et=now_et)
+        pts = curve["points"]
+        summary = curve["summary"]
+
+        # 0D stays in curve_points and anchors 1D's fiv_var
+        self.assertEqual(len(pts), 3)
+        self.assertIsNone(pts[0]["fiv_var"])
+        self.assertIsNotNone(pts[1]["fiv_var"])
+        # Summary excludes 0D so expiry_count=2 and front_iv equals 1D's atm_iv_var
+        self.assertEqual(summary["expiry_count"], 2)
+        self.assertAlmostEqual(summary["front_iv"], pts[1]["atm_iv_var"], places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -557,23 +557,25 @@ def compute_term_structure_curve(
         }
         curve_points.append(out_pt)
 
-    # Build Variance-Time summary HUD metrics
-    front_iv = curve_points[0]["atm_iv_var"] if curve_points else None
-    front_iv_cal = curve_points[0]["atm_iv"] if curve_points else None
-    pt_30d = min(curve_points, key=lambda p: abs(p["dte_days"] - 30)) if curve_points else None
-    pt_90d = min(curve_points, key=lambda p: abs(p["dte_days"] - 90)) if curve_points else None
+    # Keep 0D in `curve_points` so 1D retains its 0D->1D Forward IV anchor,
+    # but exclude 0D from displayed HUD counts, Front IV, and Front->90D slope.
+    display_pts = [p for p in curve_points if int(p.get("dte_days", 0)) >= 1] or curve_points
+    front_iv = display_pts[0]["atm_iv_var"] if display_pts else None
+    front_iv_cal = display_pts[0]["atm_iv"] if display_pts else None
+    pt_30d = min(display_pts, key=lambda p: abs(p["dte_days"] - 30)) if display_pts else None
+    pt_90d = min(display_pts, key=lambda p: abs(p["dte_days"] - 90)) if display_pts else None
     iv_30d = pt_30d["atm_iv_var"] if pt_30d else None
     iv_90d = pt_90d["atm_iv_var"] if pt_90d else None
     slope_front_90d = round(iv_90d - front_iv, 2) if (iv_90d is not None and front_iv is not None) else None
 
-    near_60_var = [p for p in curve_points if p["fiv_var"] is not None and p["dte_days"] <= 60]
+    near_60_var = [p for p in display_pts if p["fiv_var"] is not None and p["dte_days"] <= 60]
     if not near_60_var:
-        near_60_var = [p for p in curve_points if p["fiv_var"] is not None]
+        near_60_var = [p for p in display_pts if p["fiv_var"] is not None]
     peak_var_pt = max(near_60_var, key=lambda p: p["fiv_var"]) if near_60_var else None
 
-    near_60_cal = [p for p in curve_points if p["fiv_cal"] is not None and p["dte_days"] <= 60]
+    near_60_cal = [p for p in display_pts if p["fiv_cal"] is not None and p["dte_days"] <= 60]
     if not near_60_cal:
-        near_60_cal = [p for p in curve_points if p["fiv_cal"] is not None]
+        near_60_cal = [p for p in display_pts if p["fiv_cal"] is not None]
     peak_cal_pt = max(near_60_cal, key=lambda p: p["fiv_cal"]) if near_60_cal else None
 
     def _peak_dict(p: Optional[Dict[str, Any]], key_name: str) -> Optional[Dict[str, Any]]:
@@ -589,7 +591,7 @@ def compute_term_structure_curve(
         }
 
     summary = {
-        "expiry_count": len(curve_points),
+        "expiry_count": len(display_pts),
         "front_iv": front_iv,
         "front_iv_cal": front_iv_cal,
         "iv_30d": iv_30d,

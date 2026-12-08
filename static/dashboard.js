@@ -12206,7 +12206,8 @@ function renderOptTermStructureChart() {
     return;
   }
 
-  const points = snap.points;
+  const nonZeroPts = snap.points.filter((p) => p && Number(p.dte_days) >= 1);
+  const points = nonZeroPts.length ? nonZeroPts : snap.points;
   const atmKey = 'atm_iv_var';
   const fivKey = 'fiv_var';
   const basisTitle = 'Forward IV (FIV)';
@@ -12214,11 +12215,12 @@ function renderOptTermStructureChart() {
 
   // Map previous close points by iso_date for delta comparison + optional dashed overlay
   const prevByDate = new Map();
-  if (prevSnap && Array.isArray(prevSnap.points)) {
-    prevSnap.points.forEach((p) => {
-      if (p && p.iso_date) prevByDate.set(p.iso_date, p);
-    });
-  }
+  const prevRawPts = (prevSnap && Array.isArray(prevSnap.points)) ? prevSnap.points : [];
+  const prevNonZeroPts = prevRawPts.filter((p) => p && Number(p.dte_days) >= 1);
+  const prevPlotPts = prevNonZeroPts.length ? prevNonZeroPts : prevRawPts;
+  prevPlotPts.forEach((p) => {
+    if (p && p.iso_date) prevByDate.set(p.iso_date, p);
+  });
 
   const xDates = [];
   const yAtm = [];
@@ -12286,10 +12288,10 @@ function renderOptTermStructureChart() {
 
   const traces = [];
 
-  if (optTsShowPrev && prevSnap && Array.isArray(prevSnap.points) && prevSnap.points.length) {
-    const px = prevSnap.points.map((p) => p.iso_date);
-    const pyAtm = prevSnap.points.map((p) => (typeof p[atmKey] === 'number' ? p[atmKey] : p.atm_iv));
-    const pyFiv = prevSnap.points.map((p) => (typeof p[fivKey] === 'number' ? p[fivKey] : null));
+  if (optTsShowPrev && prevPlotPts.length) {
+    const px = prevPlotPts.map((p) => p.iso_date);
+    const pyAtm = prevPlotPts.map((p) => (typeof p[atmKey] === 'number' ? p[atmKey] : p.atm_iv));
+    const pyFiv = prevPlotPts.map((p) => (typeof p[fivKey] === 'number' ? p[fivKey] : null));
     const prevLbl = prevSnap.session_date || 'Prev Close';
     traces.push({
       x: px,
