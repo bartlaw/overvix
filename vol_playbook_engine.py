@@ -479,9 +479,18 @@ def evaluate_vol_playbook(
     # Setup 3: Cheap Upside Gamma Squeeze (Sidial Bounce / Short-Covering)
     # ------------------------------------------------------------------
     stressed_tape = bool((vix is not None and vix >= 18.0) or (dd_pct is not None and dd_pct >= 3.0))
+    stress_val = f"VIX {_fmt(vix)} / DD {_fmt(dd_pct, 1, '%')}"
     kink_exhaust = bool(ratio_9d_30d is not None and ratio_9d_30d >= 1.03 and kink_fade is not None and kink_fade >= 0.01)
-    exh_trig = bool(bull_sd_active or (ov_clean is not None and ov_clean >= 1.5) or kink_exhaust)
-    exh_val = "Bull Swing Div" if bull_sd_active else (f"Overvix {_fmt(ov_clean, signed=True)}" if ov_clean is not None else "--")
+    ov_exhaust = bool(ov_clean is not None and ov_clean >= 1.5)
+    exh_trig = bool(bull_sd_active or ov_exhaust or kink_exhaust)
+    if bull_sd_active:
+        exh_val = "Bull Swing Div"
+    elif ov_exhaust:
+        exh_val = f"Overvix {_fmt(ov_clean, signed=True)}"
+    elif kink_exhaust:
+        exh_val = f"9D Kink Fade ({_fmt(kink_fade, 3)})"
+    else:
+        exh_val = f"Overvix {_fmt(ov_clean, signed=True)}" if ov_clean is not None else "--"
     smile_avail = (rr_norm is not None)
     steep_skew = bool(rr_norm is not None and rr_norm >= 0.25)
     call_crushed = bool(
@@ -490,7 +499,7 @@ def evaluate_vol_playbook(
         or (rr_net_credit is not None and rr_net_credit > 0)
     )
     crit3 = [
-        ("Stressed Tape (VIX >= 18 or DD >= 3%)", 25.0, stressed_tape, f"VIX {_fmt(vix)} / DD {_fmt(dd_pct, 1, '%')}", vix is not None or dd_pct is not None),
+        ("Stressed Tape (VIX >= 18 or DD >= 3%)", 25.0, stressed_tape, stress_val, vix is not None or dd_pct is not None),
         ("Exhaustion (Bull Div / Overvix / 9D Peak)", 35.0, exh_trig, exh_val, True),
         ("Steep 25D Skew (Norm RR >= 0.25)", 20.0, steep_skew, _fmt(rr_norm, 2, "x"), smile_avail),
         ("Crushed Upside Call Wing / Put-Led Bid", 20.0, call_crushed, f"CallWing {_fmt(rr_call_wing_norm, 2)} / PutShare {_fmt(rr_put_share, 2)}", smile_avail),
@@ -498,6 +507,12 @@ def evaluate_vol_playbook(
     s3_score, s3_conf, s3_conds = _score_weighted(crit3)
     s3_status = _resolve_status(s3_score, False)
     s3_warnings = ["Monetize or roll up into strength (spot-up/vol-down); exit 1x2 backspreads before expiry 'valley of death'."]
+    if s3_score >= 45 and exh_trig:
+        s3_summary = f"Fear exhaustion ({exh_val}) on stressed tape ({stress_val}) + put-skew asymmetry leaves OTM upside calls discounted for short-covering bounces."
+    elif s3_score >= 45:
+        s3_summary = f"Stressed tape ({stress_val}) + put-skew asymmetry leaves OTM upside calls discounted — awaiting fear exhaustion (Bull Div, Overvix >= +1.5, or 9D fade)."
+    else:
+        s3_summary = "Needs stressed VIX (>=18 or >=3% drawdown) plus fear exhaustion and steep put-heavy skew."
     setups.append({
         "id": "CHEAP_UPSIDE_GAMMA",
         "title": "Cheap Upside Gamma Squeeze",
@@ -511,11 +526,7 @@ def evaluate_vol_playbook(
         "vetoes": [],
         "warnings": s3_warnings,
         "structures": ["5-14D 1x2 Call Ratio Backspread (credit / 0-cost)", "OTM Call Spread / Risk Reversal", "Broken-Wing Call Fly"],
-        "summary": (
-            f"Elevated fear ({exh_val}) + put-skew asymmetry leaves OTM upside calls discounted for sharp short-covering bounces."
-            if s3_score >= 45
-            else "Needs stressed VIX (>=18 or >=3% drawdown) plus fear exhaustion and steep put-heavy skew."
-        ),
+        "summary": s3_summary,
     })
 
     # ------------------------------------------------------------------
