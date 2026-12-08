@@ -99,6 +99,11 @@ from swing_divergence_engine import (
     get_cached_historical_divergences,
     evaluate_live_swing_divergence,
 )
+from vol_playbook_engine import (
+    compute_forward_vol_metrics,
+    update_equal_delta_rotation,
+    evaluate_vol_playbook,
+)
 
 # ==============================================================================
 # CONFIGURATION DEFAULTS
@@ -365,6 +370,7 @@ class DashboardState:
         self.swing_div_max_days: int = DEFAULT_SWING_MAX_DAYS
         self.swing_div_min_vix_pts: float = DEFAULT_SWING_MIN_VIX_PTS
         self.swing_div_max_spot_dist_pct: float = DEFAULT_SWING_MAX_SPOT_DIST_PCT
+        self.eq_delta_rotation_ring: Dict[str, Any] = {}
 
         # Active WebSockets
         self.active_websockets: List[WebSocket] = []
@@ -3256,18 +3262,41 @@ def compute_live_payload() -> Dict[str, Any]:
             curr_x = ((spx_curr - spx_base) / spx_base * 100.0) if spx_base > 0 else state.last_sess_x
             curr_y = (vix_curr - vix_base) if vix_base > 0 else state.last_sess_y
 
+        sess_daily_row = None
+        if state.active_session_date and not state.df_daily.empty:
+            daily_idx_str = [str(d)[:10] for d in state.df_daily.index]
+            if state.active_session_date in daily_idx_str:
+                sess_daily_row = state.df_daily.iloc[daily_idx_str.index(state.active_session_date)]
+
+        def _daily_fallback(col_name: str) -> Optional[float]:
+            if sess_daily_row is not None and col_name in sess_daily_row.index:
+                val = sess_daily_row[col_name]
+                if pd.notna(val) and float(val) > 0:
+                    return float(val)
+            return None
+
         if not state.df_ts_1d.empty:
             vix3m_curr = float(state.df_ts_1d['vix3m'].iloc[-1])
-            vix3m_pt = vix3m_curr - vix3m_base if vix3m_base > 0 else 0.0
         else:
-            vix3m_pt = vix3m_curr - vix3m_base if vix3m_base > 0 else 0.0
+            v3m_fb = _daily_fallback('vix3m')
+            if v3m_fb is not None:
+                vix3m_curr = v3m_fb
+        vix3m_pt = vix3m_curr - vix3m_base if vix3m_base > 0 else 0.0
 
         if not v9_s1d.empty:
             vix9d_curr = float(v9_s1d.iloc[-1])
+        else:
+            v9_fb = _daily_fallback('vix9d')
+            if v9_fb is not None:
+                vix9d_curr = v9_fb
         vix9d_pt = (vix9d_curr - vix9d_base) if (vix9d_curr > 0 and vix9d_base > 0) else 0.0
 
         if not vv_s1d.empty:
             vvix_curr = float(vv_s1d.iloc[-1])
+        else:
+            vv_fb = _daily_fallback('vvix')
+            if vv_fb is not None:
+                vvix_curr = vv_fb
         vvix_pt = (vvix_curr - vvix_base) if (vvix_curr > 0 and vvix_base > 0) else 0.0
 
         if state.latest_ndx_close > 0 and state.latest_vxn_close > 0:
@@ -3650,7 +3679,7 @@ def compute_live_payload() -> Dict[str, Any]:
 
         if not items:
             ref_vix = spot_vix if (spot_vix and spot_vix > 0) else (state.latest_vix_close or 20.0)
-            ref_v3m = getattr(state, 'latest_vix3m_close', None) or (ref_vix * 1.05)
+            ref_v3m = vix3m_curr if (vix3m_curr and vix3m_curr > 0) else (getattr(state, 'latest_vix3m_close', None) or (ref_vix * 1.05))
             month_names = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7', 'M8']
             slope = (ref_v3m - ref_vix) / 2.0
             for idx, m in enumerate(month_names):
@@ -4351,6 +4380,67 @@ def compute_live_payload() -> Dict[str, Any]:
         sd_lbl = "Bullish Swing Div" if act_sd["direction"] == "BULLISH_LONG" else "Bearish Swing Div"
         confluence_desc += f" [{sd_lbl}: {act_sd['vol_excess_pts']:+.2f} VIX pts vs {act_sd['anchor_date']}]"
 
+    eq_rot = update_equal_delta_rotation(
+        state.eq_delta_rotation_ring,
+        state.active_session_date or today_et,
+        time.time(),
+        spx_rr_payload,
+        spx_4m_rr_payload,
+    )
+    vp_cor1m = {
+        "current": round(cor1m_val, 2) if cor1m_val is not None else None,
+        "regime": cor1m_regime,
+        "badge": cor1m_badge,
+        "is_coiled": cor1m_is_coiled,
+    }
+    vp_ov_rth = {
+        "expected_vix_pt": round(expected_vix_pt, 2),
+        "residual_pts": round(residual_pts, 2),
+        "raw_residual_pts": round(raw_residual_pts, 2),
+        "clean_residual_pts": ov_conf["clean_residual_pts"],
+        "calendar_effect_pts": ov_conf["calendar_effect_pts"],
+        "calendar": cal_adj,
+    }
+    spx_vp_snapshot = {
+        "session_date": state.active_session_date or today_et,
+        "is_historical": False,
+        "spx_pct": round(curr_x, 2),
+        "vix": round(vix_curr, 2),
+        "vix_pt": round(curr_y, 2),
+        "vix9d": round(vix9d_curr, 2) if vix9d_curr > 0 else None,
+        "vix3m": round(vix3m_curr, 2),
+        "ratio_9d_30d": round(ratio_9d_30d, 4) if ratio_9d_30d is not None else None,
+        "ratio_30d_90d": round(ratio, 4),
+        "intraday_high_ratio_9d_30d": round(state.intraday_high_ratio_9d_30d, 4) if state.intraday_high_ratio_9d_30d > 0 else None,
+        "vvix": round(vvix_curr, 2) if vvix_curr > 0 else None,
+        "vvix_pt": round(vvix_pt, 2) if vvix_curr > 0 else None,
+        "vvix_divergence": vvix_divergence,
+        "fair_vix": fair_vix_rth,
+        "overvix": vp_ov_rth,
+        "cor1m": vp_cor1m,
+        "swing_divergence": spx_swing_div,
+        "risk_reversal": spx_rr_payload,
+        "rr_4m": spx_4m_rr_payload,
+        "vix_futures": vix_futures_payload,
+    }
+    spx_vol_playbook = evaluate_vol_playbook(spx_vp_snapshot, rotation_metrics=eq_rot)
+
+    gth_ratio_30_90 = (float(gth_vix_val) / float(vix3m_curr)) if (gth_vix_val and vix3m_curr > 0) else ratio
+    gth_ratio_9_30 = (float(vix9d_curr) / float(gth_vix_val)) if (vix9d_curr > 0 and gth_vix_val and gth_vix_val > 0) else ratio_9d_30d
+    gth_vp_snapshot = {
+        **spx_vp_snapshot,
+        "session_date": gth_sess_date or state.active_session_date or today_et,
+        "spx_pct": gth_pct,
+        "vix": gth_vix_val,
+        "vix_pt": gth_vix_pt,
+        "ratio_9d_30d": round(gth_ratio_9_30, 4) if gth_ratio_9_30 is not None else None,
+        "ratio_30d_90d": round(gth_ratio_30_90, 4),
+        "fair_vix": fair_vix_gth,
+        "overvix": gth_overvix if gth_overvix.get("residual_pts") is not None else vp_ov_rth,
+        "swing_divergence": gth_swing_div,
+    }
+    gth_vol_playbook = evaluate_vol_playbook(gth_vp_snapshot, rotation_metrics=eq_rot)
+
     payload = {
         "timestamp": curr_time_str,
         "datetime": curr_dt_str,
@@ -4403,6 +4493,7 @@ def compute_live_payload() -> Dict[str, Any]:
             "overvix": gth_overvix,
             "fair_vix": fair_vix_gth,
             "swing_divergence": gth_swing_div,
+            "vol_playbook": gth_vol_playbook,
             "current_point": gth_curr_pt,
             "confluence": gth_confluence,
         },
@@ -4493,6 +4584,7 @@ def compute_live_payload() -> Dict[str, Any]:
             "is_inverted": is_inverted,
             "is_flattening": is_flattening,
             "regime": "BACKWARDATION" if is_inverted else ("FLATTENING" if is_flattening else "CONTANGO"),
+            "forward_vol": spx_vol_playbook["forward_vol"],
             "intraday": {
                 "high": round(state.intraday_high_ratio, 4),
                 "low": round(state.intraday_low_ratio, 4),
@@ -4522,6 +4614,7 @@ def compute_live_payload() -> Dict[str, Any]:
         "vix_futures": vix_futures_payload,
         "fair_vix": fair_vix_rth,
         "swing_divergence": spx_swing_div,
+        "vol_playbook": spx_vol_playbook,
         "confluence": {
             "tag": confluence_tag,
             "description": confluence_desc,

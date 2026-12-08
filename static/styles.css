@@ -80,7 +80,7 @@ body {
 /* Plotly container sizing */
 .chart-container {
   position: relative;
-  min-height: 460px;
+  min-height: 530px;
   width: 100%;
 }
 

@@ -23,7 +23,7 @@
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="/static/styles.css?v=10.45">
+  <link rel="stylesheet" href="/static/styles.css?v=10.47">
   
   <script>
     tailwind.config = {
@@ -227,6 +227,10 @@
           </span>
         </div>
         <div class="relative flex items-center gap-2.5 flex-shrink-0">
+          <button id="btn-vol-playbook" type="button" class="flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 transition cursor-pointer" title="Unified Volatility Playbook Radar (SPX Term Structure, Forward Vol, Upside Gamma, Downside Vega, Equal-Delta Rotation)">
+            <span id="vp-pill-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+            <span id="vp-pill-text">Playbook</span>
+          </button>
           <button id="btn-swing-div-radar" type="button" class="flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 transition cursor-pointer" title="Spot-Vol Swing Sentiment Divergence Radar (Close-Only VIX vs SPX Non-Confirmation)">
             <span id="swing-div-pill-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
             <span id="swing-div-pill-text">Swing Radar</span>
@@ -283,6 +287,58 @@
                     <tr><td colspan="5" class="py-2 px-2 text-center text-slate-500">No historical setups scanned yet.</td></tr>
                   </tbody>
                 </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- UNIFIED VOL PLAYBOOK RADAR POPOVER (SPX-Only) -->
+          <div id="popover-vol-playbook" class="hidden absolute right-0 top-full mt-2 w-[560px] max-w-[94vw] max-h-[82vh] overflow-y-auto bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl p-3.5 z-40 text-xs backdrop-blur-md">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-2 mb-2.5">
+              <div>
+                <h4 class="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
+                  <span>Vol Playbook Radar</span>
+                  <span class="text-[9px] px-1.5 py-0.5 rounded bg-cyan-950/80 text-cyan-300 border border-cyan-800/70 font-mono">SPX</span>
+                </h4>
+                <p class="text-[10px] text-slate-400">Term Structure &bull; Forward Vol &bull; Upside Gamma &bull; Downside Vega &bull; Equal-Delta Rotation</p>
+              </div>
+              <span id="vp-pop-badge" class="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-800 text-slate-300 border border-slate-700">QUIET</span>
+            </div>
+
+            <!-- Forward Vol & Equal-Delta Term Summary Bar -->
+            <div id="vp-fwd-bar" class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 mb-2.5 text-[10px] font-mono">
+              <div class="rounded-lg bg-slate-950/80 border border-slate-800 px-2 py-1.5">
+                <div class="text-[9px] text-slate-400 uppercase">Fwd 9&rarr;30D</div>
+                <div class="text-slate-200 font-bold">--.--</div>
+              </div>
+              <div class="rounded-lg bg-slate-950/80 border border-slate-800 px-2 py-1.5">
+                <div class="text-[9px] text-slate-400 uppercase">Fwd 30&rarr;90D</div>
+                <div class="text-slate-200 font-bold">--.--</div>
+              </div>
+              <div class="rounded-lg bg-slate-950/80 border border-slate-800 px-2 py-1.5">
+                <div class="text-[9px] text-slate-400 uppercase">9D&rarr;30D Disc</div>
+                <div class="text-slate-200 font-bold">--.--</div>
+              </div>
+              <div class="rounded-lg bg-slate-950/80 border border-slate-800 px-2 py-1.5">
+                <div class="text-[9px] text-slate-400 uppercase">Eq-Delta 25P/C</div>
+                <div class="text-slate-200 font-bold">Standby</div>
+              </div>
+            </div>
+
+            <!-- Cross-Setup Tension Warnings -->
+            <div id="vp-tensions" class="hidden rounded-lg bg-amber-950/40 border border-amber-700/70 px-2.5 py-1.5 mb-2.5 text-[10px] text-amber-200 space-y-0.5"></div>
+
+            <!-- Active / Forming / Vetoed Cards -->
+            <div id="vp-cards-active" class="space-y-2 mb-2.5">
+              <div class="rounded-lg bg-slate-950/70 border border-slate-800 p-2.5 text-[11px] text-slate-400">
+                Waiting for Playbook evaluation...
+              </div>
+            </div>
+
+            <!-- Compact Quiet / Standby Setups -->
+            <div>
+              <div class="text-[9px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Other Setups Monitored</div>
+              <div id="vp-quiet-list" class="rounded-lg border border-slate-800/80 bg-slate-950/60 divide-y divide-slate-800/60 text-[10px] font-mono">
+                <div class="px-2 py-1.5 text-slate-500">Loading...</div>
               </div>
             </div>
           </div>
@@ -767,6 +823,30 @@
             </div>
           </div>
 
+          <!-- Equal-Delta Term Slope Breakdown (Near vs Far vs 4M) -->
+          <div id="pop-rr25-eq-slope-box">
+            <div class="text-[10px] font-semibold text-slate-400 uppercase mb-1 flex items-center justify-between">
+              <span>Equal-Delta Term Slope (Near / Far / 4M)</span>
+              <span id="pop-rr25-eq-samples" class="text-[9px] font-mono text-slate-500">Standby</span>
+            </div>
+            <div class="overflow-hidden rounded border border-slate-800 text-[10px] font-mono">
+              <table class="w-full text-left">
+                <thead class="bg-slate-950 text-[9px] text-slate-400 uppercase border-b border-slate-800">
+                  <tr>
+                    <th class="py-1 px-1.5">Bucket</th>
+                    <th class="py-1 px-1.5 text-right">Near</th>
+                    <th class="py-1 px-1.5 text-right">Far</th>
+                    <th class="py-1 px-1.5 text-right">4M</th>
+                    <th class="py-1 px-1.5 text-right">N-F / &Delta;</th>
+                  </tr>
+                </thead>
+                <tbody id="pop-rr25-eq-slope-body" class="divide-y divide-slate-800/60 bg-slate-900/80">
+                  <tr><td colspan="5" class="py-1.5 px-1.5 text-center text-slate-500">Waiting for live 25&Delta; smile feed...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           <!-- Strategy Rationale & History Footer -->
           <div class="text-[10px] text-slate-400 bg-slate-950/50 rounded p-1.5 border border-slate-800/60 leading-tight flex flex-col space-y-1">
             <div>
@@ -799,7 +879,7 @@
         </div>
 
         <!-- Floating Popover Card for 4M Wing Risk Reversal -->
-        <div id="popover-rr4m" class="hidden absolute top-full right-0 mt-2 z-50 w-80 bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition">
+        <div id="popover-rr4m" class="hidden absolute top-full right-0 mt-2 z-50 w-96 md:w-[420px] bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition">
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-slate-800 pb-1.5">
             <div>
@@ -902,6 +982,30 @@
             </div>
           </div>
 
+          <!-- Equal-Delta Term Slope Breakdown (Near vs Far vs 4M) -->
+          <div id="pop-rr4m-eq-slope-box">
+            <div class="text-[10px] font-semibold text-slate-400 uppercase mb-1 flex items-center justify-between">
+              <span>Equal-Delta Term Slope (Near / Far / 4M)</span>
+              <span id="pop-rr4m-eq-samples" class="text-[9px] font-mono text-slate-500">Standby</span>
+            </div>
+            <div class="overflow-hidden rounded border border-slate-800 text-[10px] font-mono">
+              <table class="w-full text-left">
+                <thead class="bg-slate-950 text-[9px] text-slate-400 uppercase border-b border-slate-800">
+                  <tr>
+                    <th class="py-1 px-1.5">Bucket</th>
+                    <th class="py-1 px-1.5 text-right">Near</th>
+                    <th class="py-1 px-1.5 text-right">Far</th>
+                    <th class="py-1 px-1.5 text-right">4M</th>
+                    <th class="py-1 px-1.5 text-right">N-F / &Delta;</th>
+                  </tr>
+                </thead>
+                <tbody id="pop-rr4m-eq-slope-body" class="divide-y divide-slate-800/60 bg-slate-900/80">
+                  <tr><td colspan="5" class="py-1.5 px-1.5 text-center text-slate-500">Waiting for live 25&Delta; smile feed...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           <!-- Strategy Rationale / Footer -->
           <div class="text-[10px] text-slate-400 bg-slate-950/50 rounded p-1.5 border border-slate-800/60 leading-tight">
             <span class="text-slate-300 font-semibold">Wing Dynamics:</span>
@@ -912,16 +1016,8 @@
 
     </div>
 
-    <!-- MODEL PARAMETERS & TECH VOL SUMMARY STRIP -->
-    <div class="bg-slate-900/60 border border-slate-800/80 rounded-lg px-4 py-2 flex flex-wrap items-center justify-between text-xs text-slate-400 gap-y-2">
-      <div class="flex items-center space-x-4">
-        <span>Window: <strong id="param-window" class="text-slate-200 font-mono">60</strong> sessions</span>
-        <span>R²: <strong id="param-r2" class="text-slate-200 font-mono">--</strong></span>
-        <span>Slope: <strong id="param-slope" class="text-slate-200 font-mono">--</strong></span>
-        <span>Vol Slope (1/&beta;): <strong id="param-volslope" class="text-slate-200 font-mono">--</strong></span>
-        <span>Intercept: <strong id="param-intercept" class="text-slate-200 font-mono">--</strong></span>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
+    <!-- TECH VOL & SHORT-END / FORWARD VOL SUMMARY STRIP -->
+    <div class="bg-slate-900/60 border border-slate-800/80 rounded-lg px-3 py-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
         <!-- Always-On Tech Vol Premium Badge -->
         <div class="flex items-center space-x-2 bg-slate-950/90 px-3 py-1 rounded border border-purple-800/60 text-[11px] font-mono shadow-inner">
           <span class="text-purple-400 font-semibold">Tech Vol Premium (VXN - VIX):</span>
@@ -935,6 +1031,13 @@
           <span id="strip-vix9d-ratio" class="text-slate-400 font-semibold">(0.---x)</span>
           <span id="strip-vix9d-badge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-bold uppercase">---</span>
         </button>
+        <!-- SPX-Only Forward Vol (9D -> 30D & 30D -> 90D) Pill -->
+        <button id="strip-fwd-vol-pill" type="button" class="flex items-center space-x-1.5 bg-slate-950/90 px-2.5 py-1 rounded border border-teal-800/60 hover:border-teal-500/80 text-[11px] font-mono shadow-inner transition cursor-pointer" title="Click to toggle variance-implied Forward Volatility (9D→30D) overlay in Term Structure chart">
+          <span class="text-teal-400 font-semibold">FWD 9&rarr;30D:</span>
+          <strong id="strip-fwd-9-30" class="text-white font-bold">--.--</strong>
+          <span id="strip-fwd-30-90" class="text-slate-400 font-semibold">(30&rarr;90: --.--)</span>
+          <span id="strip-fwd-badge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-bold uppercase">---</span>
+        </button>
         <!-- SPX-Only VVIX (Vol-of-Vol) Pill -->
         <button id="strip-vvix-pill" type="button" class="flex items-center space-x-1.5 bg-slate-950/90 px-2.5 py-1 rounded border border-violet-800/60 hover:border-violet-500/80 text-[11px] font-mono shadow-inner transition cursor-pointer" title="Click to switch Term Structure panel to VVIX Vol-of-Vol view">
           <span class="text-violet-400 font-semibold">VVIX:</span>
@@ -942,7 +1045,6 @@
           <span id="strip-vvix-ratio" class="text-slate-400 font-semibold">(-.---x)</span>
           <span id="strip-vvix-badge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-bold uppercase">---</span>
         </button>
-      </div>
     </div>
 
     <!-- DUAL VISUALIZATION GRID -->
@@ -978,6 +1080,15 @@
           </div>
         </div>
 
+        <!-- Spot-Vol Linear Regression Parameters -->
+        <div id="spotvol-params-bar" class="bg-slate-950/70 border border-slate-800/80 rounded-lg px-2.5 py-1.5 mb-2 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-slate-400">
+          <span>Window: <strong id="param-window" class="text-slate-200 font-mono">60</strong> sessions</span>
+          <span>R²: <strong id="param-r2" class="text-slate-200 font-mono">--</strong></span>
+          <span>Slope: <strong id="param-slope" class="text-slate-200 font-mono">--</strong></span>
+          <span>Vol Slope (1/&beta;): <strong id="param-volslope" class="text-slate-200 font-mono">--</strong></span>
+          <span>Intercept: <strong id="param-intercept" class="text-slate-200 font-mono">--</strong></span>
+        </div>
+
         <!-- Overvix Plotly Chart -->
         <div id="overvix-chart" class="chart-container flex-1"></div>
       </div>
@@ -998,6 +1109,9 @@
               </div>
               <button id="btn-toggle-vix9d" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-pink-950/80 text-pink-300 border border-pink-700/70 hover:bg-pink-900/70 transition whitespace-nowrap" title="Toggle 9D (VIX9D) short-end volatility overlay">
                 + 9D
+              </button>
+              <button id="btn-toggle-fwd-vol" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-slate-900 text-slate-400 border border-slate-700 hover:text-teal-300 transition whitespace-nowrap" title="Toggle variance-implied Forward Volatility (9D->30D) line">
+                + Fwd
               </button>
             </div>
           </div>
@@ -1635,8 +1749,8 @@
     </div>
   </div>
 
-  <!-- DASHBOARD SCRIPT (v10.75 - Align Fair VIX Curve & Monitor dates across RTH/Closed/GTH) -->
-  <script src="/static/dashboard.js?v=10.75"></script>
+  <!-- DASHBOARD SCRIPT (v10.77 - Forward Vol strip pill & Equal-Delta Term Slope inside 4M RR popover) -->
+  <script src="/static/dashboard.js?v=10.77"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

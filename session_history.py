@@ -34,6 +34,7 @@ from swing_divergence_engine import (
     evaluate_live_swing_divergence,
     scan_historical_swing_divergences,
 )
+from vol_playbook_engine import evaluate_vol_playbook
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), 'data', 'sessions')
 os.makedirs(CACHE_DIR, exist_ok=True)
@@ -578,6 +579,42 @@ def harmonize_session_payload(
             df_d, spot_col="ndx", vol_col="vxn", max_date=target_date, **sd_kwargs
         )
         ndx_pkg['swing_divergence'] = ndx_sd
+
+    mkt_spx = payload.get('market', {}).get('spx', {})
+    mkt_vix = payload.get('market', {}).get('vix', {})
+    mkt_v9 = payload.get('market', {}).get('vix9d', {})
+    mkt_v3m = payload.get('market', {}).get('vix3m', {})
+    mkt_vvix = payload.get('market', {}).get('vvix', {})
+    hist_vix9d_block = payload.get('vix9d') or {}
+    hist_vvix_block = payload.get('vvix') or {}
+    hist_vp = evaluate_vol_playbook(
+        {
+            "session_date": target_date,
+            "is_historical": True,
+            "spx_pct": mkt_spx.get("pct_change"),
+            "vix": mkt_vix.get("current"),
+            "vix_pt": mkt_vix.get("pt_change"),
+            "vix9d": hist_vix9d_block.get("current") or mkt_v9.get("current"),
+            "vix3m": mkt_v3m.get("current"),
+            "ratio_9d_30d": hist_vix9d_block.get("ratio_9d_30d"),
+            "ratio_30d_90d": (payload.get("term_structure") or {}).get("ratio"),
+            "intraday_high_ratio_9d_30d": hist_vix9d_block.get("intraday_high_ratio"),
+            "vvix": hist_vvix_block.get("current") or mkt_vvix.get("current"),
+            "vvix_pt": hist_vvix_block.get("pt_change") or mkt_vvix.get("pt_change"),
+            "vvix_divergence": hist_vvix_block.get("divergence"),
+            "fair_vix": payload.get("fair_vix") or {},
+            "overvix": payload.get("overvix") or {},
+            "cor1m": payload.get("cor1m") or {},
+            "swing_divergence": spx_sd,
+            "risk_reversal": payload.get("risk_reversal") or {},
+            "rr_4m": payload.get("rr_4m") or {},
+            "vix_futures": payload.get("vix_futures") or {},
+        },
+        rotation_metrics=None,
+    )
+    payload['vol_playbook'] = hist_vp
+    if isinstance(payload.get('term_structure'), dict):
+        payload['term_structure']['forward_vol'] = hist_vp.get('forward_vol', {})
 
     return payload
 
