@@ -1358,6 +1358,7 @@
           <!-- Overlay Toggles -->
           <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[11px] font-medium">
             <button id="btn-optts-prev" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-cyan-300 transition cursor-pointer whitespace-nowrap" title="Overlay Prior Close ATM IV &amp; FIV snapshot (when available)">+ Prev Close</button>
+            <button id="btn-optts-base" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-violet-500/85 text-white shadow-sm transition cursor-pointer whitespace-nowrap" title="Overlay smoothed Ex-Event Base ATM Curve (Tier-1 catalyst variance stripped)">+ Base Curve</button>
             <button id="btn-optts-callouts" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-amber-500/90 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Toggle Tier-1 catalyst &amp; earnings callouts above FIV peaks">+ Callouts</button>
             <button id="btn-optts-opex" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-sky-500/90 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Toggle Monthly OPEX &amp; VIX Settlement markers">+ OPEX</button>
           </div>
@@ -1591,7 +1592,7 @@
   </div>
 
   <!-- DASHBOARD SCRIPT (v10.98 - Exclude 0D from SPX Term Structure chart & HUD while keeping 1D FIV anchor) -->
-  <script src="/static/dashboard.js?v=10.98"></script>
+  <script src="/static/dashboard.js?v=10.99"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

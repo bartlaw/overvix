@@ -29,6 +29,7 @@ let currentSdConfig = { min_days: 5, max_days: 30, min_vix_pts: 0.40, max_spot_d
 // SPX Options Term Structure & Forward IV (FIV) Chart State
 let optTsData = null;
 let optTsShowPrev = false;
+let optTsShowBase = true;
 let optTsShowCallouts = true;
 let optTsShowOpex = true;
 let optTsPollTimer = null;
@@ -12171,6 +12172,9 @@ function updateOptTermStructureHUD() {
         : '';
       const evSuffix = evNames ? ` [${evNames}]` : '';
       peakEl.textContent = `${pk.iso_date}: ${pk.fiv.toFixed(2)}%${mvStr}${evSuffix}`;
+      peakEl.title = (typeof pk.event_move_pct === 'number' && typeof pk.event_move_pts === 'number')
+        ? `Pure Catalyst Jump (ex-base drift): ±${pk.event_move_pct.toFixed(2)}% (±${pk.event_move_pts.toFixed(0)} pts)`
+        : '';
       peakEl.className = 'text-amber-300 font-bold';
     } else {
       peakEl.textContent = '--';
@@ -12225,11 +12229,13 @@ function renderOptTermStructureChart() {
   const xDates = [];
   const yAtm = [];
   const yFiv = [];
+  const yBase = [];
   const atmHoverCustom = [];
   const fivHoverCustom = [];
 
   points.forEach((p) => {
     const atmVal = (typeof p[atmKey] === 'number') ? p[atmKey] : p.atm_iv;
+    const baseVal = (typeof p.base_iv_var === 'number') ? p.base_iv_var : null;
     const prevP = prevByDate.get(p.iso_date);
     const prevAtmVal = prevP ? ((typeof prevP[atmKey] === 'number') ? prevP[atmKey] : prevP.atm_iv) : null;
     const atmDelta = (typeof prevAtmVal === 'number')
@@ -12246,6 +12252,10 @@ function renderOptTermStructureChart() {
       : '—';
     const fivVal = (typeof p[fivKey] === 'number') ? p[fivKey] : ((typeof p.fiv_trd === 'number') ? p.fiv_trd : p.fiv_cal);
     const fivStr = (fivVal != null) ? `${fivVal.toFixed(2)}%` : '—';
+    const baseStr = (baseVal != null) ? `${baseVal.toFixed(2)}%` : '—';
+    const catJumpStr = (typeof p.event_move_pct === 'number' && p.event_move_pct > 0)
+      ? `±${p.event_move_pct.toFixed(2)}%${p.event_move_pts != null ? ` (±${p.event_move_pts.toFixed(0)} pts)` : ''}`
+      : '— (Non-event / Flat)';
     const filteredIntervalEvs = (p.interval_events || []).filter((ev) => optTsShowOpex || ev.category !== 'opex');
     const evStr = filteredIntervalEvs.length
       ? filteredIntervalEvs.map((ev) => ev.label || ev.short).join(' · ')
@@ -12267,11 +12277,14 @@ function renderOptTermStructureChart() {
       totMvStr,
       fwdMvStr,
       evStr,
+      baseStr,
+      catJumpStr,
     ];
 
     xDates.push(p.iso_date);
     yAtm.push(atmVal);
     yFiv.push(fivVal);
+    yBase.push(baseVal);
     atmHoverCustom.push(rowTuple);
     fivHoverCustom.push(rowTuple);
   });
@@ -12279,10 +12292,10 @@ function renderOptTermStructureChart() {
   const hoverTpl = (
     '<b>%{x|%Y-%m-%d}</b> (%{customdata[0]}D · %{customdata[1]})<br>' +
     'ATM Strike: <b>%{customdata[2]}</b> · Mid %{customdata[3]}<br>' +
-    `${atmTitle}: <b style="color:#4de8d6">%{customdata[4]}</b> (%{customdata[5]})<br>` +
+    `${atmTitle}: <b style="color:#4de8d6">%{customdata[4]}</b> (%{customdata[5]}) · Ex-Event Base: <b style="color:#c4b5fd">%{customdata[11]}</b><br>` +
     `${basisTitle}: <b style="color:#99f6e4">%{customdata[6]}</b> (%{customdata[7]})<br>` +
     'Total Implied Move: <b>%{customdata[8]}</b><br>' +
-    'Interval Event Move: <b style="color:#facc15">%{customdata[9]}</b><br>' +
+    'Interval Fwd Move: <b style="color:#facc15">%{customdata[9]}</b> · Catalyst Jump: <b style="color:#c4b5fd">%{customdata[12]}</b><br>' +
     'Catalysts: <span style="color:#e2e8f0">%{customdata[10]}</span><extra></extra>'
   );
 
@@ -12337,6 +12350,19 @@ function renderOptTermStructureChart() {
     marker: { color: '#7dd3fc', size: 4.5, opacity: 0.9 },
     hoverinfo: 'skip',
   });
+
+  if (optTsShowBase && yBase.some((v) => v != null)) {
+    traces.push({
+      x: xDates,
+      y: yBase,
+      type: 'scatter',
+      mode: 'lines',
+      connectgaps: true,
+      name: 'Ex-Event Base IV',
+      line: { color: 'rgba(167, 139, 250, 0.85)', width: 1.6, dash: 'dash' },
+      hoverinfo: 'skip',
+    });
+  }
 
   // Build vertical macro event lines & bottom rotated labels
   const firstExp = points[0].iso_date;
@@ -12464,7 +12490,7 @@ function renderOptTermStructureChart() {
   });
 
   // Compute y-axis bounds cleanly with extra headroom above highest FIV peak for yellow callouts
-  const allVals = yAtm.concat(yFiv.filter((v) => v != null));
+  const allVals = yAtm.concat(yFiv.filter((v) => v != null), optTsShowBase ? yBase.filter((v) => v != null) : []);
   const minIv = Math.min(...allVals);
   const maxIv = Math.max(...allVals);
   const ivSpan = Math.max(2.0, maxIv - minIv);
@@ -13046,6 +13072,7 @@ async function loadOptTermStructure(forceRefresh = false, pollCount = 0) {
 
 function setupOptTermStructureControls() {
   const btnPrev = document.getElementById('btn-optts-prev');
+  const btnBase = document.getElementById('btn-optts-base');
   const btnCallouts = document.getElementById('btn-optts-callouts');
   const btnOpex = document.getElementById('btn-optts-opex');
   const btnEvents = document.getElementById('btn-optts-events');
@@ -13084,6 +13111,7 @@ function setupOptTermStructureControls() {
       el.className = `px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap ${active ? activeClasses : inactiveClasses}`;
     };
     setActive(btnPrev, optTsShowPrev, 'bg-cyan-500/80 text-black shadow-sm', 'text-slate-400 hover:text-cyan-300');
+    setActive(btnBase, optTsShowBase, 'bg-violet-500/85 text-white shadow-sm', 'text-slate-400 hover:text-violet-300');
     setActive(btnCallouts, optTsShowCallouts, 'bg-amber-500/90 text-black shadow-sm', 'text-slate-400 hover:text-amber-300');
     setActive(btnOpex, optTsShowOpex, 'bg-sky-500/90 text-black shadow-sm', 'text-slate-400 hover:text-sky-300');
   };
@@ -13091,6 +13119,13 @@ function setupOptTermStructureControls() {
   if (btnPrev) {
     btnPrev.addEventListener('click', () => {
       optTsShowPrev = !optTsShowPrev;
+      syncOptTsButtons();
+      renderOptTermStructureChart();
+    });
+  }
+  if (btnBase) {
+    btnBase.addEventListener('click', () => {
+      optTsShowBase = !optTsShowBase;
       syncOptTsButtons();
       renderOptTermStructureChart();
     });

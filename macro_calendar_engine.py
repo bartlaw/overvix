@@ -116,6 +116,22 @@ def generate_structural_events(start_date: date, end_date: date) -> List[Dict[st
                 "is_custom": False,
             })
 
+        # Quarter-End (Mar/Jun/Sep/Dec last trading day -> EOQ / JHEQX collar roll)
+        if cur_m in (3, 6, 9, 12):
+            nm_y_eoq, nm_m_eoq = (cur_y + 1, 1) if cur_m == 12 else (cur_y, cur_m + 1)
+            eoq_d = _adjust_to_trading_day(date(nm_y_eoq, nm_m_eoq, 1) - timedelta(days=1), direction=-1)
+            if start_date <= eoq_d <= end_date:
+                q_num = cur_m // 3
+                events.append({
+                    "id": f"eoq-{eoq_d.isoformat()}",
+                    "date": eoq_d.isoformat(),
+                    "label": f"Q{q_num} Quarter-End / JHEQX Roll",
+                    "short": f"Q{q_num} EOQ",
+                    "tier": 1,
+                    "category": "opex",
+                    "is_custom": False,
+                })
+
         # Next month's raw 3rd Friday minus 30 calendar days -> VIX Settlement
         nm_y, nm_m = (cur_y + 1, 1) if cur_m == 12 else (cur_y, cur_m + 1)
         next_first = date(nm_y, nm_m, 1)

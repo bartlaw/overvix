@@ -557,6 +557,80 @@ def compute_term_structure_curve(
         }
         curve_points.append(out_pt)
 
+    # Event Variance Stripping -> Ex-Event Base Curve & Pure Implied Catalyst Move
+    # Identify Tier-1 / custom catalyst intervals on dte >= 1 points and interpolate local quiet FIV medians.
+    quiet_indices: List[int] = []
+    is_cat_flags: List[bool] = []
+    t_mid_vars: List[float] = []
+    for idx_c, cp in enumerate(curve_points):
+        evs_c = cp.get("interval_events") or []
+        is_cat = any(bool(ev.get("is_custom") or int(ev.get("tier") or 2) == 1) for ev in evs_c)
+        is_cat_flags.append(is_cat)
+        t_v_cur = float(cp["t_var"])
+        t_v_prev = float(curve_points[idx_c - 1]["t_var"]) if idx_c > 0 else 0.0
+        t_mid_vars.append(0.5 * (t_v_prev + t_v_cur))
+        if idx_c > 0 and int(cp.get("dte_days", 0)) >= 1 and not is_cat and cp.get("fiv_var") is not None:
+            quiet_indices.append(idx_c)
+
+    def _median(vals: List[float]) -> Optional[float]:
+        if not vals:
+            return None
+        s = sorted(vals)
+        n_s = len(s)
+        mid = n_s // 2
+        return s[mid] if (n_s % 2 == 1) else 0.5 * (s[mid - 1] + s[mid])
+
+    cum_event_var = 0.0
+    for idx_c, cp in enumerate(curve_points):
+        t_v_cur = float(cp["t_var"])
+        t_c_cur = float(cp["t_cal"])
+        sigma_c = float(cp["atm_iv"]) / 100.0
+        w_cur = sigma_c * sigma_c * t_c_cur
+        is_cat = is_cat_flags[idx_c]
+        fiv_v = cp.get("fiv_var")
+
+        base_fiv_est: Optional[float] = None
+        event_move_pct: Optional[float] = None
+        event_move_pts: Optional[float] = None
+
+        if idx_c > 0 and int(cp.get("dte_days", 0)) >= 1 and fiv_v is not None:
+            dt_v = max(1e-7, t_v_cur - float(curve_points[idx_c - 1]["t_var"]))
+            if is_cat and quiet_indices:
+                left_q = [q for q in quiet_indices if q < idx_c][-3:]
+                right_q = [q for q in quiet_indices if q > idx_c][:3]
+                l_med = _median([float(curve_points[q]["fiv_var"]) for q in left_q])
+                r_med = _median([float(curve_points[q]["fiv_var"]) for q in right_q])
+                if l_med is not None and r_med is not None:
+                    tl = t_mid_vars[left_q[-1]]
+                    tr = t_mid_vars[right_q[0]]
+                    alpha = (t_mid_vars[idx_c] - tl) / max(1e-7, tr - tl)
+                    alpha = max(0.0, min(1.0, alpha))
+                    base_fiv_est = l_med + alpha * (r_med - l_med)
+                else:
+                    base_fiv_est = l_med if l_med is not None else r_med
+            else:
+                base_fiv_est = float(fiv_v)
+
+            if is_cat and base_fiv_est is not None and float(fiv_v) > base_fiv_est:
+                sig_fiv = float(fiv_v) / 100.0
+                sig_base = float(base_fiv_est) / 100.0
+                dv_excess = max(0.0, (sig_fiv * sig_fiv - sig_base * sig_base) * dt_v)
+                # Cap excess variance so total stripped variance never goes non-positive
+                dv_excess = min(dv_excess, max(0.0, w_cur - cum_event_var - 1e-7))
+                if dv_excess > 0:
+                    cum_event_var += dv_excess
+                    ev_sig = math.sqrt(dv_excess)
+                    event_move_pct = round(ev_sig * 100.0, 2)
+                    event_move_pts = round(spot_f * ev_sig, 1) if spot_f > 0 else None
+
+        w_base = max(1e-8, w_cur - cum_event_var)
+        base_iv_var = round(math.sqrt(w_base / t_v_cur) * 100.0, 2) if t_v_cur > 0 else cp["atm_iv_var"]
+        cp["base_iv_var"] = min(cp["atm_iv_var"], base_iv_var)
+        cp["base_fiv_var"] = round(base_fiv_est, 2) if base_fiv_est is not None else cp.get("fiv_var")
+        cp["is_catalyst_interval"] = is_cat
+        cp["event_move_pct"] = event_move_pct
+        cp["event_move_pts"] = event_move_pts
+
     # Keep 0D in `curve_points` so 1D retains its 0D->1D Forward IV anchor,
     # but exclude 0D from displayed HUD counts, Front IV, and Front->90D slope.
     display_pts = [p for p in curve_points if int(p.get("dte_days", 0)) >= 1] or curve_points
@@ -587,12 +661,16 @@ def compute_term_structure_curve(
             "fiv": p[key_name],
             "fwd_move_pct": p.get("fwd_move_pct"),
             "fwd_move_pts": p.get("fwd_move_pts"),
+            "event_move_pct": p.get("event_move_pct"),
+            "event_move_pts": p.get("event_move_pts"),
             "events": [ev.get("short") or ev.get("label") for ev in (p.get("interval_events") or [])],
         }
 
+    front_base_iv = display_pts[0].get("base_iv_var") if display_pts else None
     summary = {
         "expiry_count": len(display_pts),
         "front_iv": front_iv,
+        "front_base_iv": front_base_iv,
         "front_iv_cal": front_iv_cal,
         "iv_30d": iv_30d,
         "iv_90d": iv_90d,
