@@ -28,12 +28,13 @@ let currentSdConfig = { min_days: 5, max_days: 30, min_vix_pts: 0.40, max_spot_d
 
 // SPX Options Term Structure & Forward IV (FIV) Chart State
 let optTsData = null;
-let optTsBasis = 'trading'; // 'calendar' | 'trading'
 let optTsShowPrev = false;
 let optTsShowCallouts = true;
 let optTsShowOpex = true;
 let optTsPollTimer = null;
 let cachedOptTsVersion = null;
+let optTsSelectedSlots = []; // Up to 2 clicked expiries compared side-by-side
+let optTsSkewSeqCounter = 0;
 
 // Fullscreen-only bottom zoom rangeslider helpers for time-based charts
 const FS_RANGESLIDER_CHARTS = new Set(['term-structure-chart', 'correlation-chart', 'fair-vix-chart']);
@@ -12094,7 +12095,7 @@ function updateOptTermStructureHUD() {
   const peakEl = document.getElementById('optts-hud-peak');
 
   if (basisEl) {
-    basisEl.textContent = (optTsBasis === 'trading') ? 'Trading-Day (252d)' : 'Calendar Time (365d)';
+    basisEl.textContent = 'Variance-Time';
   }
 
   if (!snap || !Array.isArray(snap.points) || !snap.points.length) {
@@ -12111,11 +12112,10 @@ function updateOptTermStructureHUD() {
   }
 
   const sum = snap.summary || {};
-  const isTrd = (optTsBasis === 'trading');
-  const frontVal = isTrd ? (sum.front_iv_trd ?? sum.front_iv) : sum.front_iv;
-  const d30Val = isTrd ? (sum.iv_30d_trd ?? sum.iv_30d) : sum.iv_30d;
-  const d90Val = isTrd ? (sum.iv_90d_trd ?? sum.iv_90d) : sum.iv_90d;
-  const slopeVal = isTrd ? (sum.slope_front_90d_trd ?? sum.slope_front_90d) : sum.slope_front_90d;
+  const frontVal = sum.front_iv;
+  const d30Val = sum.iv_30d;
+  const d90Val = sum.iv_90d;
+  const slopeVal = sum.slope_front_90d;
 
   if (asofEl) {
     asofEl.textContent = snap.as_of_label || snap.as_of_et || snap.session_date || 'Live Snapshot';
@@ -12148,7 +12148,7 @@ function updateOptTermStructureHUD() {
   }
 
   if (peakEl) {
-    const pk = (optTsBasis === 'trading') ? (sum.peak_fiv_trd || sum.peak_fiv_cal) : sum.peak_fiv_cal;
+    const pk = sum.peak_fiv || sum.peak_fiv_cal;
     if (pk && typeof pk.fiv === 'number') {
       const evNames = (pk.events || []).filter(Boolean).slice(0, 2).join(', ');
       const mvStr = (typeof pk.fwd_move_pct === 'number' && typeof pk.fwd_move_pts === 'number')
@@ -12192,11 +12192,10 @@ function renderOptTermStructureChart() {
   }
 
   const points = snap.points;
-  const isTrd = (optTsBasis === 'trading');
-  const atmKey = isTrd ? 'atm_iv_trd' : 'atm_iv';
-  const fivKey = isTrd ? 'fiv_trd' : 'fiv_cal';
-  const basisTitle = isTrd ? 'Trading-Day FIV' : 'FIV';
-  const atmTitle = isTrd ? 'ATM IV (252d)' : 'ATM IV';
+  const atmKey = 'atm_iv_var';
+  const fivKey = 'fiv_var';
+  const basisTitle = 'Forward IV (FIV)';
+  const atmTitle = 'ATM IV';
 
   // Map previous close points by iso_date for delta comparison + optional dashed overlay
   const prevByDate = new Map();
@@ -12228,7 +12227,7 @@ function renderOptTermStructureChart() {
     const fwdMvStr = (typeof p.fwd_move_pct === 'number')
       ? `±${p.fwd_move_pct.toFixed(2)}%${p.fwd_move_pts != null ? ` (±${p.fwd_move_pts.toFixed(0)} pts)` : ''}`
       : '—';
-    const fivVal = (typeof p[fivKey] === 'number') ? p[fivKey] : null;
+    const fivVal = (typeof p[fivKey] === 'number') ? p[fivKey] : ((typeof p.fiv_trd === 'number') ? p.fiv_trd : p.fiv_cal);
     const fivStr = (fivVal != null) ? `${fivVal.toFixed(2)}%` : '—';
     const filteredIntervalEvs = (p.interval_events || []).filter((ev) => optTsShowOpex || ev.category !== 'opex');
     const evStr = filteredIntervalEvs.length
@@ -12304,7 +12303,7 @@ function renderOptTermStructureChart() {
     customdata: atmHoverCustom,
     type: 'scatter',
     mode: 'lines+markers',
-    name: isTrd ? 'ATM IV (252d)' : 'ATM IV',
+    name: 'ATM IV',
     line: { color: '#4de8d6', width: 2.2 },
     marker: { color: '#4de8d6', size: 5.5, line: { color: '#0f172a', width: 0.7 } },
     hovertemplate: hoverTpl,
@@ -12316,7 +12315,7 @@ function renderOptTermStructureChart() {
     type: 'scatter',
     mode: 'lines+markers',
     connectgaps: false,
-    name: isTrd ? 'Forward IV (FIV · 252d)' : 'Forward IV (FIV)',
+    name: 'Forward IV (FIV)',
     line: { color: '#5fa8a8', width: 1.5 },
     marker: { color: '#7dd3fc', size: 4.5, opacity: 0.9 },
     hoverinfo: 'skip',
@@ -12455,10 +12454,70 @@ function renderOptTermStructureChart() {
   const yMin = Math.max(0, minIv - ivSpan * 0.34);
   const yMax = maxIv + ivSpan * 0.24;
 
-  // Default 90-day initial visible X window matching SpotGamma while keeping full ~150D curve in rangeslider
+  // Default 90-day initial visible X window matching SpotGamma while preserving user's rangeslider zoom across clicks/toggles
   const defaultEndIso = _addIsoDays(firstExp, 90);
-  const xRangeEnd = (defaultEndIso < lastExp) ? defaultEndIso : _addIsoDays(lastExp, 2);
-  const xRangeStart = _addIsoDays(firstExp, -1);
+  const defaultXEnd = (defaultEndIso < lastExp) ? defaultEndIso : _addIsoDays(lastExp, 2);
+  const defaultXStart = _addIsoDays(firstExp, -1);
+  const existingXAxis = (chartEl._fullLayout && chartEl._fullLayout.xaxis) ? chartEl._fullLayout.xaxis : null;
+  const hasExistingDateRange = Boolean(
+    existingXAxis &&
+    existingXAxis.type === 'date' &&
+    Array.isArray(existingXAxis.range) &&
+    existingXAxis.range.length === 2
+  );
+  const xRangeStart = hasExistingDateRange ? existingXAxis.range[0] : defaultXStart;
+  const xRangeEnd = hasExistingDateRange ? existingXAxis.range[1] : defaultXEnd;
+
+  // Highlight up to 2 selected expirations on the chart (Slot A = Cyan, Slot B = Amber)
+  const slotPalette = [
+    { tag: 'A', color: '#00E5FF', bg: 'rgba(8, 51, 68, 0.92)' },
+    { tag: 'B', color: '#F59E0B', bg: 'rgba(69, 26, 3, 0.92)' },
+  ];
+  optTsSelectedSlots.forEach((slot, sIdx) => {
+    const pal = slotPalette[sIdx] || slotPalette[0];
+    const matchPt = points.find((p) => p && p.exp === slot.exp && (p.trading_class || 'SPXW') === (slot.trading_class || 'SPXW'))
+      || points.find((p) => p && p.iso_date === slot.iso_date);
+    if (!matchPt) return;
+    const atmY = (typeof matchPt[atmKey] === 'number') ? matchPt[atmKey] : matchPt.atm_iv;
+    shapes.push({
+      type: 'line',
+      xref: 'x',
+      yref: 'paper',
+      x0: matchPt.iso_date,
+      x1: matchPt.iso_date,
+      y0: 0,
+      y1: 1,
+      line: { color: pal.color, width: 1.6, dash: 'dash' },
+      layer: 'above',
+    });
+    traces.push({
+      x: [matchPt.iso_date],
+      y: [atmY],
+      type: 'scatter',
+      mode: 'markers',
+      showlegend: false,
+      hoverinfo: 'skip',
+      marker: {
+        size: 13,
+        color: 'rgba(0, 0, 0, 0)',
+        line: { color: pal.color, width: 2.5 },
+      },
+    });
+    annotations.push({
+      xref: 'x',
+      yref: 'paper',
+      x: matchPt.iso_date,
+      y: 0.98,
+      text: `<b>${pal.tag}</b>`,
+      showarrow: false,
+      yanchor: 'top',
+      font: { size: 10, color: pal.color, family: 'ui-monospace, monospace' },
+      bgcolor: pal.bg,
+      bordercolor: pal.color,
+      borderwidth: 1,
+      borderpad: 2,
+    });
+  });
 
   const layout = {
     paper_bgcolor: 'transparent',
@@ -12476,6 +12535,7 @@ function renderOptTermStructureChart() {
       bgcolor: 'rgba(0,0,0,0)',
     },
     hovermode: 'x',
+    clickmode: 'event',
     dragmode: false,
     hoverdistance: 50,
     hoverlabel: {
@@ -12521,7 +12581,396 @@ function renderOptTermStructureChart() {
     displayModeBar: false,
   }).then(() => {
     attachDualPaneCrosshair('opt-term-structure-chart', 'rgba(0, 229, 255, 0.35)');
+    if (typeof chartEl.removeAllListeners === 'function') {
+      chartEl.removeAllListeners('plotly_click');
+    }
+    chartEl.on('plotly_click', (ev) => {
+      if (!ev || !Array.isArray(ev.points) || !ev.points.length) return;
+      const clickedX = String(ev.points[0].x || '').slice(0, 10);
+      const curSnap = optTsData && optTsData.snapshot;
+      const curPts = (curSnap && Array.isArray(curSnap.points)) ? curSnap.points : [];
+      const targetPt = curPts.find((p) => p && p.iso_date === clickedX);
+      if (targetPt) {
+        toggleOptTsSkewSelection(targetPt);
+      }
+    });
   });
+}
+
+function _escOptTsHtml(val) {
+  return String(val == null ? '' : val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function _resizeOptTsChartIfFullscreen() {
+  const chartEl = document.getElementById('opt-term-structure-chart');
+  if (chartEl && typeof Plotly !== 'undefined' && isChartInFullscreen('opt-term-structure-chart')) {
+    requestAnimationFrame(() => {
+      try {
+        Plotly.Plots.resize(chartEl);
+      } catch (e) {}
+    });
+  }
+}
+
+function toggleOptTsSkewSelection(pt) {
+  if (!pt || !pt.exp) return;
+  const tc = pt.trading_class || 'SPXW';
+  const key = `${pt.exp}_${tc}`;
+  const existingIdx = optTsSelectedSlots.findIndex((s) => s.key === key);
+  if (existingIdx !== -1) {
+    optTsSelectedSlots.splice(existingIdx, 1);
+    renderOptTermStructureChart();
+    renderOptTsSkewPanel();
+    _resizeOptTsChartIfFullscreen();
+    return;
+  }
+
+  const slot = {
+    key,
+    exp: pt.exp,
+    trading_class: tc,
+    iso_date: pt.iso_date,
+    dte_days: pt.dte_days,
+    settlement: pt.settlement || (tc === 'SPX' ? 'AM' : 'PM'),
+    pt,
+    loading: true,
+    error: null,
+    data: null,
+    reqSeq: ++optTsSkewSeqCounter,
+  };
+  if (optTsSelectedSlots.length >= 2) {
+    optTsSelectedSlots.shift();
+  }
+  optTsSelectedSlots.push(slot);
+  renderOptTermStructureChart();
+  renderOptTsSkewPanel();
+  _resizeOptTsChartIfFullscreen();
+  fetchOptTsSkewSlot(slot, false);
+}
+
+function removeOptTsSkewSlot(key) {
+  const idx = optTsSelectedSlots.findIndex((s) => s.key === key);
+  if (idx === -1) return;
+  optTsSelectedSlots.splice(idx, 1);
+  renderOptTermStructureChart();
+  renderOptTsSkewPanel();
+  _resizeOptTsChartIfFullscreen();
+}
+
+function clearOptTsSkewSelections() {
+  if (!optTsSelectedSlots.length) return;
+  optTsSelectedSlots = [];
+  renderOptTermStructureChart();
+  renderOptTsSkewPanel();
+  _resizeOptTsChartIfFullscreen();
+}
+
+async function fetchOptTsSkewSlot(slot, forceRefresh = false) {
+  if (!slot) return;
+  const reqSeq = ++optTsSkewSeqCounter;
+  slot.reqSeq = reqSeq;
+  slot.loading = true;
+  slot.error = null;
+  renderOptTsSkewPanel();
+
+  try {
+    const params = new URLSearchParams({
+      exp: String(slot.exp),
+      trading_class: String(slot.trading_class || 'SPXW'),
+      iso_date: String(slot.iso_date || ''),
+      force: forceRefresh ? 'true' : 'false',
+    });
+    const resp = await fetch(`/api/term-structure/options/skew?${params.toString()}`);
+    const payload = await resp.json().catch(() => ({}));
+    // Ignore stale response if slot was removed or superseded
+    const liveSlot = optTsSelectedSlots.find((s) => s.key === slot.key);
+    if (!liveSlot || liveSlot.reqSeq !== reqSeq) return;
+
+    liveSlot.loading = false;
+    if (!resp.ok || payload.status !== 'ok' || !payload.smile) {
+      liveSlot.error = payload.detail || `Failed to load 25Δ skew (${resp.status})`;
+    } else {
+      liveSlot.data = payload;
+      liveSlot.error = null;
+    }
+  } catch (err) {
+    const liveSlot = optTsSelectedSlots.find((s) => s.key === slot.key);
+    if (!liveSlot || liveSlot.reqSeq !== reqSeq) return;
+    liveSlot.loading = false;
+    liveSlot.error = (err && err.message) ? err.message : 'Network error while fetching 25Δ skew.';
+  }
+  renderOptTsSkewPanel();
+  _resizeOptTsChartIfFullscreen();
+}
+
+function _buildOptTsSkewCardHtml(slot, sIdx) {
+  const pal = (sIdx === 0)
+    ? { tag: 'A', border: 'border-cyan-500/50', badgeBg: 'bg-cyan-500 text-slate-950' }
+    : { tag: 'B', border: 'border-amber-500/50', badgeBg: 'bg-amber-400 text-slate-950' };
+
+  const data = slot.data || {};
+  const smile = data.smile || null;
+  const isoStr = data.iso_date || slot.iso_date || '--';
+  const dteStr = (typeof (data.dte_days ?? slot.dte_days) === 'number') ? `${data.dte_days ?? slot.dte_days}D` : '--D';
+  const classStr = `${data.settlement || slot.settlement || 'PM'} ${data.trading_class || slot.trading_class || 'SPXW'}`;
+  const rawEvents = Array.isArray(data.interval_events) ? data.interval_events : ((slot.pt && slot.pt.interval_events) || []);
+  const visEvents = rawEvents.filter((ev) => ev && (optTsShowOpex || ev.category !== 'opex')).slice(0, 3);
+  const eventsHtml = visEvents.map((ev) =>
+    `<span class="text-[9px] px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-700/60 font-semibold">${_escOptTsHtml(ev.short || ev.label)}</span>`
+  ).join('');
+
+  const regime = (smile && smile.regime) ? smile.regime : 'NORMAL';
+  let regimeBadgeHtml = `<span class="text-[9px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-400 border border-slate-700">LOADING</span>`;
+  if (smile) {
+    const rCls = (regime === 'EXTREME')
+      ? 'bg-red-900 text-red-200 border border-red-500 animate-pulse'
+      : (regime === 'ELEVATED')
+        ? 'bg-amber-950/70 text-amber-300 border border-amber-800/60'
+        : (regime === 'COMPLACENT')
+          ? 'bg-cyan-950/70 text-cyan-300 border border-cyan-800/60'
+          : 'bg-slate-800 text-slate-300 border border-slate-700';
+    regimeBadgeHtml = `<span class="text-[9px] px-1.5 py-0.5 rounded font-bold uppercase ${rCls}">${_escOptTsHtml(smile.badge || regime)}</span>`;
+  }
+
+  let vs30Html = '';
+  if (typeof data.vs_30d_norm_rr === 'number') {
+    const dv = data.vs_30d_norm_rr;
+    const dvCls = dv > 0.02
+      ? 'bg-rose-950/80 text-rose-300 border-rose-700/60'
+      : (dv < -0.02 ? 'bg-cyan-950/80 text-cyan-300 border-cyan-700/60' : 'bg-slate-800 text-slate-300 border-slate-700');
+    vs30Html = `<span class="text-[9px] px-1.5 py-0.5 rounded font-mono font-semibold border ${dvCls}" title="Normalized RR difference vs live Constant-30D benchmark (${fmtNum(data.ref_30d_norm_rr, 2)})">vs 30D: ${dv >= 0 ? '+' : ''}${fmtNum(dv, 2)}</span>`;
+  }
+
+  const srcBadge = data.source
+    ? `<span class="text-[9px] font-mono text-slate-400">${data.source === 'reused_stream' ? 'Stream' : (data.source === 'cached' ? 'Cached' : 'Live')}${data.fetched_at ? ` · ${_escOptTsHtml(data.fetched_at)}` : ''}</span>`
+    : '';
+
+  const headerHtml = `
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+      <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+        <span class="w-4 h-4 rounded text-[10px] font-bold font-mono flex items-center justify-center ${pal.badgeBg}">${pal.tag}</span>
+        <span class="text-xs font-bold font-mono text-white">${_escOptTsHtml(isoStr)}</span>
+        <span class="text-[10px] font-mono text-slate-300">${_escOptTsHtml(dteStr)} &bull; ${_escOptTsHtml(classStr)}</span>
+        ${eventsHtml}
+      </div>
+      <div class="flex items-center gap-1.5 flex-shrink-0">
+        ${vs30Html}
+        ${regimeBadgeHtml}
+        ${srcBadge}
+        <button type="button" data-optts-skew-action="refresh" data-optts-key="${_escOptTsHtml(slot.key)}" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 hover:text-cyan-200 transition cursor-pointer" title="Force refresh live 25Δ legs from IBKR">&#8635;</button>
+        <button type="button" data-optts-skew-action="close" data-optts-key="${_escOptTsHtml(slot.key)}" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-300 hover:text-white transition cursor-pointer" title="Close expiry inspector">&times;</button>
+      </div>
+    </div>
+  `;
+
+  if (slot.loading) {
+    return `
+      <div class="bg-slate-900/95 border ${pal.border} rounded-xl p-3 space-y-2.5 shadow-lg">
+        ${headerHtml}
+        <div class="py-8 flex flex-col items-center justify-center text-xs text-slate-400 space-y-2">
+          <div class="inline-block w-4 h-4 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin"></div>
+          <span>Fetching 25&Delta; Put / ATM / Call legs from IBKR for ${_escOptTsHtml(isoStr)}...</span>
+        </div>
+      </div>
+    `;
+  }
+
+  if (slot.error || !smile) {
+    return `
+      <div class="bg-slate-900/95 border ${pal.border} rounded-xl p-3 space-y-2.5 shadow-lg">
+        ${headerHtml}
+        <div class="py-5 px-3 rounded-lg bg-rose-950/30 border border-rose-800/50 text-xs text-rose-300 flex items-center justify-between gap-2">
+          <span>${_escOptTsHtml(slot.error || 'No 25Δ smile quotes available.')}</span>
+          <button type="button" data-optts-skew-action="refresh" data-optts-key="${_escOptTsHtml(slot.key)}" class="px-2 py-1 rounded bg-rose-900/60 hover:bg-rose-800/80 border border-rose-700 text-[10px] font-semibold text-white cursor-pointer flex-shrink-0">Retry</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const normRr = typeof smile.norm_rr === 'number' ? smile.norm_rr : null;
+  const rawRr = typeof smile.raw_rr === 'number' ? smile.raw_rr : null;
+  const skewRatio = typeof smile.skew_ratio === 'number' ? smile.skew_ratio : null;
+  const normSlope = typeof smile.norm_slope === 'number' ? smile.norm_slope : null;
+  const bf = typeof smile.butterfly === 'number' ? smile.butterfly : null;
+  const bfNorm = typeof smile.butterfly_norm === 'number' ? smile.butterfly_norm : null;
+  const putWing = typeof smile.put_wing === 'number' ? smile.put_wing : null;
+  const callWing = typeof smile.call_wing === 'number' ? smile.call_wing : null;
+  const putShare = typeof smile.put_share === 'number' ? smile.put_share : 0.5;
+  const driver = smile.driver || 'BALANCED SMILE';
+  const convexity = smile.convexity || 'NORMAL CURVATURE';
+
+  const putPct = Math.max(5, Math.min(95, Math.round(putShare * 100)));
+  const callPct = 100 - putPct;
+  const driverCls = driver.includes('PUT')
+    ? 'bg-rose-950/80 text-rose-300 border-rose-700/70'
+    : (driver.includes('CALL') ? 'bg-cyan-950/80 text-cyan-300 border-cyan-700/70' : 'bg-slate-800 text-slate-300 border-slate-700');
+
+  const fmtD = (v, fb) => (typeof v === 'number') ? `${v >= 0 ? '+' : ''}${fmtNum(v, 3)}` : fb;
+  const fmtM = (v) => (typeof v === 'number') ? `$${fmtNum(v, 2)}` : '$--.--';
+  const fmtI = (v, est) => (typeof v === 'number') ? `${fmtNum(v, 1)}%${est ? '*' : ''}` : '--.-%';
+
+  const atmCurveStr = (typeof data.atm_iv_curve === 'number') ? ` · Curve ATM ${fmtNum(data.atm_iv_curve, 2)}%` : '';
+  const fivCurveStr = (typeof data.fiv_curve === 'number') ? ` · FIV ${fmtNum(data.fiv_curve, 2)}%` : '';
+  const netCredStr = (typeof smile.net_credit === 'number') ? ` · Net Put-Call Credit: $${fmtNum(smile.net_credit, 2)}` : '';
+  const driverNote = driver.includes('PUT')
+    ? 'Put wing leads (downside hedging bid).'
+    : (driver.includes('CALL') ? 'Call wing leads (upside overwriting/supply).' : 'Both wings balanced around ATM.');
+
+  let readout = `Normal ${dteStr} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote}`;
+  if (regime === 'EXTREME') {
+    readout = `Extreme ${dteStr} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote} ${convexity === 'FAT TAILS' ? 'Wing convexity bid up.' : ''}`;
+  } else if (regime === 'ELEVATED') {
+    readout = `Elevated ${dteStr} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote}`;
+  } else if (regime === 'COMPLACENT') {
+    readout = `Compressed ${dteStr} skew (${fmtNum(normRr, 2)}x ATM IV). Low crash-protection premium.`;
+  }
+
+  return `
+    <div class="bg-slate-900/95 border ${pal.border} rounded-xl p-3 space-y-2.5 shadow-lg">
+      ${headerHtml}
+
+      <!-- 3-Column Key Metrics -->
+      <div class="grid grid-cols-3 gap-2 bg-slate-950/75 rounded-lg p-2 border border-slate-800/80 text-center">
+        <div>
+          <div class="text-[9px] text-slate-400 uppercase font-semibold">Norm RR (RR/ATM)</div>
+          <div class="text-sm font-bold font-mono text-amber-300">${normRr !== null ? fmtNum(normRr, 2) : '-.--'}</div>
+          <div class="text-[9px] font-mono text-slate-400">Ratio ${skewRatio !== null ? fmtNum(skewRatio, 2) + 'x' : '-.--x'}</div>
+        </div>
+        <div>
+          <div class="text-[9px] text-slate-400 uppercase font-semibold">Raw RR (P - C)</div>
+          <div class="text-sm font-bold font-mono text-white">${rawRr !== null ? `${fmtPts(rawRr)} pts` : '+--.-- pts'}</div>
+          <div class="text-[9px] font-mono text-slate-400">${normSlope !== null ? `Slope ${fmtNum(normSlope * 100, 2)}%/1%` : 'Slope -.--/1%'}</div>
+        </div>
+        <div>
+          <div class="text-[9px] text-slate-400 uppercase font-semibold">25&Delta; Butterfly</div>
+          <div class="text-sm font-bold font-mono text-cyan-300">${bf !== null ? `${bf >= 0 ? '+' : ''}${fmtNum(bf, 2)} pts` : '+--.-- pts'}</div>
+          <div class="text-[9px] font-mono text-slate-400">${bfNorm !== null ? `${bfNorm >= 0 ? '+' : ''}${fmtNum(bfNorm, 3)} / ATM` : '-.--- / ATM'}</div>
+        </div>
+      </div>
+
+      <!-- Wing Decomposition -->
+      <div class="bg-slate-950/75 rounded-lg p-2 border border-slate-800/80 space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+          <span class="font-semibold text-slate-400 uppercase">Wing Decomposition</span>
+          <div class="flex items-center gap-1">
+            <span class="px-1.5 py-0.5 rounded font-bold uppercase border text-[9px] ${driverCls}">${_escOptTsHtml(driver)}</span>
+            <span class="px-1.5 py-0.5 rounded font-semibold uppercase bg-slate-800/70 text-cyan-300 border border-slate-700/70 text-[9px]">${_escOptTsHtml(convexity)}</span>
+          </div>
+        </div>
+        <div class="w-full h-2 bg-slate-900 rounded-full overflow-hidden flex border border-slate-800">
+          <div class="bg-rose-500 h-full transition-all duration-300" style="width: ${putPct}%"></div>
+          <div class="bg-cyan-400 h-full transition-all duration-300" style="width: ${callPct}%"></div>
+        </div>
+        <div class="flex items-center justify-between text-[10px] font-mono">
+          <span class="text-rose-300">Put Wing: ${putWing !== null ? `${putWing >= 0 ? '+' : ''}${fmtNum(putWing, 1)} pts (${putPct}%)` : '+--.- pts (--%)'}</span>
+          <span class="text-cyan-300">Call Wing: ${callWing !== null ? `${callWing >= 0 ? '+' : ''}${fmtNum(callWing, 1)} pts (${callPct}%)` : '+--.- pts (--%)'}</span>
+        </div>
+      </div>
+
+      <!-- 3-Leg Breakdown -->
+      <div class="overflow-hidden rounded border border-slate-800 text-[10px] font-mono">
+        <table class="w-full text-left">
+          <thead class="bg-slate-950 text-[9px] text-slate-400 uppercase border-b border-slate-800">
+            <tr>
+              <th class="py-1 px-2">Leg (SPX Ref ${data.spot_ref ? fmtNum(data.spot_ref, 2) : '--'})</th>
+              <th class="py-1 px-2">Strike</th>
+              <th class="py-1 px-2 text-right">Mid</th>
+              <th class="py-1 px-2 text-right">IV</th>
+              <th class="py-1 px-2 text-right">Delta</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-800/60 bg-slate-900/80">
+            <tr>
+              <td class="py-1 px-2 text-emerald-400">+25&Delta; Call</td>
+              <td class="py-1 px-2 text-white">${smile.call_strike ? `${smile.call_strike}C` : '--'}</td>
+              <td class="py-1 px-2 text-right text-slate-300">${fmtM(smile.call_mid)}</td>
+              <td class="py-1 px-2 text-right text-cyan-300">${fmtI(smile.call_iv, false)}</td>
+              <td class="py-1 px-2 text-right text-slate-300">${fmtD(smile.call_delta, '+0.250')}</td>
+            </tr>
+            <tr>
+              <td class="py-1 px-2 text-emerald-300">ATM Call</td>
+              <td class="py-1 px-2 text-white">${smile.atm_strike ? `${smile.atm_strike}C` : '--'}</td>
+              <td class="py-1 px-2 text-right text-slate-300">${fmtM(smile.atm_mid)}</td>
+              <td class="py-1 px-2 text-right text-emerald-300">${fmtI(smile.atm_iv, smile.atm_estimated)}</td>
+              <td class="py-1 px-2 text-right text-slate-300">${fmtD(smile.atm_delta, '+0.500')}</td>
+            </tr>
+            <tr>
+              <td class="py-1 px-2 text-rose-400">-25&Delta; Put</td>
+              <td class="py-1 px-2 text-white">${smile.put_strike ? `${smile.put_strike}P` : '--'}</td>
+              <td class="py-1 px-2 text-right text-slate-300">${fmtM(smile.put_mid)}</td>
+              <td class="py-1 px-2 text-right text-amber-300">${fmtI(smile.put_iv, false)}</td>
+              <td class="py-1 px-2 text-right text-slate-300">${fmtD(smile.put_delta, '-0.250')}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Smile Readout Footer -->
+      <div class="text-[10px] text-slate-400 bg-slate-950/60 rounded px-2 py-1.5 border border-slate-800/70 leading-tight">
+        <span class="text-slate-300 font-semibold">Smile Readout:</span> ${_escOptTsHtml(readout)}${_escOptTsHtml(atmCurveStr + fivCurveStr + netCredStr)}
+      </div>
+    </div>
+  `;
+}
+
+function renderOptTsSkewPanel() {
+  const panelEl = document.getElementById('optts-skew-panel');
+  const cardsEl = document.getElementById('optts-skew-cards');
+  const compareEl = document.getElementById('optts-skew-compare-bar');
+  const hintEl = document.getElementById('optts-skew-hint');
+  if (!panelEl || !cardsEl) return;
+
+  if (!optTsSelectedSlots.length) {
+    panelEl.classList.add('hidden');
+    cardsEl.innerHTML = '';
+    if (compareEl) compareEl.classList.add('hidden');
+    return;
+  }
+
+  panelEl.classList.remove('hidden');
+  cardsEl.className = (optTsSelectedSlots.length >= 2)
+    ? 'grid grid-cols-1 lg:grid-cols-2 gap-3'
+    : 'grid grid-cols-1 gap-3';
+
+  if (hintEl) {
+    hintEl.textContent = (optTsSelectedSlots.length === 1)
+      ? 'Click another expiry on the chart to compare side-by-side'
+      : 'Comparing 2 expiries side-by-side · Click a 3rd point to replace A, or click × to remove';
+  }
+
+  if (compareEl) {
+    const sA = optTsSelectedSlots[0] && optTsSelectedSlots[0].data && optTsSelectedSlots[0].data.smile;
+    const sB = optTsSelectedSlots[1] && optTsSelectedSlots[1].data && optTsSelectedSlots[1].data.smile;
+    if (optTsSelectedSlots.length === 2 && sA && sB) {
+      const dA = optTsSelectedSlots[0].iso_date;
+      const dB = optTsSelectedSlots[1].iso_date;
+      const fmtDiff = (b, a, dec = 2, suffix = '') => {
+        if (typeof b !== 'number' || typeof a !== 'number') return `<span class="text-slate-400">--</span>`;
+        const dv = b - a;
+        const cls = dv > 0 ? 'text-rose-300' : (dv < 0 ? 'text-emerald-300' : 'text-slate-300');
+        return `<strong class="${cls}">${dv >= 0 ? '+' : ''}${dv.toFixed(dec)}${suffix}</strong>`;
+      };
+      compareEl.innerHTML = `
+        <span class="text-slate-300 font-semibold">Spread (<span class="text-amber-300">B ${dB}</span> &minus; <span class="text-cyan-300">A ${dA}</span>):</span>
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span>&Delta; Norm RR: ${fmtDiff(sB.norm_rr, sA.norm_rr, 3)}</span>
+          <span>&Delta; Raw RR: ${fmtDiff(sB.raw_rr, sA.raw_rr, 2, ' pts')}</span>
+          <span>&Delta; 25&Delta; BF: ${fmtDiff(sB.butterfly, sA.butterfly, 2, ' pts')}</span>
+          <span>&Delta; Put Wing: ${fmtDiff(sB.put_wing, sA.put_wing, 2, ' pts')}</span>
+          <span>&Delta; ATM IV: ${fmtDiff(sB.atm_iv, sA.atm_iv, 2, '%')}</span>
+        </div>
+      `;
+      compareEl.classList.remove('hidden');
+    } else {
+      compareEl.classList.add('hidden');
+    }
+  }
+
+  cardsEl.innerHTML = optTsSelectedSlots.map((slot, idx) => _buildOptTsSkewCardHtml(slot, idx)).join('');
 }
 
 async function loadOptTermStructure(forceRefresh = false, pollCount = 0) {
@@ -12572,8 +13021,6 @@ async function loadOptTermStructure(forceRefresh = false, pollCount = 0) {
 }
 
 function setupOptTermStructureControls() {
-  const btnCal = document.getElementById('btn-optts-basis-cal');
-  const btnTrd = document.getElementById('btn-optts-basis-trd');
   const btnPrev = document.getElementById('btn-optts-prev');
   const btnCallouts = document.getElementById('btn-optts-callouts');
   const btnOpex = document.getElementById('btn-optts-opex');
@@ -12583,35 +13030,40 @@ function setupOptTermStructureControls() {
   const formAddEvent = document.getElementById('form-optts-add-event');
   const btnRefresh = document.getElementById('btn-optts-refresh');
   const btnDownload = document.getElementById('btn-optts-download');
+  const btnSkewClear = document.getElementById('btn-optts-skew-clear');
+  const skewCardsEl = document.getElementById('optts-skew-cards');
+
+  if (btnSkewClear) {
+    btnSkewClear.addEventListener('click', () => {
+      clearOptTsSkewSelections();
+    });
+  }
+  if (skewCardsEl) {
+    skewCardsEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-optts-skew-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-optts-skew-action');
+      const key = btn.getAttribute('data-optts-key');
+      if (!key) return;
+      if (action === 'close') {
+        removeOptTsSkewSlot(key);
+      } else if (action === 'refresh') {
+        const slot = optTsSelectedSlots.find((s) => s.key === key);
+        if (slot) fetchOptTsSkewSlot(slot, true);
+      }
+    });
+  }
 
   const syncOptTsButtons = () => {
     const setActive = (el, active, activeClasses, inactiveClasses) => {
       if (!el) return;
       el.className = `px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap ${active ? activeClasses : inactiveClasses}`;
     };
-    setActive(btnCal, optTsBasis === 'calendar', 'bg-cyan-500 text-black shadow-sm', 'text-slate-400 hover:text-white');
-    setActive(btnTrd, optTsBasis === 'trading', 'bg-cyan-500 text-black shadow-sm', 'text-slate-400 hover:text-white');
     setActive(btnPrev, optTsShowPrev, 'bg-cyan-500/80 text-black shadow-sm', 'text-slate-400 hover:text-cyan-300');
     setActive(btnCallouts, optTsShowCallouts, 'bg-amber-500/90 text-black shadow-sm', 'text-slate-400 hover:text-amber-300');
     setActive(btnOpex, optTsShowOpex, 'bg-sky-500/90 text-black shadow-sm', 'text-slate-400 hover:text-sky-300');
   };
 
-  if (btnCal) {
-    btnCal.addEventListener('click', () => {
-      optTsBasis = 'calendar';
-      syncOptTsButtons();
-      updateOptTermStructureHUD();
-      renderOptTermStructureChart();
-    });
-  }
-  if (btnTrd) {
-    btnTrd.addEventListener('click', () => {
-      optTsBasis = 'trading';
-      syncOptTsButtons();
-      updateOptTermStructureHUD();
-      renderOptTermStructureChart();
-    });
-  }
   if (btnPrev) {
     btnPrev.addEventListener('click', () => {
       optTsShowPrev = !optTsShowPrev;

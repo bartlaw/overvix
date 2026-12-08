@@ -15,9 +15,17 @@ from macro_calendar_engine import (
     generate_structural_events,
     get_events_in_range,
 )
+from skew_engine import compute_25d_smile_strikes, compute_tenor_smile
 from term_structure_engine import (
+    DEFAULT_DIV_YIELD,
+    DEFAULT_RF_RATE,
+    EFF_DAYS_PER_YEAR,
+    W_HALF,
+    W_OFF,
     _bs_call_price,
+    _compute_variance_time_years,
     bs_implied_vol_call,
+    bs_implied_vol_put,
     compute_term_structure_curve,
     get_prev_close_snapshot,
     interpolate_at_forward,
@@ -79,20 +87,22 @@ class TestTermStructureEngine(unittest.TestCase):
         self.assertEqual(by_iso["2027-05-21"]["exp"], "20270520")
         self.assertAlmostEqual(by_iso["2027-05-21"]["t_cal"], 109.0 / 365.0, places=6)
 
-    def test_forward_iv_calendar_vs_trading_day_and_negative_var_guard(self):
-        # Simulate Friday close -> Monday close with identical trading-day variance (0.16^2 / 252 per trading day)
+    def test_variance_time_weekend_halfday_and_negative_var_guard(self):
+        # Thu Dec 10 close -> Fri Dec 11 (1.00 var day) -> Mon Dec 14 (+1.16 var days with Sat/Sun W_OFF=0.08)
         now_et = datetime(2026, 12, 10, 16, 0, tzinfo=ET_TZ)
         exps = select_term_structure_expirations(["20261211", "20261214", "20261215"], [], now_et, max_dte=30)
         self.assertEqual([e["iso_date"] for e in exps], ["2026-12-11", "2026-12-14", "2026-12-15"])
+        self.assertAlmostEqual(exps[0]["t_var"] * EFF_DAYS_PER_YEAR, 1.00, places=5)
+        self.assertAlmostEqual(exps[1]["t_var"] * EFF_DAYS_PER_YEAR, 2.16, places=5)
+        self.assertAlmostEqual(exps[2]["t_var"] * EFF_DAYS_PER_YEAR, 3.16, places=5)
 
-        # True market variance per trading day corresponds to 16.0% annualized (252d)
-        # IBKR reports calendar-annualized ATM IV = sqrt(var_real / t_cal) * 100
-        var_fri = (0.16 ** 2) * exps[0]["t_trd"]
-        var_mon = (0.16 ** 2) * exps[1]["t_trd"]
+        # True constant 18.0% variance-time surface across Fri -> Mon -> IBKR calendar ATM IV
+        var_fri = (0.18 ** 2) * exps[0]["t_var"]
+        var_mon = (0.18 ** 2) * exps[1]["t_var"]
         iv_fri_ibkr = math.sqrt(var_fri / exps[0]["t_cal"]) * 100.0
         iv_mon_ibkr = math.sqrt(var_mon / exps[1]["t_cal"]) * 100.0
 
-        # Force negative forward variance on 3rd point (unrealistically tiny IV on Dec 15)
+        # Force negative forward variance on Dec 15 (tiny IV = 5.0%)
         raw_pts = [
             {**exps[0], "atm_strike": 7200.0, "atm_iv": iv_fri_ibkr},
             {**exps[1], "atm_strike": 7205.0, "atm_iv": iv_mon_ibkr},
@@ -101,20 +111,24 @@ class TestTermStructureEngine(unittest.TestCase):
         curve = compute_term_structure_curve(raw_pts, spot=7200.0, now_et=now_et)
         pts = curve["points"]
 
-        self.assertIsNone(pts[0]["fiv_cal"])
-        self.assertIsNone(pts[0]["fiv_trd"])
-        # Trading-Day FIV strips weekend dilution -> stays flat at 16.0%, while Calendar FIV dips over the 3-day weekend
-        self.assertAlmostEqual(pts[0]["atm_iv_trd"], 16.0, places=1)
-        self.assertAlmostEqual(pts[1]["atm_iv_trd"], 16.0, places=1)
-        self.assertAlmostEqual(pts[1]["fiv_trd"], 16.0, places=1)
-        self.assertLess(pts[1]["fiv_cal"], pts[1]["fiv_trd"] * 0.75)
+        self.assertIsNone(pts[0]["fiv_var"])
+        self.assertAlmostEqual(pts[0]["atm_iv_var"], 18.0, places=1)
+        self.assertAlmostEqual(pts[1]["atm_iv_var"], 18.0, places=1)
+        self.assertAlmostEqual(pts[1]["fiv_var"], 18.0, places=1)
         self.assertIsNotNone(pts[1]["fwd_move_pct"])
         self.assertIsNotNone(pts[1]["fwd_move_pts"])
 
+        # Christmas Eve Dec 24 (half-day = W_HALF 0.65) vs Dec 23 close
+        t_dec23 = _compute_variance_time_years(datetime(2026, 12, 22, 16, 0, tzinfo=ET_TZ), date(2026, 12, 23), "PM")
+        t_dec24 = _compute_variance_time_years(datetime(2026, 12, 22, 16, 0, tzinfo=ET_TZ), date(2026, 12, 24), "PM")
+        t_dec28 = _compute_variance_time_years(datetime(2026, 12, 22, 16, 0, tzinfo=ET_TZ), date(2026, 12, 28), "PM")
+        self.assertAlmostEqual((t_dec24 - t_dec23) * EFF_DAYS_PER_YEAR, W_HALF, places=5)
+        # Dec 25 (holiday) + Dec 26 (Sat) + Dec 27 (Sun) = 3 * W_OFF + Mon Dec 28 (1.0)
+        self.assertAlmostEqual((t_dec28 - t_dec24) * EFF_DAYS_PER_YEAR, 3.0 * W_OFF + 1.0, places=5)
+
         # Negative forward variance guard
-        self.assertIsNone(pts[2]["fiv_cal"])
-        self.assertIsNone(pts[2]["fiv_trd"])
-        self.assertTrue(pts[2]["neg_fwd_var_cal"])
+        self.assertIsNone(pts[2]["fiv_var"])
+        self.assertTrue(pts[2]["neg_fwd_var"])
 
     def test_atm_strike_and_bs_iv_recovery(self):
         strikes = [float(k) for k in range(7000, 7500, 5)]
@@ -202,6 +216,72 @@ class TestMacroCalendarEngine(unittest.TestCase):
             self.assertTrue(delete_custom_event(added["id"], path=ev_path))
             flat2, _ = get_events_in_range(date(2026, 12, 8), date(2027, 4, 15), path=ev_path)
             self.assertNotIn("NVDA", {e["short"] for e in flat2})
+
+
+class TestExpiry25DeltaSkewHelpers(unittest.TestCase):
+    def test_zero_dte_fractional_strike_targeting(self):
+        spot = 7240.0
+        strikes = [float(k) for k in range(7000, 7500, 5)]
+        # With fractional remaining time (0.20 days ~ 4.8h), 0DTE 25d wings sit close to spot
+        put_k, atm_k, call_k = compute_25d_smile_strikes(
+            spot=spot,
+            vol_pct=15.0,
+            dte=0,
+            available_strikes=strikes,
+            step=5.0,
+            t_yr_override=0.20 / 365.0,
+        )
+        self.assertLess(put_k, atm_k)
+        self.assertGreater(call_k, atm_k)
+        self.assertLess(atm_k - put_k, 80.0)
+        self.assertLess(call_k - atm_k, 80.0)
+
+        # Ensure dte=30 without override keeps wider monthly wing span than 0DTE
+        put_30, atm_30, call_30 = compute_25d_smile_strikes(
+            spot=spot,
+            vol_pct=15.0,
+            dte=30,
+            available_strikes=strikes,
+            step=5.0,
+        )
+        self.assertGreater(atm_30 - put_30, atm_k - put_k)
+        self.assertGreater(call_30 - atm_30, call_k - atm_k)
+
+    def test_bs_implied_vol_put_round_trip(self):
+        spot = 7240.0
+        strike = 7100.0
+        t_yr = 21.0 / 365.0
+        true_iv = 19.4
+        r, q = DEFAULT_RF_RATE, DEFAULT_DIV_YIELD
+        c_px = _bs_call_price(spot, strike, t_yr, true_iv / 100.0, r, q)
+        p_px = c_px - spot * math.exp(-q * t_yr) + strike * math.exp(-r * t_yr)
+        rec_iv = bs_implied_vol_put(p_px, spot, strike, t_yr, r=r, q=q)
+        self.assertIsNotNone(rec_iv)
+        self.assertAlmostEqual(rec_iv, true_iv, delta=0.05)
+
+    def test_compute_tenor_smile_single_expiry_metrics(self):
+        smile = compute_tenor_smile(
+            put_iv=21.0,
+            atm_iv=18.0,
+            call_iv=14.0,
+            put_strike=7100.0,
+            atm_strike=7240.0,
+            call_strike=7340.0,
+            dte=14,
+            expiration="20261222",
+            put_mid=52.5,
+            atm_mid=85.0,
+            call_mid=31.0,
+            put_delta=-0.248,
+            atm_delta=0.512,
+            call_delta=0.251,
+        )
+        self.assertIsNotNone(smile)
+        self.assertAlmostEqual(smile["raw_rr"], 7.0, places=2)
+        self.assertAlmostEqual(smile["norm_rr"], 7.0 / 18.0, places=3)
+        self.assertAlmostEqual(smile["butterfly"], -0.5, places=2)
+        self.assertAlmostEqual(smile["net_credit"], 21.5, places=2)
+        self.assertEqual(smile["badge"], "NORMAL")
 
 
 if __name__ == "__main__":

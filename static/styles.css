@@ -196,8 +196,13 @@ body {
   height: 100% !important;
 }
 #card-panel-opt-ts.chart-card-fullscreen #opt-term-structure-chart {
-  min-height: 0 !important;
-  height: calc(100vh - 145px) !important;
+  flex: 1 1 0% !important;
+  min-height: 260px !important;
+  height: auto !important;
+}
+#card-panel-opt-ts.chart-card-fullscreen #optts-skew-panel {
+  max-height: 44vh;
+  overflow-y: auto;
 }
 
 /* Deterministic Top KPI Card Grid Columns (independent of Tailwind CDN dynamic class injection) */

@@ -1348,19 +1348,13 @@
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-sm font-bold text-white uppercase tracking-tight">SPX Options Term Structure &amp; Forward IV (FIV)</h2>
             <span id="opt-ts-asof-pill" class="text-[10px] font-mono font-bold tracking-wider px-2 py-0.5 rounded bg-teal-950/90 text-teal-300 border border-teal-700/70">Loading Snapshot...</span>
-            <span id="opt-ts-basis-pill" class="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">Trading-Day (252d)</span>
+            <span id="opt-ts-basis-pill" class="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-teal-300 border border-slate-700" title="Variance-Weighted Clock: RTH 70% / Overnight 30% / Weekend 8% / Half-Day 65% (~261.1 eff. days/yr)">Variance-Time</span>
           </div>
-          <p class="text-xs text-slate-400">ATM Implied Volatility vs. Expiry-to-Expiry Forward Volatility &amp; Macro Event Calendar</p>
+          <p class="text-xs text-slate-400">ATM Implied Volatility vs. Expiry-to-Expiry Forward Volatility &amp; Macro Event Calendar &middot; <span class="text-cyan-300/90">Click up to 2 points to inspect &amp; compare 25&Delta; skew</span></p>
         </div>
 
         <!-- Right Controls -->
         <div class="ml-auto flex flex-wrap items-center gap-1.5 flex-shrink-0">
-          <!-- Calendar vs Trading-Day Time Basis -->
-          <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[11px] font-medium" title="Switch Forward IV between Calendar-Day (SpotGamma parity) and NYSE Trading-Day (strips weekend dilution)">
-            <button id="btn-optts-basis-cal" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-white transition cursor-pointer whitespace-nowrap">Calendar</button>
-            <button id="btn-optts-basis-trd" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-cyan-500 text-black shadow-sm transition cursor-pointer whitespace-nowrap">Trading-Day</button>
-          </div>
-
           <!-- Overlay Toggles -->
           <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[11px] font-medium">
             <button id="btn-optts-prev" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-cyan-300 transition cursor-pointer whitespace-nowrap" title="Overlay Prior Close ATM IV &amp; FIV snapshot (when available)">+ Prev Close</button>
@@ -1451,6 +1445,23 @@
 
       <!-- SPX Options Term Structure Plotly Chart -->
       <div id="opt-term-structure-chart" class="chart-container" style="min-height: 540px;"></div>
+
+      <!-- COLLAPSIBLE 25Δ SKEW INSPECTOR (UP TO 2 EXPIRIES SIDE-BY-SIDE) -->
+      <div id="optts-skew-panel" class="hidden mt-3 border-t border-slate-800 pt-3 flex-shrink-0">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div class="flex items-center gap-2">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-cyan-300">25&Delta; Expiry Skew Inspector</span>
+            <span id="optts-skew-hint" class="text-[10px] text-slate-400">Click another expiry on the chart to compare side-by-side</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button id="btn-optts-skew-clear" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white transition cursor-pointer">Clear All</button>
+          </div>
+        </div>
+        <!-- Comparison Spread Bar (visible when 2 expiries are loaded) -->
+        <div id="optts-skew-compare-bar" class="hidden mb-2 px-3 py-1.5 rounded-lg bg-slate-950/90 border border-slate-800 text-[11px] font-mono flex flex-wrap items-center justify-between gap-x-4 gap-y-1"></div>
+        <!-- 1 or 2 Side-by-Side Expiry Skew Cards -->
+        <div id="optts-skew-cards" class="grid grid-cols-1 gap-3"></div>
+      </div>
     </div>
 
   </main>
@@ -1579,8 +1590,8 @@
     </div>
   </div>
 
-  <!-- DASHBOARD SCRIPT (v10.92 - Fullscreen-only bottom zoom rangeslider on time-based charts) -->
-  <script src="/static/dashboard.js?v=10.92"></script>
+  <!-- DASHBOARD SCRIPT (v10.94 - Click-to-inspect 2-point side-by-side 25Δ Skew Inspector on SPX Term Structure) -->
+  <script src="/static/dashboard.js?v=10.94"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

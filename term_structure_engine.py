@@ -2,8 +2,8 @@
 term_structure_engine.py
 Quantitative engine for SPX/SPXW Options Term Structure & Forward Implied Volatility (FIV):
   - Deduplicated SPXW (PM 16:00 ET) / SPX (AM 09:30 ET) expiration discovery
-  - Exact Calendar-Time (365d) and Trading-Day (252d NYSE calendar) T_i calculations
-  - Forward-anchored ATM strike selection & Black-Scholes IV fallback inversion
+  - Variance-Weighted Time clock (RTH 70% / Overnight 30% / Weekend 8% / Half-Day 65%, ~261.1 eff. days/yr)
+  - Forward-anchored bracketing ATM IV interpolation & Black-Scholes IV fallback inversion
   - Expiry-to-expiry Forward Implied Volatility (FIV), total/forward implied moves & HUD summary
   - Atomic JSON snapshot persistence for instant startup & Prior Close comparison
 """
@@ -30,11 +30,96 @@ MAX_HISTORY_DAYS = 30
 MIN_0DTE_SECONDS = 1800  # Drop expiries with < 30 minutes remaining
 MIN_TRADING_YEARS = 1.0 / (252.0 * 6.5)
 
+# Variance-Weighted Time Clock constants (~261.06 effective days/yr, calibrated on SPX OHLC + options surface)
+W_RTH = 0.70
+W_ON = 0.30
+W_OFF = 0.08
+W_HALF = W_ON + 0.50 * W_RTH  # 0.65 (Overnight + half RTH to 13:00 ET close)
+EFF_DAYS_PER_YEAR = 252.0 + 113.25 * W_OFF
+MIN_VAR_DAYS = 0.02
+MIN_VAR_YEARS = MIN_VAR_DAYS / EFF_DAYS_PER_YEAR
+
 
 def _is_trading_day(d: date) -> bool:
     if d.weekday() >= 5:
         return False
     return d not in us_nyse_holidays(d.year)
+
+
+def _is_nyse_half_day(d: date) -> bool:
+    """True for weekday NYSE 13:00 ET early-close sessions (Jul 3, Black Friday, Dec 24)."""
+    if not _is_trading_day(d):
+        return False
+    if d.month == 12 and d.day == 24:
+        return True
+    if d.month == 11 and d.weekday() == 4 and 23 <= d.day <= 29:
+        return True
+    if d.month == 7 and d.day == 3:
+        return True
+    return False
+
+
+def _compute_variance_time_years(now_et: datetime, exp_date: date, settlement: str) -> float:
+    """
+    Compute Variance-Weighted Time to expiration in effective years (basis EFF_DAYS_PER_YEAR ~ 261.06):
+      - Full trading day = 1.00 (RTH 0.70 + Overnight 0.30)
+      - NYSE half-day (13:00 ET close) = 0.65 (Overnight 0.30 + half RTH 0.35)
+      - Weekend / NYSE holiday day = 0.08
+      - AM settlement on trading expiry day adds W_ON (0.30) instead of full 1.00
+    """
+    if now_et.tzinfo is None:
+        now_et = now_et.replace(tzinfo=ET_TZ)
+    else:
+        now_et = now_et.astimezone(ET_TZ)
+
+    today_d = now_et.date()
+    rth_open = datetime.combine(today_d, dtime(9, 30), tzinfo=ET_TZ)
+    is_half_today = _is_nyse_half_day(today_d)
+    rth_w_today = (0.50 * W_RTH) if is_half_today else W_RTH
+    close_t_today = dtime(13, 0) if is_half_today else dtime(16, 0)
+    rth_close = datetime.combine(today_d, close_t_today, tzinfo=ET_TZ)
+    sess_secs = max(1.0, (rth_close - rth_open).total_seconds())
+    on_frac = max(0.0, min(1.0, (rth_open - now_et).total_seconds() / (17.5 * 3600.0)))
+
+    if _is_trading_day(today_d):
+        if now_et < rth_open:
+            rem_today = W_ON * on_frac + rth_w_today
+        elif now_et < rth_close:
+            rem_today = rth_w_today * ((rth_close - now_et).total_seconds() / sess_secs)
+        else:
+            rem_today = 0.0
+    else:
+        off_close = datetime.combine(today_d, dtime(16, 0), tzinfo=ET_TZ)
+        rem_today = W_OFF * max(0.0, min(1.0, (off_close - now_et).total_seconds() / 86400.0))
+
+    if exp_date == today_d:
+        if settlement == "AM":
+            am_days = W_ON * on_frac if now_et < rth_open else MIN_VAR_DAYS
+            return max(MIN_VAR_YEARS, am_days / EFF_DAYS_PER_YEAR)
+        return max(MIN_VAR_YEARS, rem_today / EFF_DAYS_PER_YEAR)
+
+    total = rem_today
+    cur = today_d + timedelta(days=1)
+    while cur < exp_date:
+        if _is_nyse_half_day(cur):
+            total += W_HALF
+        elif _is_trading_day(cur):
+            total += 1.0
+        else:
+            total += W_OFF
+        cur += timedelta(days=1)
+
+    if _is_trading_day(exp_date):
+        if settlement == "AM":
+            total += W_ON
+        elif _is_nyse_half_day(exp_date):
+            total += W_HALF
+        else:
+            total += 1.0
+    else:
+        total += W_OFF
+
+    return max(MIN_VAR_YEARS, total / EFF_DAYS_PER_YEAR)
 
 
 def _compute_trading_time_years(now_et: datetime, exp_date: date, settlement: str) -> float:
@@ -139,6 +224,7 @@ def select_term_structure_expirations(
             if (settle_d not in by_date) or overwrite:
                 t_cal = secs_rem / (365.0 * 86400.0)
                 t_trd = _compute_trading_time_years(now_et, settle_d, settlement)
+                t_var = _compute_variance_time_years(now_et, settle_d, settlement)
                 by_date[settle_d] = {
                     "exp": s,  # Original IBKR lastTradeDate string for contract qualification
                     "iso_date": settle_d.isoformat(),
@@ -148,6 +234,7 @@ def select_term_structure_expirations(
                     "expiry_dt_et": expiry_dt.isoformat(),
                     "t_cal": t_cal,
                     "t_trd": t_trd,
+                    "t_var": t_var,
                 }
 
     # Ingest SPX (AM) first, then overwrite same dates with SPXW (PM)
@@ -309,6 +396,45 @@ def bs_implied_vol_call(
         return None
 
 
+def bs_implied_vol_put(
+    price: float,
+    spot: float,
+    strike: float,
+    t_years: float,
+    r: float = DEFAULT_RF_RATE,
+    q: float = DEFAULT_DIV_YIELD,
+) -> Optional[float]:
+    """
+    Recover annualized Black-Scholes put implied volatility in percentage points (e.g. 16.5 for 16.5%)
+    via put-call parity + bs_implied_vol_call. Returns None if price is invalid or unsolvable.
+    """
+    if price is None or spot is None or strike is None or t_years is None:
+        return None
+    try:
+        price_f = float(price)
+        spot_f = float(spot)
+        strike_f = float(strike)
+        t_f = float(t_years)
+    except (TypeError, ValueError):
+        return None
+
+    if price_f <= 0 or spot_f <= 0 or strike_f <= 0 or t_f <= 1e-6:
+        return None
+    if math.isnan(price_f) or math.isnan(spot_f) or math.isnan(strike_f) or math.isnan(t_f):
+        return None
+
+    df_q = math.exp(-q * t_f)
+    df_r = math.exp(-r * t_f)
+    intrinsic = max(0.0, strike_f * df_r - spot_f * df_q)
+    if price_f <= intrinsic + 1e-6 or price_f >= strike_f * df_r:
+        return None
+
+    call_equiv = price_f + spot_f * df_q - strike_f * df_r
+    if call_equiv <= 0:
+        return None
+    return bs_implied_vol_call(call_equiv, spot_f, strike_f, t_f, r=r, q=q)
+
+
 def compute_term_structure_curve(
     raw_points: List[Dict[str, Any]],
     spot: float,
@@ -328,15 +454,22 @@ def compute_term_structure_curve(
         try:
             iv_f = float(iv)
             t_cal = float(pt["t_cal"])
-            t_trd = float(pt["t_trd"])
+            t_trd = float(pt.get("t_trd") or t_cal)
+            t_var_raw = pt.get("t_var")
+            if t_var_raw is None or float(t_var_raw) <= 0:
+                exp_d = date.fromisoformat(str(pt["iso_date"])[:10])
+                t_var = _compute_variance_time_years(now_et, exp_d, str(pt.get("settlement") or "PM"))
+            else:
+                t_var = float(t_var_raw)
         except (TypeError, ValueError, KeyError):
             continue
-        if math.isnan(iv_f) or not (1.0 <= iv_f <= 200.0) or t_cal <= 0 or t_trd <= 0:
+        if math.isnan(iv_f) or not (1.0 <= iv_f <= 200.0) or t_cal <= 0 or t_trd <= 0 or t_var <= 0:
             continue
         clean_pt = dict(pt)
         clean_pt["atm_iv"] = round(iv_f, 2)
         clean_pt["t_cal"] = t_cal
         clean_pt["t_trd"] = t_trd
+        clean_pt["t_var"] = t_var
         valid.append(clean_pt)
 
     valid.sort(key=lambda p: p["t_cal"])
@@ -350,17 +483,21 @@ def compute_term_structure_curve(
         sigma_i = pt["atm_iv"] / 100.0
         t_cal_i = pt["t_cal"]
         t_trd_i = pt["t_trd"]
+        t_var_i = pt["t_var"]
         iso_d = pt["iso_date"]
 
         var_cal_i = sigma_i * sigma_i * t_cal_i
         atm_iv_trd = round(math.sqrt(var_cal_i / t_trd_i) * 100.0, 2) if t_trd_i > 0 else pt["atm_iv"]
+        atm_iv_var = round(math.sqrt(var_cal_i / t_var_i) * 100.0, 2) if t_var_i > 0 else pt["atm_iv"]
         total_move_pct = round(sigma_i * math.sqrt(t_cal_i) * 100.0, 2)
         total_move_pts = round(spot_f * sigma_i * math.sqrt(t_cal_i), 1) if spot_f > 0 else None
 
         fiv_cal: Optional[float] = None
         fiv_trd: Optional[float] = None
+        fiv_var: Optional[float] = None
         fwd_move_pct: Optional[float] = None
         fwd_move_pts: Optional[float] = None
+        neg_fwd_var = False
         neg_fwd_var_cal = False
         neg_fwd_var_trd = False
         prev_exp_iso: Optional[str] = None
@@ -371,8 +508,9 @@ def compute_term_structure_curve(
             sigma_prev = prev["atm_iv"] / 100.0
             t_cal_prev = prev["t_cal"]
             t_trd_prev = prev["t_trd"]
+            t_var_prev = prev["t_var"]
 
-            # Total variance is conserved across both calendar and trading-day bases
+            # Total variance W = sigma_cal^2 * t_cal is conserved across all clocks
             dv_var = var_cal_i - (sigma_prev * sigma_prev * t_cal_prev)
             dt_cal = t_cal_i - t_cal_prev
             if dt_cal > 1e-6 and dv_var > 0:
@@ -388,6 +526,12 @@ def compute_term_structure_curve(
             elif dv_var <= 0:
                 neg_fwd_var_trd = True
 
+            dt_var = t_var_i - t_var_prev
+            if dt_var > 1e-6 and dv_var > 0:
+                fiv_var = round(math.sqrt(dv_var / dt_var) * 100.0, 2)
+            elif dv_var <= 0:
+                neg_fwd_var = True
+
         # Events captured inside this expiration's forward interval: (prev_exp_iso, iso_d]
         interval_events: List[Dict[str, Any]] = []
         for ed in sorted_event_dates:
@@ -397,12 +541,15 @@ def compute_term_structure_curve(
         out_pt = {
             **pt,
             "atm_iv_trd": atm_iv_trd,
+            "atm_iv_var": atm_iv_var,
             "total_move_pct": total_move_pct,
             "total_move_pts": total_move_pts,
             "fiv_cal": fiv_cal,
             "fiv_trd": fiv_trd,
+            "fiv_var": fiv_var,
             "fwd_move_pct": fwd_move_pct,
             "fwd_move_pts": fwd_move_pts,
+            "neg_fwd_var": neg_fwd_var,
             "neg_fwd_var_cal": neg_fwd_var_cal,
             "neg_fwd_var_trd": neg_fwd_var_trd,
             "prev_exp_iso": prev_exp_iso,
@@ -410,27 +557,24 @@ def compute_term_structure_curve(
         }
         curve_points.append(out_pt)
 
-    # Build summary HUD metrics
-    front_iv = curve_points[0]["atm_iv"] if curve_points else None
-    front_iv_trd = curve_points[0]["atm_iv_trd"] if curve_points else None
+    # Build Variance-Time summary HUD metrics
+    front_iv = curve_points[0]["atm_iv_var"] if curve_points else None
+    front_iv_cal = curve_points[0]["atm_iv"] if curve_points else None
     pt_30d = min(curve_points, key=lambda p: abs(p["dte_days"] - 30)) if curve_points else None
     pt_90d = min(curve_points, key=lambda p: abs(p["dte_days"] - 90)) if curve_points else None
-    iv_30d = pt_30d["atm_iv"] if pt_30d else None
-    iv_30d_trd = pt_30d["atm_iv_trd"] if pt_30d else None
-    iv_90d = pt_90d["atm_iv"] if pt_90d else None
-    iv_90d_trd = pt_90d["atm_iv_trd"] if pt_90d else None
+    iv_30d = pt_30d["atm_iv_var"] if pt_30d else None
+    iv_90d = pt_90d["atm_iv_var"] if pt_90d else None
     slope_front_90d = round(iv_90d - front_iv, 2) if (iv_90d is not None and front_iv is not None) else None
-    slope_front_90d_trd = round(iv_90d_trd - front_iv_trd, 2) if (iv_90d_trd is not None and front_iv_trd is not None) else None
+
+    near_60_var = [p for p in curve_points if p["fiv_var"] is not None and p["dte_days"] <= 60]
+    if not near_60_var:
+        near_60_var = [p for p in curve_points if p["fiv_var"] is not None]
+    peak_var_pt = max(near_60_var, key=lambda p: p["fiv_var"]) if near_60_var else None
 
     near_60_cal = [p for p in curve_points if p["fiv_cal"] is not None and p["dte_days"] <= 60]
     if not near_60_cal:
         near_60_cal = [p for p in curve_points if p["fiv_cal"] is not None]
     peak_cal_pt = max(near_60_cal, key=lambda p: p["fiv_cal"]) if near_60_cal else None
-
-    near_60_trd = [p for p in curve_points if p["fiv_trd"] is not None and p["dte_days"] <= 60]
-    if not near_60_trd:
-        near_60_trd = [p for p in curve_points if p["fiv_trd"] is not None]
-    peak_trd_pt = max(near_60_trd, key=lambda p: p["fiv_trd"]) if near_60_trd else None
 
     def _peak_dict(p: Optional[Dict[str, Any]], key_name: str) -> Optional[Dict[str, Any]]:
         if not p:
@@ -447,15 +591,12 @@ def compute_term_structure_curve(
     summary = {
         "expiry_count": len(curve_points),
         "front_iv": front_iv,
-        "front_iv_trd": front_iv_trd,
+        "front_iv_cal": front_iv_cal,
         "iv_30d": iv_30d,
-        "iv_30d_trd": iv_30d_trd,
         "iv_90d": iv_90d,
-        "iv_90d_trd": iv_90d_trd,
         "slope_front_90d": slope_front_90d,
-        "slope_front_90d_trd": slope_front_90d_trd,
+        "peak_fiv": _peak_dict(peak_var_pt, "fiv_var"),
         "peak_fiv_cal": _peak_dict(peak_cal_pt, "fiv_cal"),
-        "peak_fiv_trd": _peak_dict(peak_trd_pt, "fiv_trd"),
     }
 
     return {

@@ -111,6 +111,7 @@ def compute_25d_smile_strikes(
     put_vol_pct: Optional[float] = None,
     call_vol_pct: Optional[float] = None,
     forward_override: Optional[float] = None,
+    t_yr_override: Optional[float] = None,
 ) -> Tuple[float, float, float]:
     """
     Compute BS forward-anchored ~25Δ Put, ATM, and ~25Δ Call strikes snapped to chain strikes (or `step`).
@@ -118,9 +119,13 @@ def compute_25d_smile_strikes(
     variance-swap indices sit above OTM call wing IV (especially at 3M/90D).
     """
     s_spot = float(spot) if spot and spot > 0 else 6000.0
-    sigma = max(0.08, min(0.80, float(vol_pct or 20.0) / 100.0))
-    dte_val = max(int(dte or 30), 1)
-    t_yr = dte_val / 365.0
+    sigma = max(0.05, min(0.90, float(vol_pct or 20.0) / 100.0))
+    if t_yr_override is not None and math.isfinite(t_yr_override) and float(t_yr_override) > 0:
+        t_yr = max(float(t_yr_override), 0.15 / 365.0)
+        dte_val = max(0, int(dte)) if dte is not None else max(0, int(round(t_yr * 365.0)))
+    else:
+        dte_val = max(int(dte), 1) if dte is not None else 30
+        t_yr = dte_val / 365.0
     sqrt_t = math.sqrt(t_yr)
     fwd = float(forward_override) if (forward_override is not None and forward_override > 0) else (s_spot * math.exp(float(carry_rate) * t_yr))
 
