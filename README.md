@@ -260,7 +260,6 @@ overvix/
 ├── session_history.py              # Historical 1-min session fetcher, normalizer & disk cache
 ├── requirements.txt                # Python dependencies
 ├── run_app.bat                     # Windows Edge PWA launcher
-├── test_session_history.py         # Unit tests for historical session engine
 ├── README.md                       # Documentation
 │
 ├── data/
@@ -270,15 +269,13 @@ overvix/
 │   ├── user_config.json            # Persisted thresholds, VRP/blend, and Swing Div parameters
 │   └── sessions/                   # Cached 1-minute intraday session JSON files
 │
-├── static/
-│   ├── index.html                  # Dashboard markup, popovers, and cards
-│   ├── dashboard.js                # Plotly.js charts, WebSocket client, Radar UI, VoiceManager
-│   ├── styles.css                  # Custom styles and 530px chart containers
-│   ├── manifest.json               # PWA web app manifest
-│   ├── sw.js                       # PWA service worker
-│   └── favicon.* / favicon-*.png   # Application icons
-│
-└── scratch/                        # Local ad-hoc test/inspection scripts
+└── static/
+    ├── index.html                  # Dashboard markup, popovers, and cards
+    ├── dashboard.js                # Plotly.js charts, WebSocket client, Radar UI, VoiceManager
+    ├── styles.css                  # Custom styles and 530px chart containers
+    ├── manifest.json               # PWA web app manifest
+    ├── sw.js                       # PWA service worker
+    └── favicon.* / favicon-*.png   # Application icons
 ```
 
 ---
