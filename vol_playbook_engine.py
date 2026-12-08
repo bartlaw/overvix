@@ -536,7 +536,14 @@ def evaluate_vol_playbook(
     ]
     s3_score, s3_conf, s3_conds = _score_weighted(crit3)
     s3_status = _resolve_status(s3_score, False)
-    s3_warnings = ["Monetize or roll up into strength (spot-up/vol-down); exit 1x2 backspreads before expiry 'valley of death'."]
+    s3_warnings = [
+        "Vol-crush risk on 1x2 Call Backspreads: net long Vega bleeds on spot-up/vol-down bounces and stalls in the expiry 'valley of death' — prefer Risk Reversal, Call Spread, or Broken-Wing Call Fly unless targeting a violent gap.",
+        "Monetize or roll up into strength (spot-up/vol-down).",
+    ]
+    if stressed_tape or (fv_gap is not None and fv_gap >= 1.0) or kink_exhaust:
+        s3_warnings.append(
+            f"Active vol-crush headwind ({stress_val}): short-Vega / Vega-neutral structures benefit from IV compression while 1x2 backspreads lose Vega."
+        )
     if s3_score >= 45 and exh_trig:
         s3_summary = f"Fear exhaustion ({exh_val}) on stressed tape ({stress_val}) + put-skew asymmetry leaves OTM upside calls discounted for short-covering bounces."
     elif s3_score >= 45:
@@ -555,7 +562,12 @@ def evaluate_vol_playbook(
         "conditions": s3_conds,
         "vetoes": [],
         "warnings": s3_warnings,
-        "structures": ["5-14D 1x2 Call Ratio Backspread (credit / 0-cost)", "OTM Call Spread / Risk Reversal", "Broken-Wing Call Fly"],
+        "structures": [
+            "Bull Risk Reversal / Put-Spread-Financed Call",
+            "OTM Call Spread (Vertical)",
+            "Broken-Wing Call Fly",
+            "5-14D 1x2 Call Ratio Backspread (violent gap only)",
+        ],
         "summary": s3_summary,
     })
 
