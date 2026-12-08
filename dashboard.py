@@ -106,6 +106,23 @@ from vol_playbook_engine import (
     update_equal_delta_rotation,
     evaluate_vol_playbook,
 )
+from term_structure_engine import (
+    select_term_structure_expirations,
+    select_atm_strike,
+    select_bracketing_strikes,
+    interpolate_at_forward,
+    bs_implied_vol_call,
+    compute_term_structure_curve,
+    load_ts_history,
+    save_ts_snapshot,
+    get_prev_close_snapshot,
+)
+from macro_calendar_engine import (
+    get_events_in_range,
+    add_custom_event,
+    delete_custom_event,
+    load_custom_events,
+)
 
 # ==============================================================================
 # CONFIGURATION DEFAULTS
@@ -374,6 +391,22 @@ class DashboardState:
         self.swing_div_min_vix_pts: float = DEFAULT_SWING_MIN_VIX_PTS
         self.swing_div_max_spot_dist_pct: float = DEFAULT_SWING_MAX_SPOT_DIST_PCT
         self.eq_delta_rotation_ring: Dict[str, Any] = {}
+
+        # SPX Options Term Structure & Forward IV (FIV) Snapshot State
+        self.opt_ts_snapshot: Optional[Dict[str, Any]] = None
+        self.opt_ts_is_refreshing: bool = False
+        self.opt_ts_last_refresh_ts: float = 0.0
+        self.opt_ts_last_error: Optional[str] = None
+        self.opt_ts_version: int = 0
+        self.opt_ts_lock: Optional[asyncio.Lock] = None
+        try:
+            _ts_hist = load_ts_history()
+            if _ts_hist:
+                _latest_k = sorted(_ts_hist.keys())[-1]
+                if isinstance(_ts_hist.get(_latest_k), dict):
+                    self.opt_ts_snapshot = _ts_hist[_latest_k]
+        except Exception:
+            pass
 
         # Active WebSockets
         self.active_websockets: List[WebSocket] = []
@@ -863,6 +896,454 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
         print(f" [30D Surface] Auto-refined from live Greeks: {' | '.join(parts)}")
 
 
+def _extract_opt_quote_and_iv(
+    ticker,
+    spot: float,
+    strike: float,
+    t_cal: float,
+    fallback_iv_source: str = "modelGreeks",
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float], Optional[float], Optional[str]]:
+    """
+    Extract (atm_iv_pct, bid, ask, mid, delta, iv_source) from an IBKR option ticker.
+    Checks modelGreeks -> lastGreeks -> bid/askGreeks average -> Black-Scholes inversion from mid/last/close.
+    """
+    if ticker is None:
+        return None, None, None, None, None, None
+
+    def _valid_num(val) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            f = float(val)
+            return None if math.isnan(f) else f
+        except (TypeError, ValueError):
+            return None
+
+    bid = _valid_num(getattr(ticker, "bid", None))
+    ask = _valid_num(getattr(ticker, "ask", None))
+    bid = bid if (bid is not None and bid > 0) else None
+    ask = ask if (ask is not None and ask > 0) else None
+
+    mid = None
+    if bid is not None and ask is not None and ask >= bid:
+        mid = round((bid + ask) / 2.0, 2)
+    else:
+        mp = None
+        try:
+            mp = _valid_num(ticker.marketPrice())
+        except Exception:
+            mp = None
+        if mp is not None and mp > 0:
+            mid = round(mp, 2)
+        else:
+            last_p = _valid_num(getattr(ticker, "last", None))
+            close_p = _valid_num(getattr(ticker, "close", None))
+            if last_p is not None and last_p > 0:
+                mid = round(last_p, 2)
+            elif close_p is not None and close_p > 0:
+                mid = round(close_p, 2)
+
+    iv_pct = None
+    delta_val = None
+    iv_src = None
+
+    mg = getattr(ticker, "modelGreeks", None)
+    if mg is not None:
+        m_iv = _valid_num(getattr(mg, "impliedVol", None))
+        if m_iv is not None and 0.005 <= m_iv <= 3.0:
+            iv_pct = round(m_iv * 100.0, 2)
+            iv_src = fallback_iv_source
+        m_del = _valid_num(getattr(mg, "delta", None))
+        if m_del is not None and -1.0 <= m_del <= 1.0:
+            delta_val = round(m_del, 3)
+
+    if iv_pct is None:
+        lg = getattr(ticker, "lastGreeks", None)
+        if lg is not None:
+            l_iv = _valid_num(getattr(lg, "impliedVol", None))
+            if l_iv is not None and 0.005 <= l_iv <= 3.0:
+                iv_pct = round(l_iv * 100.0, 2)
+                iv_src = "lastGreeks"
+            if delta_val is None:
+                l_del = _valid_num(getattr(lg, "delta", None))
+                if l_del is not None and -1.0 <= l_del <= 1.0:
+                    delta_val = round(l_del, 3)
+
+    if iv_pct is None:
+        bg = getattr(ticker, "bidGreeks", None)
+        ag = getattr(ticker, "askGreeks", None)
+        b_iv = _valid_num(getattr(bg, "impliedVol", None)) if bg else None
+        a_iv = _valid_num(getattr(ag, "impliedVol", None)) if ag else None
+        valid_side_ivs = [v for v in (b_iv, a_iv) if v is not None and 0.005 <= v <= 3.0]
+        if valid_side_ivs:
+            iv_pct = round((sum(valid_side_ivs) / len(valid_side_ivs)) * 100.0, 2)
+            iv_src = "bidAskGreeks"
+
+    if iv_pct is None and mid is not None and mid > 0 and spot > 0 and t_cal > 0:
+        bs_iv = bs_implied_vol_call(mid, spot, strike, t_cal)
+        if bs_iv is not None and 1.0 <= bs_iv <= 200.0:
+            iv_pct = round(bs_iv, 2)
+            iv_src = "bs_mid"
+
+    return iv_pct, bid, ask, mid, delta_val, iv_src
+
+
+async def fetch_spx_option_term_structure(ib_client, max_dte: int = 150) -> Optional[Dict[str, Any]]:
+    """
+    Fetch a full SPX/SPXW ATM Option Term Structure & Forward Volatility (FIV) snapshot in controlled batches
+    (max 20 temporary lines per batch, always keeping total active IBKR lines safely under 100).
+    """
+    if state.opt_ts_lock is None:
+        state.opt_ts_lock = asyncio.Lock()
+
+    if state.opt_ts_lock.locked():
+        return state.opt_ts_snapshot
+
+    async with state.opt_ts_lock:
+        if not ib_client or not ib_client.isConnected() or not state.spx_contract or not state.spx_contract.conId:
+            state.opt_ts_last_error = "IBKR is offline or SPX contract is not qualified."
+            return state.opt_ts_snapshot
+
+        t_start = time.time()
+        state.opt_ts_is_refreshing = True
+        state.opt_ts_last_error = None
+        try:
+            chains = await ib_client.reqSecDefOptParamsAsync('SPX', '', 'IND', state.spx_contract.conId)
+            spxw_chain = next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPXW'), None)
+            spx_chain = next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPX'), None)
+            if not spxw_chain and not spx_chain and chains:
+                spx_chain = chains[0]
+
+            spxw_exps = list(spxw_chain.expirations) if spxw_chain and spxw_chain.expirations else []
+            spx_exps = list(spx_chain.expirations) if spx_chain and spx_chain.expirations else []
+            spxw_strikes = sorted({float(k) for k in ((spxw_chain.strikes if spxw_chain else []) or []) if k and float(k) > 0})
+            spx_strikes = sorted({float(k) for k in ((spx_chain.strikes if spx_chain else []) or []) if k and float(k) > 0})
+
+            now_et = datetime.now(ET_TZ)
+            win_cur = classify_market_window(now_et)
+            spot_ref, spot_src = get_current_price(state.spx_ticker, state.latest_spx_close or 7200.0)
+            if not win_cur.get("is_rth_window") or spot_src not in LIVE_TICK_SOURCES:
+                es_px, es_src = get_current_price(state.es_ticker, 0.0) if state.es_ticker else (0.0, "NONE")
+                if es_px and es_px > 0 and es_src in LIVE_TICK_SOURCES and state.es_spx_basis is not None:
+                    spot_ref = round(float(es_px) - float(state.es_spx_basis), 2)
+                    spot_src = "GTH_SYN_SPX"
+                else:
+                    for t_info in (state.spx_rr_tenors or {}).values():
+                        atm_t = t_info.get("atm_ticker")
+                        mg = getattr(atm_t, "modelGreeks", None) if atm_t else None
+                        und_p = getattr(mg, "undPrice", None) if mg else None
+                        if und_p and not math.isnan(und_p) and und_p > 1000.0:
+                            spot_ref = round(float(und_p), 2)
+                            spot_src = "OPT_UND_PRICE"
+                            break
+            if not spot_ref or spot_ref <= 0:
+                spot_ref = float(state.latest_spx_close or 7200.0)
+
+            exp_metas = select_term_structure_expirations(spxw_exps, spx_exps, now_et, max_dte=max_dte)
+            if not exp_metas:
+                state.opt_ts_last_error = "No listed SPX/SPXW expirations found within horizon."
+                return state.opt_ts_snapshot
+
+            # Protect existing live option subscriptions so we never cancel them
+            protected_con_ids = set()
+            reusable_by_key: Dict[Tuple[str, float, str], Any] = {}
+            for t_info in (state.spx_rr_tenors or {}).values():
+                for ck in ("put_contract", "atm_contract", "call_contract"):
+                    cid = getattr(t_info.get(ck), "conId", None)
+                    if cid:
+                        protected_con_ids.add(cid)
+                exp_r = str(t_info.get("exp") or "")
+                tc_r = str(t_info.get("trading_class") or "")
+                strikes_r = t_info.get("strikes") or (None, None, None)
+                atm_tick_r = t_info.get("atm_ticker")
+                if exp_r and tc_r and strikes_r[1] and atm_tick_r is not None:
+                    reusable_by_key[(exp_r, float(strikes_r[1]), tc_r)] = atm_tick_r
+
+            for c_obj in (state.spx_4m_rr_call_contract, state.spx_4m_rr_put_contract):
+                cid = getattr(c_obj, "conId", None)
+                if cid:
+                    protected_con_ids.add(cid)
+
+            # Plan primary forward-bracketing strike pairs (k_lo <= fwd <= k_hi) for linear ATM IV interpolation
+            spx_exps_set = set(str(x).strip()[:8] for x in spx_exps)
+            expiry_plans: List[Dict[str, Any]] = []
+            primary_leg_keys: Dict[Tuple[str, float, str], float] = {}  # key -> t_cal
+
+            for em in exp_metas:
+                tc_e = em["trading_class"]
+                strikes_e = spxw_strikes if (tc_e == "SPXW" and spxw_strikes) else (spx_strikes or spxw_strikes)
+                step_e = 5.0 if tc_e == "SPXW" else 25.0
+                fwd, k_lo, k_hi = select_bracketing_strikes(spot_ref, em["t_cal"], strikes_e, step=step_e)
+                expiry_plans.append({
+                    "em": em,
+                    "fwd": fwd,
+                    "tc": tc_e,
+                    "step": step_e,
+                    "strikes_pool": strikes_e,
+                    "primary_pair": (k_lo, k_hi),
+                    "fallback_pairs": [],
+                })
+                for k_leg in ({k_lo, k_hi}):
+                    lkey = (em["exp"], float(k_leg), tc_e)
+                    if lkey not in reusable_by_key:
+                        primary_leg_keys[lkey] = em["t_cal"]
+
+            qualified_map: Dict[Tuple[str, float, str], Any] = {}
+
+            async def _qualify_leg_keys(keys_iterable: Iterable[Tuple[str, float, str]]) -> None:
+                req_objs = [
+                    Option('SPX', e_s, float(k_s), 'C', 'SMART', currency='USD', tradingClass=tc_s)
+                    for (e_s, k_s, tc_s) in keys_iterable
+                    if (e_s, float(k_s), tc_s) not in qualified_map and (e_s, float(k_s), tc_s) not in reusable_by_key
+                ]
+                for q_start in range(0, len(req_objs), 25):
+                    if not ib_client.isConnected():
+                        break
+                    chunk = req_objs[q_start:q_start + 25]
+                    try:
+                        q_res = await asyncio.wait_for(ib_client.qualifyContractsAsync(*chunk), timeout=8.0)
+                    except Exception as qe:
+                        print(f" [SPX Term Structure] Qualify batch warning: {qe}")
+                        q_res = []
+                    for qc in (q_res or []):
+                        if qc and getattr(qc, "conId", None):
+                            exp_q = str(getattr(qc, "lastTradeDateOrContractMonth", "") or "")[:8]
+                            str_q = float(getattr(qc, "strike", 0) or 0)
+                            tc_q = str(getattr(qc, "tradingClass", "") or "")
+                            qualified_map[(exp_q, str_q, tc_q)] = qc
+
+            # Batch-qualify primary legs, then enqueue 25-pt / SPX AM fallback brackets for any 5-pt-only misses
+            await _qualify_leg_keys(primary_leg_keys.keys())
+
+            fallback_leg_keys: Dict[Tuple[str, float, str], float] = {}
+            for plan in expiry_plans:
+                em = plan["em"]
+                tc_e = plan["tc"]
+                k_lo, k_hi = plan["primary_pair"]
+                has_lo = (em["exp"], k_lo, tc_e) in qualified_map or (em["exp"], k_lo, tc_e) in reusable_by_key
+                has_hi = (em["exp"], k_hi, tc_e) in qualified_map or (em["exp"], k_hi, tc_e) in reusable_by_key
+                if has_lo and has_hi:
+                    continue
+
+                # Compute 25-pt bracketing pair for expiries that lack 5-pt strikes (e.g. >30D SPXW)
+                _, k25_lo, k25_hi = select_bracketing_strikes(spot_ref, em["t_cal"], plan["strikes_pool"], step=25.0)
+                if tc_e == "SPXW":
+                    plan["fallback_pairs"].append(("SPXW", "PM", k25_lo, k25_hi))
+                    for k_leg in ({k25_lo, k25_hi}):
+                        fk = (em["exp"], float(k_leg), "SPXW")
+                        if fk not in qualified_map and fk not in reusable_by_key:
+                            fallback_leg_keys[fk] = em["t_cal"]
+                if tc_e == "SPXW" and em["exp"] in spx_exps_set:
+                    plan["fallback_pairs"].append(("SPX", "AM", k25_lo, k25_hi))
+                    for k_leg in ({k25_lo, k25_hi}):
+                        fk = (em["exp"], float(k_leg), "SPX")
+                        if fk not in qualified_map and fk not in reusable_by_key:
+                            fallback_leg_keys[fk] = em["t_cal"]
+
+            if fallback_leg_keys:
+                await _qualify_leg_keys(fallback_leg_keys.keys())
+
+            # Map each qualified leg back to its expiry t_cal for BS fallback if needed
+            all_leg_tcal: Dict[Tuple[str, float, str], float] = {**primary_leg_keys, **fallback_leg_keys}
+            leg_quotes: Dict[Tuple[str, float, str], Dict[str, Any]] = {}
+
+            # Seed reused active option legs (0 extra IBKR market data lines)
+            for lkey, t_obj in reusable_by_key.items():
+                t_cal_leg = all_leg_tcal.get(lkey)
+                if t_cal_leg is None:
+                    matching_em = next((pl["em"] for pl in expiry_plans if pl["em"]["exp"] == lkey[0]), None)
+                    t_cal_leg = matching_em["t_cal"] if matching_em else 0.1
+                iv_p, bid_p, ask_p, mid_p, del_p, src_p = _extract_opt_quote_and_iv(
+                    t_obj, spot_ref, lkey[1], t_cal_leg, fallback_iv_source="reused_stream"
+                )
+                if iv_p is not None:
+                    leg_quotes[lkey] = {
+                        "iv": iv_p, "bid": bid_p, "ask": ask_p, "mid": mid_p, "delta": del_p, "src": src_p or "reused_stream"
+                    }
+
+            # Stream unique qualified legs actually referenced by plans in batches of 20 (under 100-line IBKR cap)
+            needed_keys = set()
+            for plan in expiry_plans:
+                em = plan["em"]
+                k_lo, k_hi = plan["primary_pair"]
+                cand_pairs = [(plan["tc"], em["settlement"], k_lo, k_hi)] + plan["fallback_pairs"]
+                for tc_c, _, klo_c, khi_c in cand_pairs:
+                    kl = (em["exp"], klo_c, tc_c)
+                    kh = (em["exp"], khi_c, tc_c)
+                    has_l = kl in qualified_map or kl in leg_quotes
+                    has_h = kh in qualified_map or kh in leg_quotes
+                    if has_l and has_h:
+                        if kl in qualified_map and kl not in leg_quotes:
+                            needed_keys.add(kl)
+                        if kh in qualified_map and kh not in leg_quotes:
+                            needed_keys.add(kh)
+                        break
+                    elif has_l or has_h:
+                        if kl in qualified_map and kl not in leg_quotes:
+                            needed_keys.add(kl)
+                        if kh in qualified_map and kh not in leg_quotes:
+                            needed_keys.add(kh)
+
+            stream_items = [(lk, qualified_map[lk], all_leg_tcal.get(lk, 0.1)) for lk in sorted(needed_keys)]
+            for b_start in range(0, len(stream_items), 15):
+                if not ib_client.isConnected():
+                    break
+                batch = stream_items[b_start:b_start + 15]
+                batch_tickers: List[Tuple[Tuple[str, float, str], Any, float, Any]] = []
+                try:
+                    for lk, q_c, t_cal_leg in batch:
+                        t_obj = ib_client.reqMktData(q_c, '', False, False)
+                        batch_tickers.append((lk, q_c, t_cal_leg, t_obj))
+
+                    # Wait up to 5.0s for modelGreeks.impliedVol across the batch
+                    for _ in range(20):
+                        await asyncio.sleep(0.25)
+                        ready_mg_cnt = 0
+                        for _, _, _, t_obj in batch_tickers:
+                            mg = getattr(t_obj, "modelGreeks", None)
+                            if mg and getattr(mg, "impliedVol", None) and not math.isnan(mg.impliedVol) and mg.impliedVol > 0:
+                                ready_mg_cnt += 1
+                        if ready_mg_cnt == len(batch_tickers):
+                            break
+
+                    for lk, _, t_cal_leg, t_obj in batch_tickers:
+                        iv_p, bid_p, ask_p, mid_p, del_p, src_p = _extract_opt_quote_and_iv(
+                            t_obj, spot_ref, lk[1], t_cal_leg, fallback_iv_source="modelGreeks"
+                        )
+                        if iv_p is not None:
+                            leg_quotes[lk] = {
+                                "iv": iv_p, "bid": bid_p, "ask": ask_p, "mid": mid_p, "delta": del_p, "src": src_p or "modelGreeks"
+                            }
+                finally:
+                    for _, q_c, _, _ in batch_tickers:
+                        cid = getattr(q_c, "conId", None)
+                        if cid and cid not in protected_con_ids:
+                            try:
+                                ib_client.cancelMktData(q_c)
+                            except Exception:
+                                pass
+
+            # Interpolate exact forward ATM IV per expiration from bracketing strikes
+            raw_results: List[Dict[str, Any]] = []
+            for plan in expiry_plans:
+                em = plan["em"]
+                fwd = plan["fwd"]
+                k_lo, k_hi = plan["primary_pair"]
+                cand_pairs = [(plan["tc"], em["settlement"], k_lo, k_hi)] + plan["fallback_pairs"]
+
+                chosen = None
+                # Pass 1: look for a pair with both bracketing quotes available
+                for tc_c, sett_c, klo_c, khi_c in cand_pairs:
+                    q_lo = leg_quotes.get((em["exp"], klo_c, tc_c))
+                    q_hi = leg_quotes.get((em["exp"], khi_c, tc_c))
+                    if q_lo and q_hi:
+                        chosen = (tc_c, sett_c, klo_c, khi_c, q_lo, q_hi)
+                        break
+                # Pass 2: single-leg fallback if only one side quoted
+                if chosen is None:
+                    for tc_c, sett_c, klo_c, khi_c in cand_pairs:
+                        q_lo = leg_quotes.get((em["exp"], klo_c, tc_c))
+                        q_hi = leg_quotes.get((em["exp"], khi_c, tc_c))
+                        if q_lo or q_hi:
+                            chosen = (tc_c, sett_c, klo_c, khi_c, q_lo, q_hi)
+                            break
+                if chosen is None:
+                    continue
+
+                tc_eff, sett_eff, klo_eff, khi_eff, q_lo, q_hi = chosen
+                # Never mix IBKR modelGreeks with synthetic bs_mid fallback in the same bracket pair
+                if q_lo and q_hi and (q_lo.get("src") == "bs_mid") != (q_hi.get("src") == "bs_mid"):
+                    if q_lo.get("src") == "bs_mid":
+                        q_lo = None
+                    else:
+                        q_hi = None
+                iv_lo = q_lo["iv"] if q_lo else None
+                iv_hi = q_hi["iv"] if q_hi else None
+                atm_iv_interp = interpolate_at_forward(fwd, klo_eff, iv_lo, khi_eff, iv_hi)
+                if atm_iv_interp is None:
+                    continue
+
+                del_interp = interpolate_at_forward(
+                    fwd, klo_eff, q_lo["delta"] if q_lo else None, khi_eff, q_hi["delta"] if q_hi else None
+                )
+                mid_interp = interpolate_at_forward(
+                    fwd, klo_eff, q_lo["mid"] if q_lo else None, khi_eff, q_hi["mid"] if q_hi else None
+                )
+                nearest_q = (
+                    q_lo if (q_lo and (not q_hi or abs(fwd - klo_eff) <= abs(khi_eff - fwd)))
+                    else q_hi
+                )
+                both_valid = bool(q_lo and q_hi and khi_eff > klo_eff)
+                if both_valid:
+                    atm_k_display = round(fwd, 1)
+                    bracket_out = [klo_eff, khi_eff]
+                else:
+                    atm_k_display = klo_eff if (q_lo and (not q_hi or klo_eff == khi_eff)) else khi_eff
+                    bracket_out = None
+
+                raw_results.append({
+                    **em,
+                    "trading_class": tc_eff,
+                    "settlement": sett_eff,
+                    "forward_price": round(fwd, 2),
+                    "atm_strike": atm_k_display,
+                    "bracket_strikes": bracket_out,
+                    "atm_iv": round(atm_iv_interp, 2),
+                    "bid": nearest_q["bid"] if nearest_q else None,
+                    "ask": nearest_q["ask"] if nearest_q else None,
+                    "mid": round(mid_interp, 2) if mid_interp is not None else None,
+                    "delta": round(del_interp, 3) if del_interp is not None else None,
+                    "iv_source": nearest_q["src"] if nearest_q else "modelGreeks",
+                })
+
+            if not raw_results:
+                state.opt_ts_last_error = "IBKR returned no valid ATM IVs/quotes across SPX expiries (market may be offline)."
+                return state.opt_ts_snapshot
+
+            min_d = now_et.date()
+            max_d = datetime.strptime(max(r["exp"] for r in raw_results), "%Y%m%d").date()
+            _, events_by_date = get_events_in_range(min_d, max_d, include_opex=True)
+
+            curve_data = compute_term_structure_curve(raw_results, spot_ref, now_et, events_by_date=events_by_date)
+            sess_date = state.active_session_date or now_et.strftime("%Y-%m-%d")
+
+            snapshot = {
+                "as_of_et": now_et.strftime("%H:%M ET"),
+                "as_of_label": f"Today {now_et.strftime('%I:%M %p').lstrip('0')} ET",
+                "as_of_iso": now_et.isoformat(),
+                "session_date": sess_date,
+                "spot": round(float(spot_ref), 2),
+                "spot_source": spot_src,
+                "max_dte": max_dte,
+                "is_live_rth": bool(win_cur.get("is_rth_window")),
+                "total_candidate_expiries": len(exp_metas),
+                **curve_data,
+            }
+            state.opt_ts_snapshot = snapshot
+            state.opt_ts_last_refresh_ts = time.time()
+            state.opt_ts_version += 1
+            try:
+                save_ts_snapshot(sess_date, snapshot)
+            except Exception as se:
+                print(f" [SPX Term Structure] Snapshot save warning: {se}")
+
+            elapsed = time.time() - t_start
+            pts = curve_data.get("points") or []
+            pk = (curve_data.get("summary") or {}).get("peak_fiv_cal") or {}
+            pk_str = f"Peak FIV {pk.get('fiv', '--')}% on {pk.get('iso_date', '--')}" if pk else "Peak FIV --"
+            print(
+                f" [SPX Term Structure] Loaded {len(pts)}/{len(exp_metas)} expiries "
+                f"(DTE {pts[0]['dte_days']}..{pts[-1]['dte_days']}d) in {elapsed:.1f}s | {pk_str}"
+            )
+            return snapshot
+        except Exception as e:
+            state.opt_ts_last_error = str(e)
+            print(f" [SPX Term Structure] Fetch warning: {e}")
+            return state.opt_ts_snapshot
+        finally:
+            state.opt_ts_is_refreshing = False
+
+
 async def resolve_and_subscribe_rr_contracts(ib_client):
     """
     Resolve and subscribe to SPX Constant-30D 25Δ Smile (2 bracketing expirations x 3 legs: Put, ATM, Call)
@@ -1203,6 +1684,9 @@ async def connect_and_init_ibkr(host: str, port: int, client_id: int):
 
     # 5. Resolve & Subscribe to Standard Monthly VIX Futures Contracts (M1 .. M8)
     await resolve_and_subscribe_vix_futures(state.ib)
+
+    # 6. Initial SPX Options Term Structure & Forward IV Snapshot (non-blocking background task)
+    asyncio.create_task(fetch_spx_option_term_structure(state.ib))
 
     for _ in range(8):
         await asyncio.sleep(0.2)
@@ -4681,6 +5165,7 @@ def compute_live_payload() -> Dict[str, Any]:
         "datetime": curr_dt_str,
         "session_date": state.active_session_date,
         "hist_version": state.hist_version,
+        "opt_ts_version": state.opt_ts_version,
         "mode": mode_tag,
         "is_rth_active": is_live_rth,
         "session_status": session_status,
@@ -5008,6 +5493,16 @@ async def broadcast_loop():
                         await refresh_gth_intraday()
                     except Exception as e:
                         print(f"[GTH Sync Error] {e}")
+
+                # Periodic SPX Options Term Structure & FIV snapshot refresh every 30 min across weekday GTH + pre-open + RTH
+                if (
+                    is_weekday
+                    and (win_loop["is_rth_window"] or win_loop["is_vix_gth_window"] or (dtime(9, 15) <= now_et.time() < dtime(9, 30)))
+                    and state.active_websockets
+                    and not state.opt_ts_is_refreshing
+                    and (now - state.opt_ts_last_refresh_ts >= 1800.0)
+                ):
+                    asyncio.create_task(fetch_spx_option_term_structure(state.ib))
 
             if not state.active_websockets:
                 continue
@@ -5778,6 +6273,127 @@ async def post_recalibrate_25d_skew(req: Recalibrate25dRequest):
     except Exception as ex:
         import traceback
         traceback.print_exc()
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+class MacroEventCreateRequest(BaseModel):
+    date: str
+    label: str
+    short: str = ""
+    tier: int = 1
+    category: str = "custom"
+
+
+def _build_opt_ts_api_response(include_opex: bool = True) -> Dict[str, Any]:
+    """Build enriched /api/term-structure/options response with live-merged macro & custom events."""
+    now_et = datetime.now(ET_TZ)
+    snap = state.opt_ts_snapshot
+    start_d = now_et.date() - timedelta(days=2)
+    end_d = now_et.date() + timedelta(days=155)
+
+    enriched_snap = None
+    if isinstance(snap, dict) and snap.get("points"):
+        pts = snap["points"]
+        try:
+            first_d = datetime.strptime(pts[0]["iso_date"], "%Y-%m-%d").date() - timedelta(days=1)
+            last_d = datetime.strptime(pts[-1]["iso_date"], "%Y-%m-%d").date() + timedelta(days=5)
+            start_d = min(start_d, first_d)
+            end_d = max(end_d, last_d)
+        except Exception:
+            pass
+
+        events_list, events_by_date = get_events_in_range(start_d, end_d, include_opex=include_opex)
+        # Re-map interval_events on copy so newly added/deleted custom events appear immediately
+        rebuilt_curve = compute_term_structure_curve(
+            pts,
+            float(snap.get("spot") or state.latest_spx_close or 7200.0),
+            now_et,
+            events_by_date=events_by_date,
+        )
+        enriched_snap = {**snap, **rebuilt_curve}
+    else:
+        events_list, _ = get_events_in_range(start_d, end_d, include_opex=include_opex)
+
+    cur_sess = (snap.get("session_date") if isinstance(snap, dict) else None) or state.active_session_date or now_et.strftime("%Y-%m-%d")
+    prev_close = get_prev_close_snapshot(cur_sess)
+
+    return _sanitize_json_floats({
+        "status": "ok",
+        "snapshot": enriched_snap,
+        "prev_close": prev_close,
+        "events": events_list,
+        "custom_events": load_custom_events(),
+        "is_refreshing": state.opt_ts_is_refreshing,
+        "opt_ts_version": state.opt_ts_version,
+        "last_error": state.opt_ts_last_error,
+    })
+
+
+@app.get("/api/term-structure/options")
+async def get_option_term_structure(include_opex: bool = True):
+    try:
+        return _build_opt_ts_api_response(include_opex=include_opex)
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.post("/api/term-structure/options/refresh")
+async def post_refresh_option_term_structure(max_dte: int = 150, include_opex: bool = True):
+    try:
+        clamped_dte = max(30, min(210, int(max_dte)))
+        await fetch_spx_option_term_structure(state.ib, max_dte=clamped_dte)
+        return _build_opt_ts_api_response(include_opex=include_opex)
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.get("/api/macro-events")
+async def get_macro_events(days: int = 155, include_opex: bool = True):
+    try:
+        today_d = datetime.now(ET_TZ).date()
+        events_list, _ = get_events_in_range(
+            today_d - timedelta(days=2),
+            today_d + timedelta(days=max(30, min(365, int(days)))),
+            include_opex=include_opex,
+        )
+        return _sanitize_json_floats({
+            "status": "ok",
+            "events": events_list,
+            "custom_events": load_custom_events(),
+        })
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.post("/api/macro-events")
+async def post_add_macro_event(req: MacroEventCreateRequest):
+    try:
+        created = add_custom_event(
+            date_str=req.date,
+            label=req.label,
+            short=req.short,
+            tier=req.tier,
+            category=req.category,
+        )
+        resp = _build_opt_ts_api_response(include_opex=True)
+        resp["created"] = created
+        return _sanitize_json_floats(resp)
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"status": "error", "detail": str(ve)})
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.delete("/api/macro-events/{event_id}")
+async def delete_macro_event(event_id: str):
+    try:
+        deleted = delete_custom_event(event_id)
+        if not deleted:
+            return JSONResponse(status_code=404, content={"status": "error", "detail": f"Event '{event_id}' not found."})
+        resp = _build_opt_ts_api_response(include_opex=True)
+        resp["deleted_id"] = event_id
+        return _sanitize_json_floats(resp)
+    except Exception as ex:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
 
 

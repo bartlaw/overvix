@@ -93,12 +93,16 @@ body {
 #fair-vix-chart .nsewdrag,
 #term-structure-chart,
 #term-structure-chart .drag,
-#term-structure-chart .nsewdrag {
+#term-structure-chart .nsewdrag,
+#opt-term-structure-chart,
+#opt-term-structure-chart .drag,
+#opt-term-structure-chart .nsewdrag {
   cursor: crosshair !important;
 }
 #correlation-chart .plot-container,
 #fair-vix-chart .plot-container,
-#term-structure-chart .plot-container {
+#term-structure-chart .plot-container,
+#opt-term-structure-chart .plot-container {
   position: relative;
   z-index: 1;
 }
@@ -190,6 +194,10 @@ body {
   flex: 1 1 auto !important;
   min-height: 0 !important;
   height: 100% !important;
+}
+#card-panel-opt-ts.chart-card-fullscreen #opt-term-structure-chart {
+  min-height: 0 !important;
+  height: calc(100vh - 145px) !important;
 }
 
 /* Deterministic Top KPI Card Grid Columns (independent of Tailwind CDN dynamic class injection) */

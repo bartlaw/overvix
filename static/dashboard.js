@@ -26,6 +26,15 @@ let cachedSwingDivSpx = null;
 let cachedSwingDivNdx = null;
 let currentSdConfig = { min_days: 5, max_days: 30, min_vix_pts: 0.40, max_spot_dist_pct: 2.5 };
 
+// SPX Options Term Structure & Forward IV (FIV) Chart State
+let optTsData = null;
+let optTsBasis = 'trading'; // 'calendar' | 'trading'
+let optTsShowPrev = false;
+let optTsShowCallouts = true;
+let optTsShowOpex = true;
+let optTsPollTimer = null;
+let cachedOptTsVersion = null;
+
 // Historical Mode State
 let currentViewMode = 'live'; // 'live' | 'historical'
 let selectedHistoricalDate = null;
@@ -8849,6 +8858,18 @@ function updateUI(data) {
       const gthOpened = Boolean(cachedGthStatus && cachedGthStatus !== 'GTH_ACTIVE' && incomingGthStatus === 'GTH_ACTIVE');
       const histUpdated = (cachedHistVersion !== undefined && incomingHistVer !== undefined && incomingHistVer > cachedHistVersion);
 
+      // Auto-sync Row 4 SPX Options Term Structure whenever backend 5-min snapshot bumps opt_ts_version
+      const incomingOptTsVer = data.opt_ts_version;
+      if (typeof incomingOptTsVer === 'number') {
+        if (cachedOptTsVersion !== null && incomingOptTsVer > cachedOptTsVersion) {
+          cachedOptTsVersion = incomingOptTsVer;
+          console.log(`[Auto-Sync] Updating SPX Options Term Structure (v${incomingOptTsVer})`);
+          loadOptTermStructure(false);
+        } else if (cachedOptTsVersion === null) {
+          cachedOptTsVersion = incomingOptTsVer;
+        }
+      }
+
       if (sessionRolled || rthOpened || gthRolled || gthOpened || histUpdated) {
         console.log(`[Auto-Sync] Triggering dashboard refresh: sessionRolled=${sessionRolled}, rthOpened=${rthOpened}, gthRolled=${gthRolled}, gthOpened=${gthOpened}, histUpdated=${histUpdated}`);
         cachedActiveSessionDate = incomingDate;
@@ -11941,6 +11962,697 @@ function setupChartFullscreenButtons() {
   });
 }
 
+// ==============================================================================
+// SPX OPTIONS TERM STRUCTURE & FORWARD IMPLIED VOLATILITY (FIV) CHART
+// ==============================================================================
+function _addIsoDays(isoDateStr, days) {
+  const parts = String(isoDateStr || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return isoDateStr;
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + days));
+  return d.toISOString().slice(0, 10);
+}
+
+function renderCustomMacroEventsList(customEvents) {
+  const listEl = document.getElementById('optts-custom-events-list');
+  if (!listEl) return;
+  const items = Array.isArray(customEvents) ? customEvents : [];
+  if (!items.length) {
+    listEl.innerHTML = '<div class="text-slate-500 italic">No custom events added.</div>';
+    return;
+  }
+  listEl.innerHTML = '';
+  items.forEach((ev) => {
+    const row = document.createElement('div');
+    row.className = 'flex items-center justify-between gap-2 bg-slate-950/70 border border-slate-800/80 rounded px-2 py-1';
+    const info = document.createElement('div');
+    info.className = 'min-w-0 truncate';
+    const shortSpan = document.createElement('span');
+    shortSpan.className = 'font-mono font-bold text-amber-300 mr-1';
+    shortSpan.textContent = ev.short || ev.label;
+    const dateSpan = document.createElement('span');
+    dateSpan.className = 'font-mono text-slate-400 mr-1.5';
+    dateSpan.textContent = ev.date;
+    const lblSpan = document.createElement('span');
+    lblSpan.className = 'text-slate-300';
+    lblSpan.textContent = ev.label;
+    info.appendChild(shortSpan);
+    info.appendChild(dateSpan);
+    info.appendChild(lblSpan);
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'text-slate-400 hover:text-rose-400 font-bold px-1 cursor-pointer flex-shrink-0';
+    delBtn.textContent = '✕';
+    delBtn.title = 'Delete event';
+    delBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        const resp = await fetch(`/api/macro-events/${encodeURIComponent(ev.id)}`, { method: 'DELETE' });
+        if (resp.ok) {
+          optTsData = await resp.json();
+          renderCustomMacroEventsList(optTsData.custom_events);
+          updateOptTermStructureHUD();
+          renderOptTermStructureChart();
+        }
+      } catch (err) {
+        console.warn('[SPX Term Structure] Delete event failed:', err);
+      }
+    });
+
+    row.appendChild(info);
+    row.appendChild(delBtn);
+    listEl.appendChild(row);
+  });
+}
+
+function updateOptTermStructureHUD() {
+  const snap = optTsData && optTsData.snapshot;
+  const asofEl = document.getElementById('opt-ts-asof-pill');
+  const basisEl = document.getElementById('opt-ts-basis-pill');
+  const spotEl = document.getElementById('optts-hud-spot');
+  const countEl = document.getElementById('optts-hud-count');
+  const frontEl = document.getElementById('optts-hud-front');
+  const d30El = document.getElementById('optts-hud-30d');
+  const d90El = document.getElementById('optts-hud-90d');
+  const slopeEl = document.getElementById('optts-hud-slope');
+  const peakEl = document.getElementById('optts-hud-peak');
+
+  if (basisEl) {
+    basisEl.textContent = (optTsBasis === 'trading') ? 'Trading-Day (252d)' : 'Calendar Time (365d)';
+  }
+
+  if (!snap || !Array.isArray(snap.points) || !snap.points.length) {
+    if (asofEl) {
+      asofEl.textContent = (optTsData && optTsData.is_refreshing)
+        ? 'Fetching IBKR Chain...'
+        : ((optTsData && optTsData.last_error) ? 'Snapshot Unavailable' : 'Awaiting Snapshot');
+    }
+    if (peakEl && optTsData && optTsData.last_error) {
+      peakEl.textContent = optTsData.last_error;
+      peakEl.className = 'text-amber-400';
+    }
+    return;
+  }
+
+  const sum = snap.summary || {};
+  const isTrd = (optTsBasis === 'trading');
+  const frontVal = isTrd ? (sum.front_iv_trd ?? sum.front_iv) : sum.front_iv;
+  const d30Val = isTrd ? (sum.iv_30d_trd ?? sum.iv_30d) : sum.iv_30d;
+  const d90Val = isTrd ? (sum.iv_90d_trd ?? sum.iv_90d) : sum.iv_90d;
+  const slopeVal = isTrd ? (sum.slope_front_90d_trd ?? sum.slope_front_90d) : sum.slope_front_90d;
+
+  if (asofEl) {
+    asofEl.textContent = snap.as_of_label || snap.as_of_et || snap.session_date || 'Live Snapshot';
+  }
+  if (spotEl) {
+    if (typeof snap.spot === 'number') {
+      const srcTag = (snap.spot_source === 'GTH_SYN_SPX')
+        ? ' (GTH)'
+        : ((snap.spot_source === 'OPT_UND_PRICE') ? ' (Fwd)' : '');
+      spotEl.textContent = `${snap.spot.toFixed(2)}${srcTag}`;
+      spotEl.title = `Anchor spot source: ${snap.spot_source || 'SPX'}`;
+    } else {
+      spotEl.textContent = '----.--';
+      spotEl.title = '';
+    }
+  }
+  if (countEl) countEl.textContent = (sum.expiry_count != null) ? `${sum.expiry_count}` : `${snap.points.length}`;
+  if (frontEl) frontEl.textContent = (typeof frontVal === 'number') ? `${frontVal.toFixed(2)}%` : '--.--%';
+  if (d30El) d30El.textContent = (typeof d30Val === 'number') ? `${d30Val.toFixed(2)}%` : '--.--%';
+  if (d90El) d90El.textContent = (typeof d90Val === 'number') ? `${d90Val.toFixed(2)}%` : '--.--%';
+  if (slopeEl) {
+    if (typeof slopeVal === 'number') {
+      const sVal = slopeVal;
+      slopeEl.textContent = `${sVal >= 0 ? '+' : ''}${sVal.toFixed(2)} pts`;
+      slopeEl.className = sVal < 0 ? 'text-rose-400 font-bold' : 'text-emerald-400 font-bold';
+    } else {
+      slopeEl.textContent = '-.-- pts';
+      slopeEl.className = 'text-slate-200';
+    }
+  }
+
+  if (peakEl) {
+    const pk = (optTsBasis === 'trading') ? (sum.peak_fiv_trd || sum.peak_fiv_cal) : sum.peak_fiv_cal;
+    if (pk && typeof pk.fiv === 'number') {
+      const evNames = (pk.events || []).filter(Boolean).slice(0, 2).join(', ');
+      const mvStr = (typeof pk.fwd_move_pct === 'number' && typeof pk.fwd_move_pts === 'number')
+        ? ` (±${pk.fwd_move_pct.toFixed(2)}% / ±${pk.fwd_move_pts.toFixed(0)} pts)`
+        : '';
+      const evSuffix = evNames ? ` [${evNames}]` : '';
+      peakEl.textContent = `${pk.iso_date}: ${pk.fiv.toFixed(2)}%${mvStr}${evSuffix}`;
+      peakEl.className = 'text-amber-300 font-bold';
+    } else {
+      peakEl.textContent = '--';
+      peakEl.className = 'text-slate-400';
+    }
+  }
+}
+
+function renderOptTermStructureChart() {
+  const chartEl = document.getElementById('opt-term-structure-chart');
+  if (!chartEl || typeof Plotly === 'undefined') return;
+
+  const snap = optTsData && optTsData.snapshot;
+  const prevSnap = optTsData && optTsData.prev_close;
+  const allEvents = Array.isArray(optTsData && optTsData.events) ? optTsData.events : [];
+
+  if (!snap || !Array.isArray(snap.points) || !snap.points.length) {
+    const msg = (optTsData && optTsData.is_refreshing)
+      ? 'Fetching SPX / SPXW Option Term Structure across listed expirations...'
+      : ((optTsData && optTsData.last_error) || 'No SPX option term structure snapshot available yet. Click Refresh.');
+    Plotly.newPlot(chartEl, [], {
+      paper_bgcolor: 'rgba(0,0,0,0)',
+      plot_bgcolor: 'rgba(11, 18, 32, 0.45)',
+      annotations: [{
+        xref: 'paper', yref: 'paper', x: 0.5, y: 0.5,
+        text: msg, showarrow: false,
+        font: { color: '#94a3b8', size: 13 }
+      }],
+      xaxis: { visible: false },
+      yaxis: { visible: false },
+      margin: { t: 20, b: 20, l: 20, r: 20 },
+    }, { responsive: true, displayModeBar: false });
+    return;
+  }
+
+  const points = snap.points;
+  const isTrd = (optTsBasis === 'trading');
+  const atmKey = isTrd ? 'atm_iv_trd' : 'atm_iv';
+  const fivKey = isTrd ? 'fiv_trd' : 'fiv_cal';
+  const basisTitle = isTrd ? 'Trading-Day FIV' : 'FIV';
+  const atmTitle = isTrd ? 'ATM IV (252d)' : 'ATM IV';
+
+  // Map previous close points by iso_date for delta comparison + optional dashed overlay
+  const prevByDate = new Map();
+  if (prevSnap && Array.isArray(prevSnap.points)) {
+    prevSnap.points.forEach((p) => {
+      if (p && p.iso_date) prevByDate.set(p.iso_date, p);
+    });
+  }
+
+  const xDates = [];
+  const yAtm = [];
+  const yFiv = [];
+  const atmHoverCustom = [];
+  const fivHoverCustom = [];
+
+  points.forEach((p) => {
+    const atmVal = (typeof p[atmKey] === 'number') ? p[atmKey] : p.atm_iv;
+    const prevP = prevByDate.get(p.iso_date);
+    const prevAtmVal = prevP ? ((typeof prevP[atmKey] === 'number') ? prevP[atmKey] : prevP.atm_iv) : null;
+    const atmDelta = (typeof prevAtmVal === 'number')
+      ? `${(atmVal - prevAtmVal) >= 0 ? '+' : ''}${(atmVal - prevAtmVal).toFixed(2)} vs Prev`
+      : '—';
+    const quoteStr = (typeof p.mid === 'number')
+      ? `$${p.mid.toFixed(2)}${(p.bid != null && p.ask != null) ? ` ($${p.bid.toFixed(1)}–$${p.ask.toFixed(1)})` : ''}`
+      : '—';
+    const totMvStr = (typeof p.total_move_pct === 'number')
+      ? `±${p.total_move_pct.toFixed(2)}%${p.total_move_pts != null ? ` (±${p.total_move_pts.toFixed(0)} pts)` : ''}`
+      : '—';
+    const fwdMvStr = (typeof p.fwd_move_pct === 'number')
+      ? `±${p.fwd_move_pct.toFixed(2)}%${p.fwd_move_pts != null ? ` (±${p.fwd_move_pts.toFixed(0)} pts)` : ''}`
+      : '—';
+    const fivVal = (typeof p[fivKey] === 'number') ? p[fivKey] : null;
+    const fivStr = (fivVal != null) ? `${fivVal.toFixed(2)}%` : '—';
+    const filteredIntervalEvs = (p.interval_events || []).filter((ev) => optTsShowOpex || ev.category !== 'opex');
+    const evStr = filteredIntervalEvs.length
+      ? filteredIntervalEvs.map((ev) => ev.label || ev.short).join(' · ')
+      : 'None in interval';
+
+    const strikeLabel = (Array.isArray(p.bracket_strikes) && p.bracket_strikes.length === 2 && typeof p.forward_price === 'number')
+      ? `Fwd ${p.forward_price.toFixed(1)} (${Math.round(p.bracket_strikes[0])}/${Math.round(p.bracket_strikes[1])}C)`
+      : `${Math.round(p.atm_strike)}C`;
+
+    const rowTuple = [
+      p.dte_days,
+      `${p.settlement || 'PM'} ${p.trading_class || 'SPXW'}`,
+      strikeLabel,
+      quoteStr,
+      `${atmVal.toFixed(2)}%`,
+      atmDelta,
+      fivStr,
+      p.prev_exp_iso ? `${p.prev_exp_iso} → ${p.iso_date}` : 'First expiry',
+      totMvStr,
+      fwdMvStr,
+      evStr,
+    ];
+
+    xDates.push(p.iso_date);
+    yAtm.push(atmVal);
+    yFiv.push(fivVal);
+    atmHoverCustom.push(rowTuple);
+    fivHoverCustom.push(rowTuple);
+  });
+
+  const hoverTpl = (
+    '<b>%{x|%Y-%m-%d}</b> (%{customdata[0]}D · %{customdata[1]})<br>' +
+    'ATM Strike: <b>%{customdata[2]}</b> · Mid %{customdata[3]}<br>' +
+    `${atmTitle}: <b style="color:#4de8d6">%{customdata[4]}</b> (%{customdata[5]})<br>` +
+    `${basisTitle}: <b style="color:#99f6e4">%{customdata[6]}</b> (%{customdata[7]})<br>` +
+    'Total Implied Move: <b>%{customdata[8]}</b><br>' +
+    'Interval Event Move: <b style="color:#facc15">%{customdata[9]}</b><br>' +
+    'Catalysts: <span style="color:#e2e8f0">%{customdata[10]}</span><extra></extra>'
+  );
+
+  const traces = [];
+
+  if (optTsShowPrev && prevSnap && Array.isArray(prevSnap.points) && prevSnap.points.length) {
+    const px = prevSnap.points.map((p) => p.iso_date);
+    const pyAtm = prevSnap.points.map((p) => (typeof p[atmKey] === 'number' ? p[atmKey] : p.atm_iv));
+    const pyFiv = prevSnap.points.map((p) => (typeof p[fivKey] === 'number' ? p[fivKey] : null));
+    const prevLbl = prevSnap.session_date || 'Prev Close';
+    traces.push({
+      x: px,
+      y: pyAtm,
+      type: 'scatter',
+      mode: 'lines',
+      name: `Prev ATM IV (${prevLbl})`,
+      line: { color: 'rgba(77, 232, 214, 0.35)', width: 1.4, dash: 'dot' },
+      hoverinfo: 'skip',
+    });
+    traces.push({
+      x: px,
+      y: pyFiv,
+      type: 'scatter',
+      mode: 'lines',
+      connectgaps: false,
+      name: `Prev FIV (${prevLbl})`,
+      line: { color: 'rgba(95, 168, 168, 0.30)', width: 1.2, dash: 'dot' },
+      hoverinfo: 'skip',
+    });
+  }
+
+  traces.push({
+    x: xDates,
+    y: yAtm,
+    customdata: atmHoverCustom,
+    type: 'scatter',
+    mode: 'lines+markers',
+    name: isTrd ? 'ATM IV (252d)' : 'ATM IV',
+    line: { color: '#4de8d6', width: 2.2 },
+    marker: { color: '#4de8d6', size: 5.5, line: { color: '#0f172a', width: 0.7 } },
+    hovertemplate: hoverTpl,
+  });
+
+  traces.push({
+    x: xDates,
+    y: yFiv,
+    type: 'scatter',
+    mode: 'lines+markers',
+    connectgaps: false,
+    name: isTrd ? 'Forward IV (FIV · 252d)' : 'Forward IV (FIV)',
+    line: { color: '#5fa8a8', width: 1.5 },
+    marker: { color: '#7dd3fc', size: 4.5, opacity: 0.9 },
+    hoverinfo: 'skip',
+  });
+
+  // Build vertical macro event lines & bottom rotated labels
+  const firstExp = points[0].iso_date;
+  const lastExp = points[points.length - 1].iso_date;
+  const visibleEvents = allEvents.filter((ev) => {
+    if (!ev || !ev.date) return false;
+    if (!optTsShowOpex && ev.category === 'opex') return false;
+    return ev.date >= firstExp && ev.date <= lastExp;
+  });
+
+  const eventsByDate = new Map();
+  visibleEvents.forEach((ev) => {
+    if (!eventsByDate.has(ev.date)) eventsByDate.set(ev.date, []);
+    eventsByDate.get(ev.date).push(ev);
+  });
+
+  const shapes = [];
+  const annotations = [];
+
+  Array.from(eventsByDate.entries()).sort((a, b) => a[0].localeCompare(b[0])).forEach(([dStr, evs]) => {
+    const isMajor = evs.some((ev) => ev.tier === 1 || ev.is_custom);
+    shapes.push({
+      type: 'line',
+      xref: 'x',
+      yref: 'paper',
+      x0: dStr,
+      x1: dStr,
+      y0: 0,
+      y1: 1,
+      line: {
+        color: isMajor ? 'rgba(148, 163, 184, 0.22)' : 'rgba(148, 163, 184, 0.12)',
+        width: 1,
+        dash: 'dot',
+      },
+      layer: 'below',
+    });
+
+    const bottomText = (evs.length === 1)
+      ? (evs[0].label || evs[0].short).slice(0, 32)
+      : evs.slice(0, 2).map((ev) => ev.short || ev.label).join(' · ');
+    annotations.push({
+      xref: 'x',
+      yref: 'paper',
+      x: dStr,
+      y: 0.015,
+      text: bottomText,
+      textangle: -90,
+      showarrow: false,
+      xanchor: 'right',
+      yanchor: 'bottom',
+      font: {
+        size: 9.5,
+        color: isMajor ? 'rgba(203, 213, 225, 0.72)' : 'rgba(148, 163, 184, 0.56)',
+        family: 'ui-sans-serif, system-ui, sans-serif',
+      },
+    });
+  });
+
+  // Peak Catalyst Callouts (+ Callouts) snapped onto the FIV curve peak for Tier-1 / Custom events
+  if (optTsShowCallouts) {
+    const calloutByExp = new Map();
+    const peakCandidates = visibleEvents.filter((ev) => ev.tier === 1 || ev.is_custom);
+    peakCandidates.forEach((ev) => {
+      // Find first listed expiry >= event date that has a valid FIV value
+      let targetPt = points.find((p) => p.iso_date >= ev.date && typeof p[fivKey] === 'number');
+      if (!targetPt) {
+        targetPt = points.find((p) => p.iso_date >= ev.date);
+      }
+      if (!targetPt) return;
+      if (!calloutByExp.has(targetPt.iso_date)) {
+        calloutByExp.set(targetPt.iso_date, { pt: targetPt, tags: [] });
+      }
+      const bucket = calloutByExp.get(targetPt.iso_date);
+      const tag = ev.short || ev.label;
+      if (!bucket.tags.includes(tag)) bucket.tags.push(tag);
+    });
+
+    const sortedCallouts = Array.from(calloutByExp.values()).sort((a, b) =>
+      a.pt.iso_date.localeCompare(b.pt.iso_date)
+    );
+    let lastCalloutDte = -999;
+    let staggerIdx = 0;
+
+    sortedCallouts.forEach(({ pt, tags }) => {
+      const yAnchor = (typeof pt[fivKey] === 'number') ? pt[fivKey] : pt.atm_iv;
+      const dteDiff = pt.dte_days - lastCalloutDte;
+      staggerIdx = (dteDiff <= 4) ? (staggerIdx + 1) % 2 : 0;
+      lastCalloutDte = pt.dte_days;
+      const ayVal = staggerIdx === 0 ? -24 : -42;
+
+      annotations.push({
+        xref: 'x',
+        yref: 'y',
+        x: pt.iso_date,
+        y: yAnchor,
+        text: tags.join('<br>'),
+        showarrow: true,
+        arrowhead: 0,
+        arrowwidth: 1,
+        arrowcolor: 'rgba(250, 204, 21, 0.40)',
+        ax: 0,
+        ay: ayVal,
+        font: {
+          size: 11,
+          color: '#facc15',
+          family: 'ui-sans-serif, system-ui, sans-serif',
+        },
+        bgcolor: 'rgba(15, 23, 42, 0.72)',
+        borderpad: 2,
+      });
+    });
+  }
+
+  // Watermark SPX tag in top-right corner + subtle SpotGamma-style centered subtle label
+  annotations.push({
+    xref: 'paper',
+    yref: 'paper',
+    x: 0.99,
+    y: 0.99,
+    text: 'SPX',
+    showarrow: false,
+    xanchor: 'right',
+    yanchor: 'top',
+    font: { size: 12, color: '#2dd4bf', family: 'ui-sans-serif, system-ui, sans-serif' },
+  });
+
+  // Compute y-axis bounds cleanly with extra headroom above highest FIV peak for yellow callouts
+  const allVals = yAtm.concat(yFiv.filter((v) => v != null));
+  const minIv = Math.min(...allVals);
+  const maxIv = Math.max(...allVals);
+  const ivSpan = Math.max(2.0, maxIv - minIv);
+  const yMin = Math.max(0, minIv - ivSpan * 0.34);
+  const yMax = maxIv + ivSpan * 0.24;
+
+  // Default 90-day initial visible X window matching SpotGamma while keeping full ~150D curve in rangeslider
+  const defaultEndIso = _addIsoDays(firstExp, 90);
+  const xRangeEnd = (defaultEndIso < lastExp) ? defaultEndIso : _addIsoDays(lastExp, 2);
+  const xRangeStart = _addIsoDays(firstExp, -1);
+
+  const layout = {
+    paper_bgcolor: 'transparent',
+    plot_bgcolor: 'transparent',
+    autosize: true,
+    margin: { t: 42, b: 36, l: 58, r: 22 },
+    showlegend: true,
+    legend: {
+      orientation: 'h',
+      x: 0.5,
+      y: 1.07,
+      xanchor: 'center',
+      yanchor: 'bottom',
+      font: { color: '#cbd5e1', size: 11 },
+      bgcolor: 'rgba(0,0,0,0)',
+    },
+    hovermode: 'x',
+    dragmode: false,
+    hoverdistance: 50,
+    hoverlabel: {
+      bgcolor: 'rgba(15, 23, 42, 0.95)',
+      bordercolor: '#00E5FF',
+      font: { family: 'monospace', size: 11, color: '#F8FAFC' },
+      align: 'left',
+    },
+    xaxis: {
+      type: 'date',
+      title: { text: 'Expiration Date', font: { color: '#94a3b8', size: 11 }, standoff: 6 },
+      range: [xRangeStart, xRangeEnd],
+      tickformat: '%Y-%m-%d',
+      tickfont: { color: '#94a3b8', size: 10 },
+      gridcolor: 'rgba(148, 163, 184, 0.08)',
+      linecolor: 'rgba(148, 163, 184, 0.25)',
+      showspikes: false,
+      rangeslider: {
+        visible: true,
+        bgcolor: '#0b1120',
+        bordercolor: '#334155',
+        borderwidth: 1,
+        thickness: 0.08,
+      },
+    },
+    yaxis: {
+      title: { text: 'Implied Volatility', font: { color: '#94a3b8', size: 11 } },
+      range: [yMin, yMax],
+      tickformat: '.2f',
+      ticksuffix: '%',
+      tickfont: { color: '#94a3b8', size: 10 },
+      gridcolor: 'rgba(148, 163, 184, 0.10)',
+      griddash: 'dot',
+      linecolor: 'rgba(148, 163, 184, 0.25)',
+      zeroline: false,
+    },
+    shapes,
+    annotations,
+  };
+
+  Plotly.newPlot(chartEl, traces, layout, {
+    responsive: true,
+    displayModeBar: false,
+  }).then(() => {
+    attachDualPaneCrosshair('opt-term-structure-chart', 'rgba(0, 229, 255, 0.35)');
+  });
+}
+
+async function loadOptTermStructure(forceRefresh = false, pollCount = 0) {
+  const btnRefresh = document.getElementById('btn-optts-refresh');
+  const iconEl = document.getElementById('optts-refresh-icon');
+  const textEl = document.getElementById('optts-refresh-text');
+
+  if (optTsPollTimer) {
+    clearTimeout(optTsPollTimer);
+    optTsPollTimer = null;
+  }
+
+  if (forceRefresh && btnRefresh) {
+    btnRefresh.disabled = true;
+    if (iconEl) iconEl.classList.add('animate-spin');
+    if (textEl) textEl.textContent = 'Loading...';
+  }
+
+  try {
+    const endpoint = forceRefresh
+      ? '/api/term-structure/options/refresh'
+      : '/api/term-structure/options';
+    const resp = await fetch(endpoint, { method: forceRefresh ? 'POST' : 'GET' });
+    if (resp.ok) {
+      optTsData = await resp.json();
+      if (typeof optTsData.opt_ts_version === 'number') {
+        cachedOptTsVersion = optTsData.opt_ts_version;
+      }
+      renderCustomMacroEventsList(optTsData.custom_events);
+      updateOptTermStructureHUD();
+      renderOptTermStructureChart();
+
+      // If startup background fetch is still in flight and no cached snapshot exists yet, poll cleanly
+      const hasSnap = !!(optTsData && optTsData.snapshot && Array.isArray(optTsData.snapshot.points) && optTsData.snapshot.points.length);
+      if (!forceRefresh && !hasSnap && optTsData && optTsData.is_refreshing && pollCount < 6) {
+        optTsPollTimer = setTimeout(() => loadOptTermStructure(false, pollCount + 1), 2500);
+      }
+    }
+  } catch (err) {
+    console.warn('[SPX Term Structure] Load warning:', err);
+  } finally {
+    if (forceRefresh && btnRefresh) {
+      btnRefresh.disabled = false;
+      if (iconEl) iconEl.classList.remove('animate-spin');
+      if (textEl) textEl.textContent = 'Refresh';
+    }
+  }
+}
+
+function setupOptTermStructureControls() {
+  const btnCal = document.getElementById('btn-optts-basis-cal');
+  const btnTrd = document.getElementById('btn-optts-basis-trd');
+  const btnPrev = document.getElementById('btn-optts-prev');
+  const btnCallouts = document.getElementById('btn-optts-callouts');
+  const btnOpex = document.getElementById('btn-optts-opex');
+  const btnEvents = document.getElementById('btn-optts-events');
+  const popEvents = document.getElementById('popover-optts-events');
+  const btnCloseEvents = document.getElementById('btn-close-optts-events');
+  const formAddEvent = document.getElementById('form-optts-add-event');
+  const btnRefresh = document.getElementById('btn-optts-refresh');
+  const btnDownload = document.getElementById('btn-optts-download');
+
+  const syncOptTsButtons = () => {
+    const setActive = (el, active, activeClasses, inactiveClasses) => {
+      if (!el) return;
+      el.className = `px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap ${active ? activeClasses : inactiveClasses}`;
+    };
+    setActive(btnCal, optTsBasis === 'calendar', 'bg-cyan-500 text-black shadow-sm', 'text-slate-400 hover:text-white');
+    setActive(btnTrd, optTsBasis === 'trading', 'bg-cyan-500 text-black shadow-sm', 'text-slate-400 hover:text-white');
+    setActive(btnPrev, optTsShowPrev, 'bg-cyan-500/80 text-black shadow-sm', 'text-slate-400 hover:text-cyan-300');
+    setActive(btnCallouts, optTsShowCallouts, 'bg-amber-500/90 text-black shadow-sm', 'text-slate-400 hover:text-amber-300');
+    setActive(btnOpex, optTsShowOpex, 'bg-sky-500/90 text-black shadow-sm', 'text-slate-400 hover:text-sky-300');
+  };
+
+  if (btnCal) {
+    btnCal.addEventListener('click', () => {
+      optTsBasis = 'calendar';
+      syncOptTsButtons();
+      updateOptTermStructureHUD();
+      renderOptTermStructureChart();
+    });
+  }
+  if (btnTrd) {
+    btnTrd.addEventListener('click', () => {
+      optTsBasis = 'trading';
+      syncOptTsButtons();
+      updateOptTermStructureHUD();
+      renderOptTermStructureChart();
+    });
+  }
+  if (btnPrev) {
+    btnPrev.addEventListener('click', () => {
+      optTsShowPrev = !optTsShowPrev;
+      syncOptTsButtons();
+      renderOptTermStructureChart();
+    });
+  }
+  if (btnCallouts) {
+    btnCallouts.addEventListener('click', () => {
+      optTsShowCallouts = !optTsShowCallouts;
+      syncOptTsButtons();
+      renderOptTermStructureChart();
+    });
+  }
+  if (btnOpex) {
+    btnOpex.addEventListener('click', () => {
+      optTsShowOpex = !optTsShowOpex;
+      syncOptTsButtons();
+      renderOptTermStructureChart();
+    });
+  }
+
+  if (btnEvents && popEvents) {
+    btnEvents.addEventListener('click', (e) => {
+      e.stopPropagation();
+      popEvents.classList.toggle('hidden');
+    });
+    if (btnCloseEvents) {
+      btnCloseEvents.addEventListener('click', (e) => {
+        e.stopPropagation();
+        popEvents.classList.add('hidden');
+      });
+    }
+    document.addEventListener('click', (e) => {
+      if (!popEvents.classList.contains('hidden') && !popEvents.contains(e.target) && e.target !== btnEvents) {
+        popEvents.classList.add('hidden');
+      }
+    });
+  }
+
+  if (formAddEvent) {
+    formAddEvent.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const dateVal = (document.getElementById('input-optts-ev-date') || {}).value;
+      const shortVal = (document.getElementById('input-optts-ev-short') || {}).value || '';
+      const labelVal = (document.getElementById('input-optts-ev-label') || {}).value || '';
+      const tierVal = parseInt((document.getElementById('select-optts-ev-tier') || {}).value || '1', 10);
+      if (!dateVal || !labelVal.trim()) return;
+      try {
+        const resp = await fetch('/api/macro-events', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            date: dateVal,
+            label: labelVal.trim(),
+            short: shortVal.trim(),
+            tier: tierVal,
+            category: 'custom',
+          }),
+        });
+        if (resp.ok) {
+          optTsData = await resp.json();
+          formAddEvent.reset();
+          renderCustomMacroEventsList(optTsData.custom_events);
+          updateOptTermStructureHUD();
+          renderOptTermStructureChart();
+        }
+      } catch (err) {
+        console.warn('[SPX Term Structure] Add event failed:', err);
+      }
+    });
+  }
+
+  if (btnRefresh) {
+    btnRefresh.addEventListener('click', () => {
+      loadOptTermStructure(true);
+    });
+  }
+
+  if (btnDownload) {
+    btnDownload.addEventListener('click', () => {
+      const chartEl = document.getElementById('opt-term-structure-chart');
+      if (chartEl && typeof Plotly !== 'undefined') {
+        Plotly.downloadImage(chartEl, {
+          format: 'png',
+          width: 1440,
+          height: 760,
+          filename: `spx-term-structure-fiv-${new Date().toISOString().slice(0, 10)}`,
+        });
+      }
+    });
+  }
+
+  syncOptTsButtons();
+  loadOptTermStructure(false);
+}
+
 // Start Dashboard on load
 window.addEventListener('DOMContentLoaded', () => {
   setupTimeframeButtons();
@@ -11954,6 +12666,7 @@ window.addEventListener('DOMContentLoaded', () => {
   setupFairVixMonitorControls();
   setupSwingDivControls();
   setupVolPlaybookControls();
+  setupOptTermStructureControls();
   setupChartFullscreenButtons();
   initHistoricalControls();
   bootstrapData();

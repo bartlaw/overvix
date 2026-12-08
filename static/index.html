@@ -23,7 +23,7 @@
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="/static/styles.css?v=10.48">
+  <link rel="stylesheet" href="/static/styles.css?v=10.50">
   
   <script>
     tailwind.config = {
@@ -1340,6 +1340,119 @@
       <div id="fair-vix-chart" class="chart-container" style="min-height: 510px;"></div>
     </div>
 
+    <!-- ROW 4: SPX OPTIONS TERM STRUCTURE & FORWARD IMPLIED VOLATILITY (FIV) -->
+    <div id="card-panel-opt-ts" class="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col shadow-md relative">
+      <!-- TIER 1: HEADER & VIEW CONTROLS -->
+      <div class="flex flex-wrap items-center justify-between pb-2.5 border-b border-slate-800/80 mb-2 gap-3">
+        <div class="flex flex-col min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-sm font-bold text-white uppercase tracking-tight">SPX Options Term Structure &amp; Forward IV (FIV)</h2>
+            <span id="opt-ts-asof-pill" class="text-[10px] font-mono font-bold tracking-wider px-2 py-0.5 rounded bg-teal-950/90 text-teal-300 border border-teal-700/70">Loading Snapshot...</span>
+            <span id="opt-ts-basis-pill" class="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">Trading-Day (252d)</span>
+          </div>
+          <p class="text-xs text-slate-400">ATM Implied Volatility vs. Expiry-to-Expiry Forward Volatility &amp; Macro Event Calendar</p>
+        </div>
+
+        <!-- Right Controls -->
+        <div class="ml-auto flex flex-wrap items-center gap-1.5 flex-shrink-0">
+          <!-- Calendar vs Trading-Day Time Basis -->
+          <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[11px] font-medium" title="Switch Forward IV between Calendar-Day (SpotGamma parity) and NYSE Trading-Day (strips weekend dilution)">
+            <button id="btn-optts-basis-cal" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-white transition cursor-pointer whitespace-nowrap">Calendar</button>
+            <button id="btn-optts-basis-trd" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-cyan-500 text-black shadow-sm transition cursor-pointer whitespace-nowrap">Trading-Day</button>
+          </div>
+
+          <!-- Overlay Toggles -->
+          <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[11px] font-medium">
+            <button id="btn-optts-prev" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-cyan-300 transition cursor-pointer whitespace-nowrap" title="Overlay Prior Close ATM IV &amp; FIV snapshot (when available)">+ Prev Close</button>
+            <button id="btn-optts-callouts" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-amber-500/90 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Toggle Tier-1 catalyst &amp; earnings callouts above FIV peaks">+ Callouts</button>
+            <button id="btn-optts-opex" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-sky-500/90 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Toggle Monthly OPEX &amp; VIX Settlement markers">+ OPEX</button>
+          </div>
+
+          <!-- Custom Macro / Earnings Events Manager -->
+          <div class="relative">
+            <button id="btn-optts-events" type="button" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-950/80 border border-slate-700 hover:border-amber-400/70 text-amber-300 hover:text-amber-200 transition cursor-pointer whitespace-nowrap" title="Add or remove custom earnings / catalyst dates">
+              + Events
+            </button>
+            <div id="popover-optts-events" class="hidden absolute right-0 top-full mt-2 z-50 w-80 bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left">
+              <div class="flex items-center justify-between border-b border-slate-800 pb-1.5">
+                <div class="text-xs font-bold text-white">Custom Catalysts &amp; Earnings</div>
+                <button id="btn-close-optts-events" type="button" class="text-slate-400 hover:text-white text-xs px-1 py-0.5 rounded hover:bg-slate-800 transition cursor-pointer">&times;</button>
+              </div>
+              <form id="form-optts-add-event" class="space-y-2 text-xs">
+                <div class="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label for="input-optts-ev-date" class="block text-[10px] text-slate-400 uppercase font-semibold mb-0.5">Date</label>
+                    <input id="input-optts-ev-date" type="date" required class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-white font-mono focus:outline-none focus:border-amber-400">
+                  </div>
+                  <div>
+                    <label for="input-optts-ev-short" class="block text-[10px] text-slate-400 uppercase font-semibold mb-0.5">Short Tag</label>
+                    <input id="input-optts-ev-short" type="text" maxlength="16" placeholder="NVDA ER" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-white font-mono focus:outline-none focus:border-amber-400">
+                  </div>
+                </div>
+                <div class="grid grid-cols-3 gap-1.5">
+                  <div class="col-span-2">
+                    <label for="input-optts-ev-label" class="block text-[10px] text-slate-400 uppercase font-semibold mb-0.5">Full Label</label>
+                    <input id="input-optts-ev-label" type="text" required maxlength="60" placeholder="NVIDIA Earnings (AMC)" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-white focus:outline-none focus:border-amber-400">
+                  </div>
+                  <div>
+                    <label for="select-optts-ev-tier" class="block text-[10px] text-slate-400 uppercase font-semibold mb-0.5">Tier</label>
+                    <select id="select-optts-ev-tier" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-[11px] text-white focus:outline-none focus:border-amber-400">
+                      <option value="1" selected>Tier 1</option>
+                      <option value="2">Tier 2</option>
+                    </select>
+                  </div>
+                </div>
+                <button type="submit" class="w-full py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-black font-bold text-[11px] transition cursor-pointer">
+                  + Add Event Annotation
+                </button>
+              </form>
+              <div class="border-t border-slate-800 pt-2">
+                <div class="text-[10px] text-slate-400 uppercase font-semibold mb-1">Saved Custom Events</div>
+                <div id="optts-custom-events-list" class="max-h-36 overflow-y-auto space-y-1 text-[11px]">
+                  <div class="text-slate-500 italic">No custom events added.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Refresh Snapshot Button -->
+          <button id="btn-optts-refresh" type="button" class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 flex items-center space-x-1 transition cursor-pointer whitespace-nowrap" title="Fetch fresh ATM IV snapshot across SPX/SPXW expirations from IBKR">
+            <span id="optts-refresh-icon">&#8635;</span>
+            <span id="optts-refresh-text">Refresh</span>
+          </button>
+
+          <!-- Download PNG Button -->
+          <button id="btn-optts-download" type="button" class="w-7 h-7 rounded-md flex items-center justify-center text-slate-400 hover:text-cyan-300 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700/80 transition cursor-pointer" title="Download Chart PNG">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8m0 0-3-3m3 3 3-3M2 12v2h12v-2"/></svg>
+          </button>
+
+          <!-- Fullscreen Button -->
+          <button class="btn-chart-fs w-6 h-6 rounded-md flex items-center justify-center text-slate-500 hover:text-cyan-300 hover:bg-slate-800/80 border border-transparent hover:border-slate-700/80 transition flex-shrink-0 cursor-pointer" type="button" title="Fullscreen" aria-label="Toggle Fullscreen" data-fs-card="card-panel-opt-ts" data-fs-chart="opt-term-structure-chart">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2H2v4M10 2h4v4M6 14H2v-4M10 14h4v-4"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- TIER 2: COMPACT DIAGNOSTIC HUD STRIP -->
+      <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 border border-slate-800/80 rounded-lg px-3 py-1.5 mb-2 text-[11px] font-mono">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span>Spot: <strong id="optts-hud-spot" class="text-white">----.--</strong></span>
+          <span>Expiries: <strong id="optts-hud-count" class="text-cyan-300">--</strong></span>
+          <span>Front IV: <strong id="optts-hud-front" class="text-teal-300">--.--%</strong></span>
+          <span>30D ATM: <strong id="optts-hud-30d" class="text-slate-200">--.--%</strong></span>
+          <span>90D ATM: <strong id="optts-hud-90d" class="text-slate-200">--.--%</strong></span>
+          <span>Front&rarr;90D Slope: <strong id="optts-hud-slope" class="text-slate-200">-.-- pts</strong></span>
+        </div>
+        <div class="flex items-center space-x-1.5 text-[11px]">
+          <span class="text-slate-400">Peak Event FIV:</span>
+          <strong id="optts-hud-peak" class="text-amber-300">--</strong>
+        </div>
+      </div>
+
+      <!-- SPX Options Term Structure Plotly Chart -->
+      <div id="opt-term-structure-chart" class="chart-container" style="min-height: 540px;"></div>
+    </div>
+
   </main>
 
   <!-- CHART FULLSCREEN BACKDROP -->
@@ -1466,8 +1579,8 @@
     </div>
   </div>
 
-  <!-- DASHBOARD SCRIPT (v10.83 - Deterministic CSS grid classes for SPX/NDX KPI card switching) -->
-  <script src="/static/dashboard.js?v=10.83"></script>
+  <!-- DASHBOARD SCRIPT (v10.91 - Default Trading-Day (252d) view on SPX Options Term Structure) -->
+  <script src="/static/dashboard.js?v=10.91"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>
