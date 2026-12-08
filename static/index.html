@@ -719,7 +719,7 @@
         </div>
 
         <!-- Floating Popover Card for SPX Constant-30D 25Δ Smile -->
-        <div id="popover-rr25" class="hidden absolute top-full right-0 mt-2 z-50 w-96 md:w-[440px] bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition">
+        <div id="popover-rr25" class="hidden absolute top-full right-0 mt-2 z-50 w-96 md:w-[490px] max-w-[94vw] bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition">
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-slate-800 pb-1.5">
             <div>
@@ -727,7 +727,7 @@
                 <span>⚖️</span>
                 <span>SPX Constant-30D 25Δ Skew</span>
               </div>
-              <div class="text-[10px] text-slate-400 font-medium">ATM-Normalized Smile &bull; 2-Expiry Variance Interpolated</div>
+              <div id="pop-rr25-subtitle" class="text-[10px] text-slate-400 font-medium">ATM-Normalized Smile &bull; 2-Expiry Variance Interpolated</div>
             </div>
             <div class="flex items-center space-x-1.5">
               <span id="pop-rr25-badge" class="text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-amber-950/70 text-amber-300 border border-amber-800/60">
@@ -735,6 +735,19 @@
               </span>
               <button id="btn-close-rr25-popover" class="text-slate-400 hover:text-white text-xs px-1 py-0.5 rounded hover:bg-slate-800 transition" title="Close">✕</button>
             </div>
+          </div>
+
+          <!-- Tenor View Switcher (9D / 30D Const / 3M 90D) -->
+          <div id="pop-rr25-tenor-tabs" class="grid grid-cols-3 gap-1 bg-slate-950/80 rounded-lg p-1 border border-slate-800 text-[10px] font-mono">
+            <button type="button" data-rr25-tab="d9" class="pop-rr25-tab py-1 px-2 rounded font-semibold text-slate-400 hover:text-white hover:bg-slate-800/60 transition cursor-pointer">
+              9D <span id="tab-rr25-d9-dte" class="text-[9px] text-slate-500">(--d)</span>
+            </button>
+            <button type="button" data-rr25-tab="d30" class="pop-rr25-tab py-1 px-2 rounded font-bold bg-amber-950/80 text-amber-200 border border-amber-700/70 transition cursor-pointer">
+              30D <span class="text-[9px] text-amber-400/80">(Const)</span>
+            </button>
+            <button type="button" data-rr25-tab="d90" class="pop-rr25-tab py-1 px-2 rounded font-semibold text-slate-400 hover:text-white hover:bg-slate-800/60 transition cursor-pointer">
+              3M <span id="tab-rr25-d90-dte" class="text-[9px] text-slate-500">(--d)</span>
+            </button>
           </div>
 
           <!-- Reference Spot & Recalibration Bar -->
@@ -767,7 +780,7 @@
               <div id="pop-rr25-ratio" class="text-[9px] font-mono text-slate-400">Ratio -.--x</div>
             </div>
             <div>
-              <div class="text-[9px] text-slate-400 uppercase font-semibold">Raw 30D RR</div>
+              <div id="pop-rr25-skew-label" class="text-[9px] text-slate-400 uppercase font-semibold">Raw 30D RR</div>
               <div id="pop-rr25-skew" class="text-sm font-bold font-mono text-white">+--.-- pts</div>
               <div id="pop-rr25-slope" class="text-[9px] font-mono text-slate-400">Slope -.--/1%</div>
             </div>
@@ -823,25 +836,26 @@
             </div>
           </div>
 
-          <!-- Equal-Delta Term Slope Breakdown (Near vs Far vs 4M) -->
+          <!-- Equal-Delta Volatility Surface Breakdown (9D / 30D / 90D · 25Δ) -->
           <div id="pop-rr25-eq-slope-box">
             <div class="text-[10px] font-semibold text-slate-400 uppercase mb-1 flex items-center justify-between">
-              <span>Equal-Delta Term Slope (Near / Far / 4M)</span>
+              <span id="pop-rr25-eq-title">Equal-Delta Surface (9D / 30D / 90D &middot; 25&Delta;)</span>
               <span id="pop-rr25-eq-samples" class="text-[9px] font-mono text-slate-500">Standby</span>
             </div>
             <div class="overflow-hidden rounded border border-slate-800 text-[10px] font-mono">
               <table class="w-full text-left">
-                <thead class="bg-slate-950 text-[9px] text-slate-400 uppercase border-b border-slate-800">
+                <thead id="pop-rr25-eq-slope-head" class="bg-slate-950 text-[9px] text-slate-400 uppercase border-b border-slate-800">
                   <tr>
                     <th class="py-1 px-1.5">Bucket</th>
-                    <th class="py-1 px-1.5 text-right">Near</th>
-                    <th class="py-1 px-1.5 text-right">Far</th>
-                    <th class="py-1 px-1.5 text-right">4M</th>
-                    <th class="py-1 px-1.5 text-right">N-F / &Delta;</th>
+                    <th class="py-1 px-1.5 text-right">9D</th>
+                    <th class="py-1 px-1.5 text-right">30D</th>
+                    <th class="py-1 px-1.5 text-right">90D</th>
+                    <th class="py-1 px-1.5 text-right">9-30 (&Delta;)</th>
+                    <th class="py-1 px-1.5 text-right">30-90 (&Delta;)</th>
                   </tr>
                 </thead>
                 <tbody id="pop-rr25-eq-slope-body" class="divide-y divide-slate-800/60 bg-slate-900/80">
-                  <tr><td colspan="5" class="py-1.5 px-1.5 text-center text-slate-500">Waiting for live 25&Delta; smile feed...</td></tr>
+                  <tr><td colspan="6" class="py-1.5 px-1.5 text-center text-slate-500">Waiting for live 25&Delta; smile feed...</td></tr>
                 </tbody>
               </table>
             </div>
@@ -977,30 +991,6 @@
                     <td id="pop-rr4m-put-iv" class="py-1 px-1.5 text-right text-amber-300">--.-%</td>
                     <td id="pop-rr4m-put-delta" class="py-1 px-1.5 text-right text-slate-300">-0.00</td>
                   </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- Equal-Delta Term Slope Breakdown (Near vs Far vs 4M) -->
-          <div id="pop-rr4m-eq-slope-box">
-            <div class="text-[10px] font-semibold text-slate-400 uppercase mb-1 flex items-center justify-between">
-              <span>Equal-Delta Term Slope (Near / Far / 4M)</span>
-              <span id="pop-rr4m-eq-samples" class="text-[9px] font-mono text-slate-500">Standby</span>
-            </div>
-            <div class="overflow-hidden rounded border border-slate-800 text-[10px] font-mono">
-              <table class="w-full text-left">
-                <thead class="bg-slate-950 text-[9px] text-slate-400 uppercase border-b border-slate-800">
-                  <tr>
-                    <th class="py-1 px-1.5">Bucket</th>
-                    <th class="py-1 px-1.5 text-right">Near</th>
-                    <th class="py-1 px-1.5 text-right">Far</th>
-                    <th class="py-1 px-1.5 text-right">4M</th>
-                    <th class="py-1 px-1.5 text-right">N-F / &Delta;</th>
-                  </tr>
-                </thead>
-                <tbody id="pop-rr4m-eq-slope-body" class="divide-y divide-slate-800/60 bg-slate-900/80">
-                  <tr><td colspan="5" class="py-1.5 px-1.5 text-center text-slate-500">Waiting for live 25&Delta; smile feed...</td></tr>
                 </tbody>
               </table>
             </div>
@@ -1476,8 +1466,8 @@
     </div>
   </div>
 
-  <!-- DASHBOARD SCRIPT (v10.78 - Remove unused guide modal) -->
-  <script src="/static/dashboard.js?v=10.78"></script>
+  <!-- DASHBOARD SCRIPT (v10.81 - 9D / 30D / 3M Tenor Tabs inside #popover-rr25) -->
+  <script src="/static/dashboard.js?v=10.81"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

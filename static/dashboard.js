@@ -8550,47 +8550,107 @@ function updateVolPlaybookUI(data) {
   const vp = getActiveVolPlaybookPayload(data);
   if (!vp) return;
 
-  const eqSlopeTargets = [
-    ['pop-rr25-eq-samples', 'pop-rr25-eq-slope-body'],
-    ['pop-rr4m-eq-samples', 'pop-rr4m-eq-slope-body'],
-  ];
+  const eqTitleEl = document.getElementById('pop-rr25-eq-title');
+  const eqHeadEl = document.getElementById('pop-rr25-eq-slope-head');
   const rot = vp.rotation || {};
+  const isSurface3 = (rot.surface_mode === '9D_30D_90D');
   const sampleBadgeTxt = rot.available
-    ? `${rot.near_dte ? rot.near_dte + 'D' : '--'}/${rot.far_dte ? rot.far_dte + 'D' : '--'}/${rot.dte_4m ? rot.dte_4m + 'D' : '--'} · ${rot.sample_count || 0}m`
+    ? (isSurface3
+      ? `${rot.d9_dte ? rot.d9_dte + 'D' : '--'}/${rot.d30_dte ? rot.d30_dte + 'D' : '30D'}/${rot.d90_dte ? rot.d90_dte + 'D' : '--'} · ${rot.sample_count || 0}m`
+      : `${rot.near_dte ? rot.near_dte + 'D' : '--'}/${rot.far_dte ? rot.far_dte + 'D' : '--'} · ${rot.sample_count || 0}m`)
     : (vp.is_historical ? 'Historical' : 'Standby');
+  if (eqTitleEl) {
+    eqTitleEl.innerHTML = isSurface3 || !rot.available
+      ? 'Equal-Delta Surface (9D / 30D / 90D &middot; 25&Delta;)'
+      : 'Equal-Delta Term Slope (Near / Far &middot; 25&Delta;)';
+  }
   const legs = rot.legs || {};
-  let eqRowsHtml = `<tr><td colspan="5" class="py-1.5 px-1.5 text-center text-slate-500">${vp.is_historical ? 'Live 25Δ option Greeks not stored in replay.' : 'Waiting for live Near / Far / 4M 25Δ smile feed...'}</td></tr>`;
+  const fIv = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v.toFixed(1)}%` : '--';
+  const fPts = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '--';
+  const fSgn = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '--';
+
+  let eqHeadHtml = `
+    <tr>
+      <th class="py-1 px-1.5">Bucket</th>
+      <th class="py-1 px-1.5 text-right">9D</th>
+      <th class="py-1 px-1.5 text-right">30D</th>
+      <th class="py-1 px-1.5 text-right">90D</th>
+      <th class="py-1 px-1.5 text-right">9-30 (&Delta;)</th>
+      <th class="py-1 px-1.5 text-right">30-90 (&Delta;)</th>
+    </tr>
+  `;
+  let eqRowsHtml = `<tr><td colspan="6" class="py-1.5 px-1.5 text-center text-slate-500">${vp.is_historical ? 'Live 25Δ option Greeks not stored in replay.' : 'Waiting for live 9D / 30D / 90D 25Δ smile feed...'}</td></tr>`;
+
   if (rot.available && (legs.put || legs.atm || legs.call)) {
-    const fIv = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v.toFixed(1)}%` : '--';
-    const fSgn = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '--';
-    const mkRow = (lbl, cls, obj) => {
-      const o = obj || {};
-      const dCls = (typeof o.delta === 'number' && Math.abs(o.delta) >= 1.5) ? 'text-amber-300 font-bold' : 'text-slate-300';
-      const n4mTitle = (typeof o.n4m === 'number' || typeof o.range === 'number')
-        ? `title="Near-4M: ${fSgn(o.n4m)} | Range: ${typeof o.range === 'number' ? o.range.toFixed(2) : '--'}"`
-        : '';
-      return `
-        <tr ${n4mTitle}>
-          <td class="py-1 px-1.5 font-semibold ${cls}">${lbl}</td>
-          <td class="py-1 px-1.5 text-right text-slate-200">${fIv(o.near)}</td>
-          <td class="py-1 px-1.5 text-right text-slate-200">${fIv(o.far)}</td>
-          <td class="py-1 px-1.5 text-right text-slate-300">${fIv(o.m4)}</td>
-          <td class="py-1 px-1.5 text-right ${dCls}">${fSgn(o.nf)} <span class="text-slate-500">(${fSgn(o.delta)})</span></td>
+    if (isSurface3) {
+      const mkRow3 = (lbl, cls, obj) => {
+        const o = obj || {};
+        const d1Cls = (typeof o.delta_9_30 === 'number' && Math.abs(o.delta_9_30) >= 1.5) ? 'text-amber-300 font-bold' : 'text-slate-300';
+        const d2Cls = (typeof o.delta_30_90 === 'number' && Math.abs(o.delta_30_90) >= 1.5) ? 'text-amber-300 font-bold' : 'text-slate-300';
+        const tip = `title="9-30 2h Δ: ${fSgn(o.delta_2h_9_30)} (Rng ${typeof o.range_9_30 === 'number' ? o.range_9_30.toFixed(2) : '--'}) | 30-90 2h Δ: ${fSgn(o.delta_2h_30_90)} (Rng ${typeof o.range_30_90 === 'number' ? o.range_30_90.toFixed(2) : '--'})"`;
+        return `
+          <tr ${tip}>
+            <td class="py-1 px-1.5 font-semibold ${cls} whitespace-nowrap">${lbl}</td>
+            <td class="py-1 px-1.5 text-right text-slate-200">${fIv(o.d9)}</td>
+            <td class="py-1 px-1.5 text-right text-slate-200">${fIv(o.d30)}</td>
+            <td class="py-1 px-1.5 text-right text-slate-200">${fIv(o.d90)}</td>
+            <td class="py-1 px-1.5 text-right ${d1Cls} whitespace-nowrap">${fSgn(o.slope_9_30)} <span class="text-slate-500 text-[9px]">(${fSgn(o.delta_9_30)})</span></td>
+            <td class="py-1 px-1.5 text-right ${d2Cls} whitespace-nowrap">${fSgn(o.slope_30_90)} <span class="text-slate-500 text-[9px]">(${fSgn(o.delta_30_90)})</span></td>
+          </tr>
+        `;
+      };
+      const rrSum = rot.rr_summary || {};
+      const fNorm = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v.toFixed(2)}x` : '--';
+      const rrRow = `
+        <tr class="bg-slate-950/60" title="Normalized RR — 9D: ${fNorm(rrSum.norm_d9)} | 30D: ${fNorm(rrSum.norm_d30)} | 90D: ${fNorm(rrSum.norm_d90)}">
+          <td class="py-1 px-1.5 font-semibold text-amber-300 whitespace-nowrap">25Δ RR</td>
+          <td class="py-1 px-1.5 text-right text-amber-200">${fPts(rrSum.d9)}</td>
+          <td class="py-1 px-1.5 text-right text-amber-200">${fPts(rrSum.d30)}</td>
+          <td class="py-1 px-1.5 text-right text-amber-200">${fPts(rrSum.d90)}</td>
+          <td class="py-1 px-1.5 text-right text-slate-300 whitespace-nowrap">${fSgn(rrSum.slope_9_30)}</td>
+          <td class="py-1 px-1.5 text-right text-slate-300 whitespace-nowrap">${fSgn(rrSum.slope_30_90)}</td>
         </tr>
       `;
-    };
-    eqRowsHtml = [
-      mkRow('25Δ Put', 'text-rose-300', legs.put),
-      mkRow('ATM', 'text-emerald-300', legs.atm),
-      mkRow('25Δ Call', 'text-cyan-300', legs.call),
-    ].join('');
+      eqRowsHtml = [
+        mkRow3('25Δ Put', 'text-rose-300', legs.put),
+        mkRow3('ATM', 'text-emerald-300', legs.atm),
+        mkRow3('25Δ Call', 'text-cyan-300', legs.call),
+        rrRow,
+      ].join('');
+    } else {
+      eqHeadHtml = `
+        <tr>
+          <th class="py-1 px-1.5">Bucket</th>
+          <th class="py-1 px-1.5 text-right">Near</th>
+          <th class="py-1 px-1.5 text-right">Far</th>
+          <th class="py-1 px-1.5 text-right">N-F / &Delta;</th>
+        </tr>
+      `;
+      const mkRow = (lbl, cls, obj) => {
+        const o = obj || {};
+        const dCls = (typeof o.delta === 'number' && Math.abs(o.delta) >= 1.5) ? 'text-amber-300 font-bold' : 'text-slate-300';
+        const rangeTitle = (typeof o.delta_2h === 'number' || typeof o.range === 'number')
+          ? `title="2h Δ: ${fSgn(o.delta_2h)} | Range: ${typeof o.range === 'number' ? o.range.toFixed(2) : '--'}"`
+          : '';
+        return `
+          <tr ${rangeTitle}>
+            <td class="py-1 px-1.5 font-semibold ${cls}">${lbl}</td>
+            <td class="py-1 px-1.5 text-right text-slate-200">${fIv(o.near)}</td>
+            <td class="py-1 px-1.5 text-right text-slate-200">${fIv(o.far)}</td>
+            <td class="py-1 px-1.5 text-right ${dCls}">${fSgn(o.nf)} <span class="text-slate-500">(${fSgn(o.delta)})</span></td>
+          </tr>
+        `;
+      };
+      eqRowsHtml = [
+        mkRow('25Δ Put', 'text-rose-300', legs.put),
+        mkRow('ATM', 'text-emerald-300', legs.atm),
+        mkRow('25Δ Call', 'text-cyan-300', legs.call),
+      ].join('');
+    }
   }
-  eqSlopeTargets.forEach(([sId, bId]) => {
-    const sEl = document.getElementById(sId);
-    const bEl = document.getElementById(bId);
-    if (sEl) sEl.textContent = sampleBadgeTxt;
-    if (bEl) bEl.innerHTML = eqRowsHtml;
-  });
+  if (eqSamplesEl) eqSamplesEl.textContent = sampleBadgeTxt;
+  if (eqHeadEl) eqHeadEl.innerHTML = eqHeadHtml;
+  if (eqBodyEl) eqBodyEl.innerHTML = eqRowsHtml;
 
   // Pill & Header Badge styling
   const setups = Array.isArray(vp.setups) ? vp.setups : [];
@@ -9406,164 +9466,11 @@ function updateUI(data) {
           }
         }
         if (cardRr) cardRr.removeAttribute('title');
+        lastRr25Payload = rrData;
+        lastRr25RefCloses = data.reference_closes || null;
+        renderRr25Popover(rrData, data.reference_closes);
 
-        // Populate Constant-30D Smile Popover (#popover-rr25)
-        const setEl = (id, txt, cls) => {
-          const el = document.getElementById(id);
-          if (el) {
-            el.textContent = txt;
-            if (cls) el.className = cls;
-          }
-        };
-
-        const popTitle = document.getElementById('pop-rr25-title');
-        if (popTitle) popTitle.innerHTML = `<span>⚖️</span><span>SPX Constant-30D 25Δ Skew</span>`;
-
-        const popBadge = document.getElementById('pop-rr25-badge');
-        if (popBadge) {
-          popBadge.textContent = (rrData && rrData.badge) ? rrData.badge : rrRegime;
-          if (rrRegime === 'EXTREME') {
-            popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-red-900 text-red-200 border border-red-500 animate-pulse';
-          } else if (rrRegime === 'ELEVATED') {
-            popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-amber-950/70 text-amber-300 border border-amber-800/60';
-          } else if (rrRegime === 'COMPLACENT') {
-            popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-cyan-950/70 text-cyan-300 border border-cyan-800/60';
-          } else {
-            popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700';
-          }
-        }
-
-        // Reference Spot Bar
-        setEl('pop-rr25-ref-label', 'SPX Ref');
-        const pop25RefPrice = document.getElementById('pop-rr25-ref-price');
-        if (pop25RefPrice) {
-          if (rrData && rrData.ref_spot) {
-            pop25RefPrice.textContent = fmtNum(rrData.ref_spot, 2);
-          } else if (data.reference_closes && data.reference_closes.spx) {
-            pop25RefPrice.textContent = fmtNum(data.reference_closes.spx, 2);
-          }
-        }
-        const pop25RefBadge = document.getElementById('pop-rr25-ref-mode-badge');
-        const pop25RefSub = document.getElementById('pop-rr25-ref-sub');
-        if (pop25RefBadge && pop25RefSub) {
-          const mode = (rrData && rrData.ref_mode) || 'session_close';
-          const timeStr = (rrData && rrData.ref_time) ? ` @ ${rrData.ref_time}` : '';
-          if (mode === 'live_spot' || mode === 'spot') {
-            pop25RefBadge.textContent = 'Live Spot';
-            pop25RefBadge.className = 'text-[9px] px-1 py-0.2 rounded font-semibold bg-cyan-950 text-cyan-300 border border-cyan-700';
-            pop25RefSub.textContent = `Recalibrated to live spot & VIX${timeStr}`;
-            pop25RefSub.className = 'text-[9px] text-cyan-400 font-mono mt-0.5';
-          } else {
-            pop25RefBadge.textContent = 'Close';
-            pop25RefBadge.className = 'text-[9px] px-1 py-0.2 rounded font-semibold bg-slate-800 text-slate-300 border border-slate-700';
-            pop25RefSub.textContent = `Session close baseline${timeStr} (strikes fixed)`;
-            pop25RefSub.className = 'text-[9px] text-slate-500 font-mono mt-0.5';
-          }
-        }
-
-        // 3-Column Metrics Strip
-        setEl('pop-rr25-norm', normRr !== null ? fmtNum(normRr, 2) : '-.--');
-        setEl('pop-rr25-ratio', skewRatio !== null ? `Ratio ${fmtNum(skewRatio, 2)}x` : 'Ratio -.--x');
-        setEl('pop-rr25-skew', rawRr !== null && rawRr !== undefined ? `${fmtPts(rawRr)} pts` : '+--.-- pts');
-        setEl('pop-rr25-slope', normSlope !== null ? `Slope ${fmtNum(normSlope * 100, 2)}%/1%` : 'Slope -.--/1%');
-        setEl('pop-rr25-bf', butterfly !== null ? `${butterfly >= 0 ? '+' : ''}${fmtNum(butterfly, 2)} pts` : '+--.-- pts');
-        setEl('pop-rr25-bf-norm', bfNorm !== null ? `${bfNorm >= 0 ? '+' : ''}${fmtNum(bfNorm, 3)} / ATM` : '-.--- / ATM');
-
-        // Put Wing vs Call Wing Split
-        const driverCls = driver.includes('PUT')
-          ? 'px-1.5 py-0.5 rounded font-bold uppercase bg-rose-950/80 text-rose-300 border border-rose-700/70 text-[9px]'
-          : (driver.includes('CALL')
-            ? 'px-1.5 py-0.5 rounded font-bold uppercase bg-cyan-950/80 text-cyan-300 border border-cyan-700/70 text-[9px]'
-            : 'px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700 text-[9px]');
-        setEl('pop-rr25-driver', driver, driverCls);
-        setEl('pop-rr25-convexity', convexity);
-
-        const putPct = Math.max(5, Math.min(95, Math.round(putShare * 100)));
-        const callPct = 100 - putPct;
-        const putBarEl = document.getElementById('pop-rr25-put-bar');
-        const callBarEl = document.getElementById('pop-rr25-call-bar');
-        if (putBarEl) putBarEl.style.width = `${putPct}%`;
-        if (callBarEl) callBarEl.style.width = `${callPct}%`;
-
-        setEl('pop-rr25-put-wing', putWing !== null ? `Put: ${putWing >= 0 ? '+' : ''}${fmtNum(putWing, 1)} pts (${putPct}%)` : 'Put: +--.- pts');
-        setEl('pop-rr25-call-wing', callWing !== null ? `Call: ${callWing >= 0 ? '+' : ''}${fmtNum(callWing, 1)} pts (${callPct}%)` : 'Call: +--.- pts');
-
-        // Tenor Weights & 30D ATM
-        if (rrData && rrData.tenors && rrData.tenors.near && rrData.tenors.far && rrData.weights) {
-          const nDte = rrData.tenors.near.dte;
-          const fDte = rrData.tenors.far.dte;
-          const nw = Math.round((rrData.weights.near || 0) * 100);
-          const fw = Math.round((rrData.weights.far || 0) * 100);
-          setEl('pop-rr25-weights', `T1 ${nDte}d (${nw}%) + T2 ${fDte}d (${fw}%) → 30D`);
-        } else if (rrData && rrData.dte) {
-          setEl('pop-rr25-weights', `Single Tenor: ${rrData.dte} DTE`);
-        }
-        setEl('pop-rr25-atm-iv', `30D ATM: ${atmIv !== null ? fmtNum(atmIv, 1) + '%' : '--.-%'}${rrData && rrData.atm_estimated ? ' (est)' : ''}`);
-
-        // Dynamically render 3-leg smile rows (T1 Near + T2 Far)
-        const legsBody = document.getElementById('pop-rr25-legs-body');
-        if (legsBody && rrData && rrData.tenors) {
-          const rowsHtml = [];
-          const buildTenorRows = (tag, tObj) => {
-            if (!tObj) return;
-            const dStr = tObj.dte ? `${tObj.dte}d` : '--d';
-            const fmtD = (v, fallback) => (typeof v === 'number') ? `${v >= 0 ? '+' : ''}${fmtNum(v, 3)}` : fallback;
-            const fmtM = (v) => (typeof v === 'number') ? `$${fmtNum(v, 2)}` : '$--.--';
-            const fmtI = (v, est) => (typeof v === 'number') ? `${fmtNum(v, 1)}%${est ? '*' : ''}` : '--.-%';
-            rowsHtml.push(`
-              <tr class="bg-slate-950/60 text-slate-400">
-                <td colspan="5" class="py-0.5 px-1.5 text-[9px] font-bold tracking-wider uppercase">${tag} &bull; ${tObj.expiration ? fmtMaturity(tObj.expiration, null) : '--'} (${dStr}) &bull; Norm ${typeof tObj.norm_rr === 'number' ? fmtNum(tObj.norm_rr, 2) : '--'}</td>
-              </tr>
-              <tr>
-                <td class="py-0.5 px-1.5 text-emerald-400">+25Δ Call</td>
-                <td class="py-0.5 px-1.5 text-white">${tObj.call_strike ? tObj.call_strike + 'C' : '--'}</td>
-                <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtM(tObj.call_mid)}</td>
-                <td class="py-0.5 px-1.5 text-right text-cyan-300">${fmtI(tObj.call_iv, false)}</td>
-                <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtD(tObj.call_delta, '+0.250')}</td>
-              </tr>
-              <tr>
-                <td class="py-0.5 px-1.5 text-emerald-300">ATM Call</td>
-                <td class="py-0.5 px-1.5 text-white">${tObj.atm_strike ? tObj.atm_strike + 'C' : '--'}</td>
-                <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtM(tObj.atm_mid)}</td>
-                <td class="py-0.5 px-1.5 text-right text-emerald-300">${fmtI(tObj.atm_iv, tObj.atm_estimated)}</td>
-                <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtD(tObj.atm_delta, '+0.500')}</td>
-              </tr>
-              <tr>
-                <td class="py-0.5 px-1.5 text-rose-400">-25Δ Put</td>
-                <td class="py-0.5 px-1.5 text-white">${tObj.put_strike ? tObj.put_strike + 'P' : '--'}</td>
-                <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtM(tObj.put_mid)}</td>
-                <td class="py-0.5 px-1.5 text-right text-amber-300">${fmtI(tObj.put_iv, false)}</td>
-                <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtD(tObj.put_delta, '-0.250')}</td>
-              </tr>
-            `);
-          };
-          buildTenorRows('T1 Near', rrData.tenors.near);
-          buildTenorRows('T2 Far', rrData.tenors.far);
-          if (rowsHtml.length > 0) legsBody.innerHTML = rowsHtml.join('');
-        }
-
-        const popDesc = document.getElementById('pop-rr25-desc');
-        if (popDesc) {
-          const driverNote = driver.includes('PUT')
-            ? 'Put wing leads (downside hedging bid).'
-            : (driver.includes('CALL') ? 'Call wing leads (call overwriting/supply).' : 'Both wings balanced around ATM.');
-          if (rrRegime === 'EXTREME') {
-            popDesc.textContent = `Extreme normalized 30D skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote} ${convexity === 'FAT TAILS' ? 'Fat-tail wing convexity bid up.' : ''}`;
-          } else if (rrRegime === 'ELEVATED') {
-            popDesc.textContent = `Elevated normalized 30D skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote}`;
-          } else if (rrRegime === 'COMPLACENT') {
-            popDesc.textContent = `Compressed normalized 30D skew (${fmtNum(normRr, 2)}x ATM IV). Low crash-protection premium.`;
-          } else {
-            popDesc.textContent = `Normal 30D skew regime (${normRr !== null ? fmtNum(normRr, 2) : '--'}x ATM IV). ${driverNote}`;
-          }
-        }
-
-        setEl('pop-rr25-mat', rrData && rrData.is_constant_maturity ? 'Constant 30D Maturity' : `Single Expiry (${rrData && rrData.dte ? rrData.dte + 'D' : '--'})`);
-        const histDays = (rrData && typeof rrData.history_days === 'number') ? rrData.history_days : 0;
-        const pctRank = (rrData && typeof rrData.percentile === 'number') ? rrData.percentile : null;
-        setEl('pop-rr25-pct', pctRank !== null ? `1Y Pct: ${fmtNum(pctRank, 0)}th (${histDays}d)` : `History: ${histDays}/20d`);
-
-        // Card 7 regime styling strictly based on ATM-normalized regime
+        // Card 7 regime styling strictly based on ATM-normalized Constant-30D regime
         if (rrRegime === 'EXTREME') {
           if (cardRr) cardRr.className = 'relative group bg-red-950/30 border border-red-700 rounded-xl p-3 min-w-0 flex flex-col justify-between shadow-sm transition cursor-pointer select-none';
           tagRr.className = 'text-[9px] px-1.5 py-0.5 rounded bg-red-900 text-red-200 border border-red-500 font-bold uppercase animate-pulse whitespace-nowrap';
@@ -9582,6 +9489,9 @@ function updateUI(data) {
           rrValEl.className = 'text-lg xl:text-xl font-bold font-mono tracking-tight text-emerald-400 whitespace-nowrap';
         }
       } else {
+        lastRr25Payload = rrData || null;
+        lastRr25RefCloses = data.reference_closes || null;
+        renderRr25Popover(rrData, data.reference_closes);
         rrValEl.innerHTML = '-.-- <span class="text-[11px] font-normal text-slate-400">(--.-pt)</span>';
         tagRr.textContent = '---';
         tagRr.className = 'text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase font-semibold whitespace-nowrap';
@@ -11296,6 +11206,234 @@ function returnToLiveMode() {
   }
 }
 
+let activeRr25Tab = 'd30';
+let lastRr25Payload = null;
+let lastRr25RefCloses = null;
+
+function renderRr25Popover(rrData, refCloses) {
+  const setEl = (id, txt, cls) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.textContent = txt;
+      if (cls) el.className = cls;
+    }
+  };
+
+  const tenors = (rrData && rrData.tenors) ? rrData.tenors : {};
+  const d9Smile = tenors.d9 || null;
+  const d90Smile = tenors.d90 || null;
+
+  // Update tab DTE badges & active styling
+  setEl('tab-rr25-d9-dte', d9Smile && d9Smile.dte ? `(${d9Smile.dte}d)` : '(--d)');
+  setEl('tab-rr25-d90-dte', d90Smile && d90Smile.dte ? `(${d90Smile.dte}d)` : '(--d)');
+  document.querySelectorAll('.pop-rr25-tab').forEach(btn => {
+    const tKey = btn.getAttribute('data-rr25-tab');
+    const isAct = (tKey === activeRr25Tab);
+    if (isAct) {
+      btn.className = 'pop-rr25-tab py-1 px-2 rounded font-bold bg-amber-950/80 text-amber-200 border border-amber-700/70 transition cursor-pointer';
+    } else {
+      btn.className = 'pop-rr25-tab py-1 px-2 rounded font-semibold text-slate-400 hover:text-white hover:bg-slate-800/60 transition cursor-pointer';
+    }
+  });
+
+  const isD9 = (activeRr25Tab === 'd9');
+  const isD90 = (activeRr25Tab === 'd90');
+  const viewObj = isD9 ? d9Smile : (isD90 ? d90Smile : rrData);
+  const tenorTag = isD9 ? '9D' : (isD90 ? '3M' : '30D');
+
+  const popTitle = document.getElementById('pop-rr25-title');
+  if (popTitle) {
+    const titleTxt = isD9 ? 'SPX 9D 25Δ Skew (SPXW)' : (isD90 ? 'SPX 3M (~90D) 25Δ Skew' : 'SPX Constant-30D 25Δ Skew');
+    popTitle.innerHTML = `<span>⚖️</span><span>${titleTxt}</span>`;
+  }
+  const subTxt = isD9
+    ? 'ATM-Normalized Short-End Smile • 9D Weekly Horizon'
+    : (isD90 ? 'ATM-Normalized Quarter-Out Smile • ~90D Horizon' : 'ATM-Normalized Smile • 2-Expiry Variance Interpolated');
+  setEl('pop-rr25-subtitle', subTxt);
+  setEl('pop-rr25-skew-label', `Raw ${tenorTag} RR`);
+
+  const normRr = (viewObj && typeof viewObj.norm_rr === 'number') ? viewObj.norm_rr : null;
+  const rawRr = (viewObj && typeof viewObj.raw_rr === 'number') ? viewObj.raw_rr : ((viewObj && typeof viewObj.current === 'number') ? viewObj.current : null);
+  const atmIv = (viewObj && typeof viewObj.atm_iv === 'number') ? viewObj.atm_iv : null;
+  const putWing = (viewObj && typeof viewObj.put_wing === 'number') ? viewObj.put_wing : null;
+  const callWing = (viewObj && typeof viewObj.call_wing === 'number') ? viewObj.call_wing : null;
+  const butterfly = (viewObj && typeof viewObj.butterfly === 'number') ? viewObj.butterfly : null;
+  const bfNorm = (viewObj && typeof viewObj.butterfly_norm === 'number') ? viewObj.butterfly_norm : null;
+  const skewRatio = (viewObj && typeof viewObj.skew_ratio === 'number') ? viewObj.skew_ratio : null;
+  const normSlope = (viewObj && typeof viewObj.norm_slope === 'number') ? viewObj.norm_slope : null;
+  const putShare = (viewObj && typeof viewObj.put_share === 'number') ? viewObj.put_share : 0.5;
+  const driver = (viewObj && viewObj.driver) ? viewObj.driver : 'BALANCED SMILE';
+  const convexity = (viewObj && viewObj.convexity) ? viewObj.convexity : 'NORMAL CURVATURE';
+  const viewRegime = (viewObj && viewObj.regime) ? viewObj.regime : 'NORMAL';
+
+  const popBadge = document.getElementById('pop-rr25-badge');
+  if (popBadge) {
+    popBadge.textContent = (viewObj && viewObj.badge) ? viewObj.badge : (viewObj ? viewRegime : 'STANDBY');
+    if (!viewObj) {
+      popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-400 border border-slate-700';
+    } else if (viewRegime === 'EXTREME') {
+      popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-red-900 text-red-200 border border-red-500 animate-pulse';
+    } else if (viewRegime === 'ELEVATED') {
+      popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-amber-950/70 text-amber-300 border border-amber-800/60';
+    } else if (viewRegime === 'COMPLACENT') {
+      popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-cyan-950/70 text-cyan-300 border border-cyan-800/60';
+    } else {
+      popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700';
+    }
+  }
+
+  // Reference Spot Bar (shared across all 3 tabs)
+  setEl('pop-rr25-ref-label', 'SPX Ref');
+  const pop25RefPrice = document.getElementById('pop-rr25-ref-price');
+  if (pop25RefPrice) {
+    if (rrData && rrData.ref_spot) {
+      pop25RefPrice.textContent = fmtNum(rrData.ref_spot, 2);
+    } else if (refCloses && refCloses.spx) {
+      pop25RefPrice.textContent = fmtNum(refCloses.spx, 2);
+    }
+  }
+  const pop25RefBadge = document.getElementById('pop-rr25-ref-mode-badge');
+  const pop25RefSub = document.getElementById('pop-rr25-ref-sub');
+  if (pop25RefBadge && pop25RefSub) {
+    const mode = (rrData && rrData.ref_mode) || 'session_close';
+    const timeStr = (rrData && rrData.ref_time) ? ` @ ${rrData.ref_time}` : '';
+    if (mode === 'live_spot' || mode === 'spot') {
+      pop25RefBadge.textContent = 'Live Spot';
+      pop25RefBadge.className = 'text-[9px] px-1 py-0.2 rounded font-semibold bg-cyan-950 text-cyan-300 border border-cyan-700';
+      pop25RefSub.textContent = `Recalibrated to live spot & VIX${timeStr}`;
+      pop25RefSub.className = 'text-[9px] text-cyan-400 font-mono mt-0.5';
+    } else {
+      pop25RefBadge.textContent = 'Close';
+      pop25RefBadge.className = 'text-[9px] px-1 py-0.2 rounded font-semibold bg-slate-800 text-slate-300 border border-slate-700';
+      pop25RefSub.textContent = `Session close baseline${timeStr} (strikes fixed)`;
+      pop25RefSub.className = 'text-[9px] text-slate-500 font-mono mt-0.5';
+    }
+  }
+
+  // 3-Column Metrics Strip
+  setEl('pop-rr25-norm', normRr !== null ? fmtNum(normRr, 2) : '-.--');
+  setEl('pop-rr25-ratio', skewRatio !== null ? `Ratio ${fmtNum(skewRatio, 2)}x` : 'Ratio -.--x');
+  setEl('pop-rr25-skew', rawRr !== null && rawRr !== undefined ? `${fmtPts(rawRr)} pts` : '+--.-- pts');
+  setEl('pop-rr25-slope', normSlope !== null ? `Slope ${fmtNum(normSlope * 100, 2)}%/1%` : 'Slope -.--/1%');
+  setEl('pop-rr25-bf', butterfly !== null ? `${butterfly >= 0 ? '+' : ''}${fmtNum(butterfly, 2)} pts` : '+--.-- pts');
+  setEl('pop-rr25-bf-norm', bfNorm !== null ? `${bfNorm >= 0 ? '+' : ''}${fmtNum(bfNorm, 3)} / ATM` : '-.--- / ATM');
+
+  // Put Wing vs Call Wing Split
+  const driverCls = driver.includes('PUT')
+    ? 'px-1.5 py-0.5 rounded font-bold uppercase bg-rose-950/80 text-rose-300 border border-rose-700/70 text-[9px]'
+    : (driver.includes('CALL')
+      ? 'px-1.5 py-0.5 rounded font-bold uppercase bg-cyan-950/80 text-cyan-300 border border-cyan-700/70 text-[9px]'
+      : 'px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700 text-[9px]');
+  setEl('pop-rr25-driver', driver, driverCls);
+  setEl('pop-rr25-convexity', convexity);
+
+  const putPct = Math.max(5, Math.min(95, Math.round(putShare * 100)));
+  const callPct = 100 - putPct;
+  const putBarEl = document.getElementById('pop-rr25-put-bar');
+  const callBarEl = document.getElementById('pop-rr25-call-bar');
+  if (putBarEl) putBarEl.style.width = `${putPct}%`;
+  if (callBarEl) callBarEl.style.width = `${callPct}%`;
+
+  setEl('pop-rr25-put-wing', putWing !== null ? `Put: ${putWing >= 0 ? '+' : ''}${fmtNum(putWing, 1)} pts (${putPct}%)` : 'Put: +--.- pts (--%)');
+  setEl('pop-rr25-call-wing', callWing !== null ? `Call: ${callWing >= 0 ? '+' : ''}${fmtNum(callWing, 1)} pts (${callPct}%)` : 'Call: +--.- pts (--%)');
+
+  // Tenor Weights / Maturity header & ATM IV
+  if (isD9 || isD90) {
+    const expLabel = (viewObj && viewObj.expiration) ? fmtMaturity(viewObj.expiration, viewObj.dte) : (isD9 ? '9D SPXW' : '3M (~90D) SPX');
+    setEl('pop-rr25-weights', `${tenorTag} Expiry: ${expLabel}`);
+  } else if (tenors.near && tenors.far && rrData && rrData.weights) {
+    const nDte = tenors.near.dte;
+    const fDte = tenors.far.dte;
+    const nw = Math.round((rrData.weights.near || 0) * 100);
+    const fw = Math.round((rrData.weights.far || 0) * 100);
+    setEl('pop-rr25-weights', `T1 ${nDte}d (${nw}%) + T2 ${fDte}d (${fw}%) → 30D`);
+  } else if (rrData && rrData.dte) {
+    setEl('pop-rr25-weights', `Single Tenor: ${rrData.dte} DTE`);
+  } else {
+    setEl('pop-rr25-weights', 'T1 --d (--%) + T2 --d (--%) → 30D');
+  }
+  setEl('pop-rr25-atm-iv', `${tenorTag} ATM: ${atmIv !== null ? fmtNum(atmIv, 1) + '%' : '--.-%'}${viewObj && viewObj.atm_estimated ? ' (est)' : ''}`);
+
+  // Option Legs Table
+  const legsBody = document.getElementById('pop-rr25-legs-body');
+  if (legsBody) {
+    const rowsHtml = [];
+    const buildTenorRows = (tag, tObj) => {
+      if (!tObj) return;
+      const dStr = tObj.dte ? `${tObj.dte}d` : '--d';
+      const fmtD = (v, fallback) => (typeof v === 'number') ? `${v >= 0 ? '+' : ''}${fmtNum(v, 3)}` : fallback;
+      const fmtM = (v) => (typeof v === 'number') ? `$${fmtNum(v, 2)}` : '$--.--';
+      const fmtI = (v, est) => (typeof v === 'number') ? `${fmtNum(v, 1)}%${est ? '*' : ''}` : '--.-%';
+      rowsHtml.push(`
+        <tr class="bg-slate-950/60 text-slate-400">
+          <td colspan="5" class="py-0.5 px-1.5 text-[9px] font-bold tracking-wider uppercase">${tag} &bull; ${tObj.expiration ? fmtMaturity(tObj.expiration, null) : '--'} (${dStr}) &bull; Norm ${typeof tObj.norm_rr === 'number' ? fmtNum(tObj.norm_rr, 2) : '--'}</td>
+        </tr>
+        <tr>
+          <td class="py-0.5 px-1.5 text-emerald-400">+25Δ Call</td>
+          <td class="py-0.5 px-1.5 text-white">${tObj.call_strike ? tObj.call_strike + 'C' : '--'}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtM(tObj.call_mid)}</td>
+          <td class="py-0.5 px-1.5 text-right text-cyan-300">${fmtI(tObj.call_iv, false)}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtD(tObj.call_delta, '+0.250')}</td>
+        </tr>
+        <tr>
+          <td class="py-0.5 px-1.5 text-emerald-300">ATM Call</td>
+          <td class="py-0.5 px-1.5 text-white">${tObj.atm_strike ? tObj.atm_strike + 'C' : '--'}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtM(tObj.atm_mid)}</td>
+          <td class="py-0.5 px-1.5 text-right text-emerald-300">${fmtI(tObj.atm_iv, tObj.atm_estimated)}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtD(tObj.atm_delta, '+0.500')}</td>
+        </tr>
+        <tr>
+          <td class="py-0.5 px-1.5 text-rose-400">-25Δ Put</td>
+          <td class="py-0.5 px-1.5 text-white">${tObj.put_strike ? tObj.put_strike + 'P' : '--'}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtM(tObj.put_mid)}</td>
+          <td class="py-0.5 px-1.5 text-right text-amber-300">${fmtI(tObj.put_iv, false)}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtD(tObj.put_delta, '-0.250')}</td>
+        </tr>
+      `);
+    };
+    if (isD9) {
+      buildTenorRows('9D SPXW', d9Smile);
+    } else if (isD90) {
+      buildTenorRows('3M SPX', d90Smile);
+    } else {
+      buildTenorRows('T1 Near', tenors.near);
+      buildTenorRows('T2 Far', tenors.far);
+    }
+    legsBody.innerHTML = rowsHtml.length > 0
+      ? rowsHtml.join('')
+      : `<tr><td colspan="5" class="py-2 px-1.5 text-center text-slate-500">Waiting for IBKR ${tenorTag} option chain Greeks...</td></tr>`;
+  }
+
+  const popDesc = document.getElementById('pop-rr25-desc');
+  if (popDesc) {
+    if (!viewObj || normRr === null) {
+      popDesc.textContent = `ATM-normalized ${tenorTag} 25Δ skew removes volatility level distortion and separates downside crash demand from upside call overwriting.`;
+    } else {
+      const driverNote = driver.includes('PUT')
+        ? 'Put wing leads (downside hedging bid).'
+        : (driver.includes('CALL') ? 'Call wing leads (call overwriting/supply).' : 'Both wings balanced around ATM.');
+      if (viewRegime === 'EXTREME') {
+        popDesc.textContent = `Extreme normalized ${tenorTag} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote} ${convexity === 'FAT TAILS' ? 'Fat-tail wing convexity bid up.' : ''}`;
+      } else if (viewRegime === 'ELEVATED') {
+        popDesc.textContent = `Elevated normalized ${tenorTag} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote}`;
+      } else if (viewRegime === 'COMPLACENT') {
+        popDesc.textContent = `Compressed normalized ${tenorTag} skew (${fmtNum(normRr, 2)}x ATM IV). Low crash-protection premium.`;
+      } else {
+        popDesc.textContent = `Normal ${tenorTag} skew regime (${fmtNum(normRr, 2)}x ATM IV). ${driverNote}`;
+      }
+    }
+  }
+
+  if (isD9 || isD90) {
+    setEl('pop-rr25-mat', `${tenorTag} Expiry (${viewObj && viewObj.dte ? viewObj.dte + 'D' : '--'})`);
+  } else {
+    setEl('pop-rr25-mat', rrData && rrData.is_constant_maturity ? 'Constant 30D Maturity' : `Single Expiry (${rrData && rrData.dte ? rrData.dte + 'D' : '--'})`);
+  }
+  const histDays = (rrData && typeof rrData.history_days === 'number') ? rrData.history_days : 0;
+  const pctRank = (rrData && typeof rrData.percentile === 'number') ? rrData.percentile : null;
+  setEl('pop-rr25-pct', pctRank !== null ? `1Y Pct: ${fmtNum(pctRank, 0)}th (${histDays}d)` : `History: ${histDays}/20d`);
+}
+
 function setupRiskReversalPopovers() {
   const popover25 = document.getElementById('popover-rr25');
   const popover4m = document.getElementById('popover-rr4m');
@@ -11363,6 +11501,17 @@ function setupRiskReversalPopovers() {
   attachPopoverHandler('card-term-structure', 'popover-vix-futures', 'btn-close-futures-popover');
   attachPopoverHandler('card-vix-fair', 'popover-fair-vix', 'btn-close-fair-vix-popover');
   attachPopoverHandler('card-overvix-residual', 'popover-overvix-shield', 'btn-close-ov-popover');
+
+  document.querySelectorAll('.pop-rr25-tab').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const targetTab = btn.getAttribute('data-rr25-tab');
+      if (targetTab && ['d9', 'd30', 'd90'].includes(targetTab)) {
+        activeRr25Tab = targetTab;
+        renderRr25Popover(lastRr25Payload, lastRr25RefCloses);
+      }
+    });
+  });
 
   const btnToggleCalMode = document.getElementById('btn-toggle-ov-cal-mode');
   if (btnToggleCalMode) {

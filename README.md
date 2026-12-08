@@ -69,10 +69,10 @@ The **Overvix Terminal** tracks the live relationship between index spot moves, 
   - Click any bar on the chart (`Anchor`) or toggle `Daily` (Daily Reset anchored to each prior official close) with zero-aligned dual Y-axes.
   - Computes post-anchor Overvix residual (plus Gap vs Intraday split on 1D Daily mode), elapsed time, and whether vol crushed first (`VOL CRUSH LEADING`) or equities rebounded first (`EQUITIES LEADING`).
 
-### 5. Constant-30D 25Δ & 4M Volatility Smile / Skew Engine (`skew_engine.py`)
-- Streams live SPX option chain strikes via IBKR, bracketing `Near <= 30 DTE` and `Far > 30 DTE` expirations plus a ~4-month (`4M`) tenor.
-- Computes ATM-normalized 25Δ Risk Reversal (`RR / ATM IV`), Put/Call Wing shares, 25Δ Butterfly tail curvature, log-strike slope, and daily EOD history in `data/skew_history.json` (empirical percentile rank after 20+ sessions).
-- Includes an **Equal-Delta Term Slope** table inside both the 25Δ RR and 4M RR popovers showing `Near` vs `Far` vs `4M` IV for `25Δ Put`, `ATM`, and `25Δ Call` along with intraday delta shifts (`Near−Far` and `30−4M`).
+### 5. Constant-30D 25Δ Smile, 9D/30D/90D Equal-Delta Surface & 4M Wing Skew (`skew_engine.py`)
+- **Constant-30D 25Δ Smile**: Streams live `Near <= 30 DTE` and `Far > 30 DTE` SPX option chains (~25Δ Put, ATM, ~25Δ Call), variance-interpolates to constant 30D, and computes ATM-normalized 25Δ Risk Reversal (`RR / ATM IV`), Put/Call Wing shares, 25Δ Butterfly tail curvature, and log-strike slope with EOD history in `data/skew_history.json` (empirical percentile rank after 20+ sessions).
+- **Equal-Delta Surface (`9D / 30D / 90D` inside `25Δ RR` popover)**: Also subscribes to a ~9D `SPXW` and ~90D `SPX` 25Δ smile triplet (`25Δ Put`, `ATM`, `25Δ Call`), comparing `9D` vs `30D` vs `90D` IVs and raw 25Δ RR alongside intraday `9−30` and `30−90` delta shifts.
+- **4M Wing Risk Reversal (`4M RR` popover)**: Streams a ~4-month SPX option pair at fixed moneyness (`+10%` OTM Call / `-15%` OTM Put), reporting wing IV skew and net credit/cash.
 - Supports manual on-demand recalibration via `POST /api/recalibrate_25d_skew` and `POST /api/recalibrate_4m_skew`.
 
 ### 6. Close-Only Spot-Vol Swing Divergence Engine (`swing_divergence_engine.py`)
@@ -88,7 +88,7 @@ The **Overvix Terminal** tracks the live relationship between index spot moves, 
   3. **Cheap Upside Gamma Squeeze** (Stressed tape + exhaustion trigger + steep 25Δ skew / cheap upside call wings)
   4. **Coiled Pre-Shock Convexity** (Steep contango + cheap vol vs Fair/HAR-RV + coiled `COR1M` or bearish swing div + quiet VVIX/wings)
   5. **Downside Vega Flow** (Two-phase detector: `ACCELERATING` vega surge vs `MONETIZE` spike exhaustion)
-  6. **Equal-Delta Term Rotation** (Live IBKR 1-minute ring buffer monitoring intraday cross-tenor 25Δ Put/Call/ATM rotation)
+  6. **Equal-Delta Term Rotation** (Live IBKR 1-minute ring buffer monitoring intraday `9D / 30D / 90D` 25Δ Put/Call/ATM rotation)
 - Applies hard veto guards (e.g., Full Backwardation, Calendar Artifact Shield, Stress Already Priced), cross-setup tension warnings, and optional `VoiceManager` speech alerts.
 
 ### 8. Cross-Market Monitors, Historical Replay & PWA
@@ -151,7 +151,7 @@ Enable the following **North America (Non-Professional)** subscriptions in IBKR 
 | IBKR Subscription | Monthly Fee | Symbols / Features Covered |
 | :--- | :--- | :--- |
 | `US Securities Snapshot and Futures Value Bundle (NP,L1)` | `USD 10.00 / Month` *(waived at $30+ monthly commissions)* | `SPX`, Cboe indices (`VIX`, `VIX3M`/`VXV`, `VIX9D`, `VVIX`, `VXN`, `COR1M`), CME `ES` futures (GTH), and base bundle required for Options Add-On |
-| `US Equity and Options Add-On Streaming Bundle (NP)` | `USD 4.50 / Month` | Live `SPX` option chains (Constant-30D 25Δ & 4M Risk Reversal, Equal-Delta Term Slope) |
+| `US Equity and Options Add-On Streaming Bundle (NP)` | `USD 4.50 / Month` | Live `SPX` option chains (Constant-30D 25Δ Smile, Equal-Delta Term Slope, and 4M +10%/-15% Wing RR) |
 | `CFE Enhanced (NP,L1)` | `USD 4.50 / Month` | Live CFE VIX futures (`VX1..VXn`) for the VIX Futures Curve & `VX30` confirmation |
 | `NASDAQ Global Index Data Service (NP)` | `USD 3.50 / Month` | `NDX` (Nasdaq-100 Index) for the `NDX / VXN` view |
 
@@ -241,7 +241,7 @@ python dashboard.py --port 4001 --web-port 8080 --client-id 42 --open-browser
 | `/api/session?date=YYYY-MM-DD` | `GET` | Fetches or loads cached 1-minute historical replay for `YYYY-MM-DD`. |
 | `/api/config` | `POST` | Updates persisted settings in [`data/user_config.json`](data/user_config.json) (`spx_threshold`, `ndx_threshold`, `window`, `interval`, `vrp_mode`, `vrp_fixed_pts`, `fair_vix_blend`, `overvix_cal_mode`, and Swing Divergence parameters). |
 | `/api/recalibrate_25d_skew` | `POST` | Recalibrates Constant-30D 25Δ option strikes (`asset`, `mode`: `spot` / `reset`). |
-| `/api/recalibrate_4m_skew` | `POST` | Recalibrates 4M 25Δ option strikes (`asset`, `mode`: `spot` / `reset`). |
+| `/api/recalibrate_4m_skew` | `POST` | Recalibrates 4M wing (`+10%` Call / `-15%` Put) strikes (`asset`, `mode`: `spot` / `reset`). |
 | `/ws/live` | `WebSocket` | Real-time JSON stream pushing market ticks, Fair VIX, Term Structure, Skew, Swing Divergence, and Vol Playbook updates. |
 
 ---
@@ -254,7 +254,7 @@ overvix/
 ├── dashboard.py                    # Main FastAPI server, IBKR data loop, WebSocket broadcaster
 ├── fair_vix_engine.py              # PDV-4, constrained quadratic DD Fair VIX, HAR-RV & RV
 ├── calendar_artifact_engine.py     # Calendar drift estimation, NYSE/Cboe calendar, VX30 confirmation
-├── skew_engine.py                  # Constant-30D 25Δ & 4M volatility smile + EOD skew history
+├── skew_engine.py                  # Constant-30D 25Δ volatility smile + EOD skew history
 ├── swing_divergence_engine.py      # Causal close-only Spot-Vol swing divergence scanner
 ├── vol_playbook_engine.py          # Forward vol, Eq-Delta rotation ring, 6-setup Playbook Radar
 ├── session_history.py              # Historical 1-min session fetcher, normalizer & disk cache

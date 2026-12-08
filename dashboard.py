@@ -82,6 +82,7 @@ from skew_engine import (
     interpolate_constant_30d,
     record_skew_history,
     select_constant_30d_expirations,
+    select_target_dte_expiration,
 )
 from calendar_artifact_engine import (
     fit_calendar_vix_effect,
@@ -171,6 +172,7 @@ class DashboardState:
         self.cor1m_val: Optional[float] = None
         self.spx_rr_val: Optional[float] = None
         self.spx_rr_chain_strikes: Optional[List[float]] = None
+        self.spx_rr_spxw_strikes: Optional[List[float]] = None
         self.spx_rr_trading_class: str = 'SPX'
         self.spx_rr_tenor_cache: Dict[str, Dict[str, Any]] = {}
         self.spx_rr_cached_payload: Optional[Dict[str, Any]] = None
@@ -632,6 +634,113 @@ async def resolve_front_es_contract(ib_client) -> Optional[Any]:
         return None
 
 
+async def _qualify_rr_tenor_roles(
+    ib_client,
+    meta_roles: List[Tuple[str, str, int, str, Tuple[float, float, float]]],
+) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str, int, str, Tuple[float, float, float]]]]:
+    """
+    Qualify 3-leg (Put, ATM, Call) SPX smile tenors and subscribe via `reqMktData`
+    (deduplicated by `conId`). Automatically retries nearest 25-pt / 50-pt strikes
+    when an individual expiration lacks 5-pt or 25-pt wing strikes.
+    """
+    if not meta_roles or ib_client is None:
+        return {}, meta_roles
+
+    q_map: Dict[Tuple[str, float, str, str], Any] = {}
+    q_map_fallback: Dict[Tuple[str, float, str], Any] = {}
+
+    def _index_qualified(qualified_list):
+        for qc in (qualified_list or []):
+            if qc and getattr(qc, 'conId', 0):
+                e_k = str(qc.lastTradeDateOrContractMonth)[:8]
+                s_k = float(qc.strike)
+                r_k = str(qc.right)
+                tc_k = str(getattr(qc, 'tradingClass', '') or '')
+                q_map[(e_k, s_k, r_k, tc_k)] = qc
+                q_map_fallback.setdefault((e_k, s_k, r_k), qc)
+
+    def _lookup(exp_s: str, strike_v: float, right: str, tc_r: str):
+        return q_map.get((exp_s, float(strike_v), right, tc_r)) or q_map_fallback.get((exp_s, float(strike_v), right))
+
+    opts_init = []
+    seen_req = set()
+    for _, exp_s, _, tc_r, (put_k, atm_k, call_k) in meta_roles:
+        for strike_v, right in ((put_k, 'P'), (atm_k, 'C'), (call_k, 'C')):
+            req_k = (exp_s, float(strike_v), right, tc_r)
+            if req_k not in seen_req:
+                seen_req.add(req_k)
+                opts_init.append(Option('SPX', exp_s, float(strike_v), right, 'SMART', tradingClass=tc_r))
+
+    if opts_init:
+        _index_qualified(await ib_client.qualifyContractsAsync(*opts_init))
+
+    retry_opts = []
+    leg_candidates: Dict[Tuple[str, str, float, str, str], List[float]] = {}
+    for _, exp_s, _, tc_r, (put_k, atm_k, call_k) in meta_roles:
+        for strike_v, right in ((put_k, 'P'), (atm_k, 'C'), (call_k, 'C')):
+            if _lookup(exp_s, strike_v, right, tc_r) is not None:
+                continue
+            cands: List[float] = []
+            for g in (25.0, 50.0):
+                snapped = float(round(float(strike_v) / g) * g)
+                if abs(snapped - float(strike_v)) > 1e-6 and snapped not in cands:
+                    cands.append(snapped)
+            leg_candidates[(exp_s, float(strike_v), right, tc_r)] = cands
+            for cs in cands:
+                req_k = (exp_s, cs, right, tc_r)
+                if req_k not in seen_req:
+                    seen_req.add(req_k)
+                    retry_opts.append(Option('SPX', exp_s, cs, right, 'SMART', tradingClass=tc_r))
+
+    if retry_opts:
+        _index_qualified(await ib_client.qualifyContractsAsync(*retry_opts))
+
+    tickers_by_conid: Dict[int, Any] = {}
+    def _sub_opt(contract_obj):
+        if not contract_obj:
+            return None
+        cid = getattr(contract_obj, 'conId', None)
+        if cid and cid in tickers_by_conid:
+            return tickers_by_conid[cid]
+        t_obj = ib_client.reqMktData(contract_obj, '106', False, False)
+        if cid:
+            tickers_by_conid[cid] = t_obj
+        return t_obj
+
+    new_tenors: Dict[str, Dict[str, Any]] = {}
+    resolved_meta: List[Tuple[str, str, int, str, Tuple[float, float, float]]] = []
+    for role, exp_s, dte_v, tc_r, (put_k, atm_k, call_k) in meta_roles:
+        def _resolve_leg(orig_k: float, right: str) -> Tuple[Optional[Any], float]:
+            c_obj = _lookup(exp_s, orig_k, right, tc_r)
+            if c_obj is not None:
+                return c_obj, float(getattr(c_obj, 'strike', orig_k))
+            for cs in leg_candidates.get((exp_s, float(orig_k), right, tc_r), []):
+                c_obj = _lookup(exp_s, cs, right, tc_r)
+                if c_obj is not None:
+                    return c_obj, float(getattr(c_obj, 'strike', cs))
+            return None, float(orig_k)
+
+        pc, eff_put_k = _resolve_leg(put_k, 'P')
+        ac, eff_atm_k = _resolve_leg(atm_k, 'C')
+        cc, eff_call_k = _resolve_leg(call_k, 'C')
+        resolved_meta.append((role, exp_s, dte_v, tc_r, (eff_put_k, eff_atm_k, eff_call_k)))
+        if pc and cc:
+            new_tenors[role] = {
+                "exp": exp_s,
+                "dte": dte_v,
+                "trading_class": tc_r,
+                "strikes": (eff_put_k, eff_atm_k, eff_call_k),
+                "put_contract": pc,
+                "atm_contract": ac,
+                "call_contract": cc,
+                "put_ticker": _sub_opt(pc),
+                "atm_ticker": _sub_opt(ac),
+                "call_ticker": _sub_opt(cc),
+            }
+
+    return new_tenors, resolved_meta
+
+
 async def resolve_and_subscribe_rr_contracts(ib_client):
     """
     Resolve and subscribe to SPX Constant-30D 25Δ Smile (2 bracketing expirations x 3 legs: Put, ATM, Call)
@@ -639,41 +748,58 @@ async def resolve_and_subscribe_rr_contracts(ib_client):
     """
     today = datetime.now().date()
 
-    # 1. SPX Constant-30D 25Δ Volatility Smile (Near <= 30D, Far > 30D; 3 legs each)
+    # 1. SPX Equal-Delta 25Δ Volatility Surface (9D SPXW, Constant-30D Near/Far SPX, 90D SPX)
     try:
         if state.spx_contract and state.spx_contract.conId:
             chains = await ib_client.reqSecDefOptParamsAsync('SPX', '', 'IND', state.spx_contract.conId)
-            spx_chain = (
-                next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPX'), None)
-                or next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPXW'), None)
-                or (chains[0] if chains else None)
-            )
+            spx_monthly = next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPX'), None)
+            spxw_weekly = next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPXW'), None)
+            spx_chain = spx_monthly or spxw_weekly or (chains[0] if chains else None)
             if spx_chain:
                 tc = spx_chain.tradingClass or 'SPX'
-                chain_strikes = sorted({float(k) for k in (spx_chain.strikes or []) if k and float(k) > 0})
-                state.spx_rr_chain_strikes = chain_strikes
+                spx_strikes = sorted({float(k) for k in (spx_chain.strikes or []) if k and float(k) > 0})
+                spxw_strikes = sorted({float(k) for k in ((spxw_weekly.strikes if spxw_weekly else spx_chain.strikes) or []) if k and float(k) > 0})
+                state.spx_rr_chain_strikes = spx_strikes
+                state.spx_rr_spxw_strikes = spxw_strikes
                 state.spx_rr_trading_class = tc
 
                 spx_spot = state.latest_spx_close if (state.latest_spx_close and state.latest_spx_close > 0) else 7180.0
-                vol_ref = state.latest_vix_close if (state.latest_vix_close and state.latest_vix_close > 0) else 20.0
+                vol_30_ref = state.latest_vix_close if (state.latest_vix_close and state.latest_vix_close > 0) else 20.0
+                vol_9_ref = state.latest_vix9d_close if (state.latest_vix9d_close and state.latest_vix9d_close > 0) else vol_30_ref
+                vol_90_ref = state.latest_vix3m_close if (state.latest_vix3m_close and state.latest_vix3m_close > 0) else vol_30_ref
 
                 selected = select_constant_30d_expirations(spx_chain.expirations, today)
                 # Fallback to SPXW if standard SPX monthly chain missed a bracket
-                if (selected.get("near") is None or selected.get("far") is None) and tc == 'SPX':
-                    spxw_chain = next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPXW'), None)
-                    if spxw_chain:
-                        selected_w = select_constant_30d_expirations(spxw_chain.expirations, today)
-                        if selected_w.get("near") and selected_w.get("far"):
-                            selected = selected_w
-                            tc = 'SPXW'
-                            chain_strikes = sorted({float(k) for k in (spxw_chain.strikes or []) if k and float(k) > 0})
-                            state.spx_rr_chain_strikes = chain_strikes
-                            state.spx_rr_trading_class = tc
+                tc_30 = tc
+                strikes_30 = spx_strikes
+                if (selected.get("near") is None or selected.get("far") is None) and tc == 'SPX' and spxw_weekly:
+                    selected_w = select_constant_30d_expirations(spxw_weekly.expirations, today)
+                    if selected_w.get("near") and selected_w.get("far"):
+                        selected = selected_w
+                        tc_30 = 'SPXW'
+                        strikes_30 = spxw_strikes
+                        state.spx_rr_trading_class = 'SPXW'
 
-                opts_to_qualify = []
+                d9_chain = spxw_weekly or spx_chain
+                d9_tc = d9_chain.tradingClass or 'SPXW'
+                d9_sel = select_target_dte_expiration(d9_chain.expirations, today, target_dte=9, min_dte=5, max_dte=15)
+                if d9_sel is None and d9_chain is not spx_chain:
+                    d9_tc = tc
+                    d9_sel = select_target_dte_expiration(spx_chain.expirations, today, target_dte=9, min_dte=5, max_dte=15)
+
+                d90_chain = spx_monthly or spx_chain
+                d90_tc = d90_chain.tradingClass or 'SPX'
+                d90_sel = select_target_dte_expiration(d90_chain.expirations, today, target_dte=90, min_dte=65, max_dte=120)
+
+                role_configs = [
+                    ("d9",   d9_sel,               d9_tc,  spxw_strikes if d9_tc == 'SPXW' else spx_strikes, 5.0 if d9_tc == 'SPXW' else 25.0, vol_9_ref),
+                    ("near", selected.get("near"), tc_30,  strikes_30,                                        5.0 if tc_30 == 'SPXW' else 25.0, vol_30_ref),
+                    ("far",  selected.get("far"),  tc_30,  strikes_30,                                        5.0 if tc_30 == 'SPXW' else 25.0, vol_30_ref),
+                    ("d90",  d90_sel,              d90_tc, spx_strikes,                                       25.0,                             vol_90_ref),
+                ]
+
                 meta_roles = []
-                for role in ("near", "far"):
-                    sel = selected.get(role)
+                for role, sel, tc_def, r_strikes, r_step, r_vol in role_configs:
                     if not sel:
                         continue
                     exp_str, dte_val = sel
@@ -681,58 +807,28 @@ async def resolve_and_subscribe_rr_contracts(ib_client):
                     existing = state.spx_rr_tenors.get(role)
                     if existing and existing.get("exp") == exp_str and existing.get("strikes"):
                         put_k, atm_k, call_k = existing["strikes"]
-                        tc_role = existing.get("trading_class", tc)
+                        tc_role = existing.get("trading_class", tc_def)
                     else:
                         put_k, atm_k, call_k = compute_25d_smile_strikes(
-                            spx_spot, vol_ref, dte_val, available_strikes=chain_strikes, step=25.0
+                            spx_spot, r_vol, dte_val, available_strikes=r_strikes, step=r_step
                         )
-                        tc_role = tc
-                    opts_to_qualify.extend([
-                        Option('SPX', exp_str, put_k, 'P', 'SMART', tradingClass=tc_role),
-                        Option('SPX', exp_str, atm_k, 'C', 'SMART', tradingClass=tc_role),
-                        Option('SPX', exp_str, call_k, 'C', 'SMART', tradingClass=tc_role),
-                    ])
+                        tc_role = tc_def
                     meta_roles.append((role, exp_str, dte_val, tc_role, (put_k, atm_k, call_k)))
 
-                if opts_to_qualify:
-                    qualified = await ib_client.qualifyContractsAsync(*opts_to_qualify)
-                    # Build lookup by (exp, strike, right) so partial failures don't shift legs
-                    q_map = {}
-                    for qc in (qualified or []):
-                        if qc and getattr(qc, 'conId', 0):
-                            q_map[(str(qc.lastTradeDateOrContractMonth)[:8], float(qc.strike), str(qc.right))] = qc
-
-                    new_tenors: Dict[str, Dict[str, Any]] = {}
-                    summary_parts = []
-                    for role, exp_str, dte_val, tc_role, (put_k, atm_k, call_k) in meta_roles:
-                        pc = q_map.get((exp_str, float(put_k), 'P'))
-                        ac = q_map.get((exp_str, float(atm_k), 'C'))
-                        cc = q_map.get((exp_str, float(call_k), 'C'))
-                        if pc and cc:
-                            pt = ib_client.reqMktData(pc, '106', False, False)
-                            at = ib_client.reqMktData(ac, '106', False, False) if ac else None
-                            ct = ib_client.reqMktData(cc, '106', False, False)
-                            new_tenors[role] = {
-                                "exp": exp_str,
-                                "dte": dte_val,
-                                "trading_class": tc_role,
-                                "strikes": (put_k, atm_k, call_k),
-                                "put_contract": pc,
-                                "atm_contract": ac,
-                                "call_contract": cc,
-                                "put_ticker": pt,
-                                "atm_ticker": at,
-                                "call_ticker": ct,
-                            }
-                            tag = "T1" if role == "near" else "T2"
-                            summary_parts.append(f"{tag} ({exp_str}, {dte_val}d): P{put_k:.0f}/A{atm_k:.0f}/C{call_k:.0f}")
+                if meta_roles:
+                    new_tenors, resolved_meta = await _qualify_rr_tenor_roles(ib_client, meta_roles)
                     if new_tenors:
                         state.spx_rr_tenors = new_tenors
                         if state.spx_rr_ref_spot is None:
                             state.spx_rr_ref_spot = spx_spot
                             state.spx_rr_ref_time = datetime.now(ET_TZ).strftime('%H:%M ET')
                             state.spx_rr_ref_mode = 'session_close'
-                        print(f" [30D Smile] SPX {' | '.join(summary_parts)} [{tc}]")
+                        role_tags = {"d9": "9D", "near": "T1", "far": "T2", "d90": "90D"}
+                        summary_parts = [
+                            f"{role_tags.get(r, r)} ({e_s}, {d_v}d): P{sk[0]:.0f}/A{sk[1]:.0f}/C{sk[2]:.0f}"
+                            for r, e_s, d_v, _, sk in resolved_meta if r in new_tenors
+                        ]
+                        print(f" [30D Surface] SPX {' | '.join(summary_parts)}")
     except Exception as e:
         print(f" [30D Smile] Warning: Failed to resolve SPX 30D smile contracts: {e}")
 
@@ -3037,7 +3133,9 @@ async def recalibrate_25d_risk_reversal(asset: str = "SPX", mode: str = "spot") 
 
     if mode == "session_close":
         ref_spot = state.latest_spx_close if (state.latest_spx_close and state.latest_spx_close > 0) else 7180.0
-        vol_ref = state.latest_vix_close if (state.latest_vix_close and state.latest_vix_close > 0) else 20.0
+        vol_30_ref = state.latest_vix_close if (state.latest_vix_close and state.latest_vix_close > 0) else 20.0
+        vol_9_ref = state.latest_vix9d_close if (state.latest_vix9d_close and state.latest_vix9d_close > 0) else vol_30_ref
+        vol_90_ref = state.latest_vix3m_close if (state.latest_vix3m_close and state.latest_vix3m_close > 0) else vol_30_ref
         ref_mode = "session_close"
     else:
         ref_mode = "live_spot"
@@ -3056,86 +3154,81 @@ async def recalibrate_25d_risk_reversal(asset: str = "SPX", mode: str = "spot") 
 
         vix_curr_p, _ = get_current_price(state.vix_ticker, state.latest_vix_close)
         if vix_curr_p and vix_curr_p > 0:
-            vol_ref = vix_curr_p
+            vol_30_ref = vix_curr_p
         elif not state.df_spx_vix_1d_gth.empty and state.gth_session_date == now_et.strftime('%Y-%m-%d'):
-            vol_ref = float(state.df_spx_vix_1d_gth['vix'].iloc[-1])
+            vol_30_ref = float(state.df_spx_vix_1d_gth['vix'].iloc[-1])
         else:
-            vol_ref = state.latest_vix_close if (state.latest_vix_close and state.latest_vix_close > 0) else 20.0
+            vol_30_ref = state.latest_vix_close if (state.latest_vix_close and state.latest_vix_close > 0) else 20.0
+
+        vix9d_p, _ = get_current_price(state.vix9d_ticker, state.latest_vix9d_close)
+        vol_9_ref = vix9d_p if (vix9d_p and vix9d_p > 0) else (state.latest_vix9d_close if state.latest_vix9d_close > 0 else vol_30_ref)
+        vix3m_p, _ = get_current_price(state.vix3m_ticker, state.latest_vix3m_close)
+        vol_90_ref = vix3m_p if (vix3m_p and vix3m_p > 0) else (state.latest_vix3m_close if state.latest_vix3m_close > 0 else vol_30_ref)
 
     tenor_specs: List[Tuple[str, str, int, str]] = []
-    for role in ("near", "far"):
+    default_dtes = {"d9": 9, "near": 20, "far": 48, "d90": 90}
+    for role in ("d9", "near", "far", "d90"):
         t_info = state.spx_rr_tenors.get(role)
         if t_info and t_info.get("exp"):
             exp_s = str(t_info["exp"])[:8]
             try:
                 dte_v = max(1, (datetime.strptime(exp_s, "%Y%m%d").date() - today).days)
             except Exception:
-                dte_v = int(t_info.get("dte") or (20 if role == "near" else 48))
+                dte_v = int(t_info.get("dte") or default_dtes[role])
             tenor_specs.append((role, exp_s, dte_v, t_info.get("trading_class", state.spx_rr_trading_class)))
 
     if not tenor_specs and state.ib and state.ib.isConnected() and state.spx_contract and state.spx_contract.conId:
         chains = await state.ib.reqSecDefOptParamsAsync('SPX', '', 'IND', state.spx_contract.conId)
-        spx_chain = (
-            next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPX'), None)
-            or next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPXW'), None)
-            or (chains[0] if chains else None)
-        )
+        spx_monthly = next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPX'), None)
+        spxw_weekly = next((c for c in chains if c.exchange in ('SMART', 'CBOE') and c.tradingClass == 'SPXW'), None)
+        spx_chain = spx_monthly or spxw_weekly or (chains[0] if chains else None)
         if spx_chain:
             state.spx_rr_chain_strikes = sorted({float(k) for k in (spx_chain.strikes or []) if k and float(k) > 0})
+            state.spx_rr_spxw_strikes = sorted({float(k) for k in ((spxw_weekly.strikes if spxw_weekly else spx_chain.strikes) or []) if k and float(k) > 0})
             state.spx_rr_trading_class = spx_chain.tradingClass or 'SPX'
+
+            d9_chain = spxw_weekly or spx_chain
+            d9_sel = select_target_dte_expiration(d9_chain.expirations, today, target_dte=9, min_dte=5, max_dte=15)
+            if d9_sel:
+                tenor_specs.append(("d9", d9_sel[0], d9_sel[1], d9_chain.tradingClass or 'SPXW'))
+
             sel_map = select_constant_30d_expirations(spx_chain.expirations, today)
             for role in ("near", "far"):
                 if sel_map.get(role):
                     e_s, d_v = sel_map[role]
                     tenor_specs.append((role, e_s, d_v, state.spx_rr_trading_class))
 
+            d90_chain = spx_monthly or spx_chain
+            d90_sel = select_target_dte_expiration(d90_chain.expirations, today, target_dte=90, min_dte=65, max_dte=120)
+            if d90_sel:
+                tenor_specs.append(("d90", d90_sel[0], d90_sel[1], d90_chain.tradingClass or 'SPX'))
+
     if state.ib and state.ib.isConnected():
+        cancelled_cids = set()
         for t_info in state.spx_rr_tenors.values():
             for ck in ("put_contract", "atm_contract", "call_contract"):
                 c_obj = t_info.get(ck)
-                if c_obj:
+                cid = getattr(c_obj, 'conId', None) if c_obj else None
+                if c_obj and cid not in cancelled_cids:
+                    if cid:
+                        cancelled_cids.add(cid)
                     try: state.ib.cancelMktData(c_obj)
                     except Exception: pass
 
-    chain_strikes = state.spx_rr_chain_strikes
-    opts_to_qualify = []
     meta_roles = []
+    vol_by_role = {"d9": vol_9_ref, "near": vol_30_ref, "far": vol_30_ref, "d90": vol_90_ref}
     for role, exp_s, dte_v, tc_role in tenor_specs:
+        r_strikes = state.spx_rr_spxw_strikes if (tc_role == 'SPXW' and state.spx_rr_spxw_strikes) else state.spx_rr_chain_strikes
+        r_step = 5.0 if tc_role == 'SPXW' else 25.0
         put_k, atm_k, call_k = compute_25d_smile_strikes(
-            ref_spot, vol_ref, dte_v, available_strikes=chain_strikes, step=25.0
+            ref_spot, vol_by_role.get(role, vol_30_ref), dte_v, available_strikes=r_strikes, step=r_step
         )
-        opts_to_qualify.extend([
-            Option('SPX', exp_s, put_k, 'P', 'SMART', tradingClass=tc_role),
-            Option('SPX', exp_s, atm_k, 'C', 'SMART', tradingClass=tc_role),
-            Option('SPX', exp_s, call_k, 'C', 'SMART', tradingClass=tc_role),
-        ])
         meta_roles.append((role, exp_s, dte_v, tc_role, (put_k, atm_k, call_k)))
 
     new_tenors: Dict[str, Dict[str, Any]] = {}
-    if opts_to_qualify and state.ib and state.ib.isConnected():
+    if meta_roles and state.ib and state.ib.isConnected():
         try:
-            qualified = await state.ib.qualifyContractsAsync(*opts_to_qualify)
-            q_map = {}
-            for qc in (qualified or []):
-                if qc and getattr(qc, 'conId', 0):
-                    q_map[(str(qc.lastTradeDateOrContractMonth)[:8], float(qc.strike), str(qc.right))] = qc
-            for role, exp_s, dte_v, tc_role, (put_k, atm_k, call_k) in meta_roles:
-                pc = q_map.get((exp_s, float(put_k), 'P'))
-                ac = q_map.get((exp_s, float(atm_k), 'C'))
-                cc = q_map.get((exp_s, float(call_k), 'C'))
-                if pc and cc:
-                    new_tenors[role] = {
-                        "exp": exp_s,
-                        "dte": dte_v,
-                        "trading_class": tc_role,
-                        "strikes": (put_k, atm_k, call_k),
-                        "put_contract": pc,
-                        "atm_contract": ac,
-                        "call_contract": cc,
-                        "put_ticker": state.ib.reqMktData(pc, '106', False, False),
-                        "atm_ticker": state.ib.reqMktData(ac, '106', False, False) if ac else None,
-                        "call_ticker": state.ib.reqMktData(cc, '106', False, False),
-                    }
+            new_tenors, meta_roles = await _qualify_rr_tenor_roles(state.ib, meta_roles)
         except Exception as e:
             print(f" [30D Smile] Recalibration subscription error: {e}")
 
@@ -3146,9 +3239,10 @@ async def recalibrate_25d_risk_reversal(asset: str = "SPX", mode: str = "spot") 
     state.spx_rr_ref_time = ref_time
     state.spx_rr_ref_mode = ref_mode
 
-    near_strikes = meta_roles[0][4] if meta_roles else (None, None, None)
-    near_exp = meta_roles[0][1] if meta_roles else None
-    print(f" [30D Smile] SPX Recalibrated ({mode}): Ref={ref_spot:.2f} [{ref_mode}], VIX={vol_ref:.1f}, T1={near_exp} P{near_strikes[0]}/A{near_strikes[1]}/C{near_strikes[2]}")
+    near_meta = next((m for m in meta_roles if m[0] == "near"), meta_roles[0] if meta_roles else None)
+    near_strikes = near_meta[4] if near_meta else (None, None, None)
+    near_exp = near_meta[1] if near_meta else None
+    print(f" [30D Surface] SPX Recalibrated ({mode}): Ref={ref_spot:.2f} [{ref_mode}], VIX={vol_30_ref:.1f}, T1={near_exp} P{near_strikes[0]}/A{near_strikes[1]}/C{near_strikes[2]}")
     return {
         "status": "ok",
         "asset": "SPX",
@@ -3474,11 +3568,10 @@ def compute_live_payload() -> Dict[str, Any]:
                     pass
         return mid, iv, delta
 
-    # SPX Constant-30D 25Δ Volatility Smile Evaluation (Near <= 30D + Far > 30D)
-    near_smile = None
-    far_smile = None
+    # SPX 9D / Constant-30D / 90D 25Δ Volatility Surface Evaluation
+    smiles_by_role: Dict[str, Optional[Dict[str, Any]]] = {"d9": None, "near": None, "far": None, "d90": None}
     today_d = now_et.date()
-    for role in ("near", "far"):
+    for role in ("d9", "near", "far", "d90"):
         t_info = state.spx_rr_tenors.get(role)
         if not t_info:
             continue
@@ -3522,17 +3615,22 @@ def compute_live_payload() -> Dict[str, Any]:
         )
         if smile:
             state.spx_rr_tenor_cache[role] = smile
-            if role == "near":
-                near_smile = smile
-            else:
-                far_smile = smile
+            smiles_by_role[role] = smile
 
-    spx_rr_payload = interpolate_constant_30d(near_smile, far_smile, target_dte=30.0)
+    spx_rr_payload = interpolate_constant_30d(smiles_by_role.get("near"), smiles_by_role.get("far"), target_dte=30.0)
     if spx_rr_payload:
+        spx_rr_payload.setdefault("tenors", {})
+        spx_rr_payload["tenors"]["d9"] = smiles_by_role.get("d9")
+        spx_rr_payload["tenors"]["d90"] = smiles_by_role.get("d90")
         state.spx_rr_cached_payload = spx_rr_payload
         state.spx_rr_val = spx_rr_payload.get("current")
     elif state.spx_rr_cached_payload:
         spx_rr_payload = dict(state.spx_rr_cached_payload)
+        spx_rr_payload.setdefault("tenors", {})
+        if smiles_by_role.get("d9") is not None:
+            spx_rr_payload["tenors"]["d9"] = smiles_by_role.get("d9")
+        if smiles_by_role.get("d90") is not None:
+            spx_rr_payload["tenors"]["d90"] = smiles_by_role.get("d90")
     else:
         spx_rr_payload = {
             "current": None,
@@ -3546,7 +3644,12 @@ def compute_live_payload() -> Dict[str, Any]:
             "expiration": "",
             "dte": None,
             "is_constant_maturity": False,
-            "tenors": {"near": None, "far": None},
+            "tenors": {
+                "d9": smiles_by_role.get("d9"),
+                "near": None,
+                "far": None,
+                "d90": smiles_by_role.get("d90"),
+            },
         }
 
     hist_stats = record_skew_history(today_et, spx_rr_payload if spx_rr_payload.get("norm_rr") is not None else None)

@@ -64,6 +64,36 @@ def select_constant_30d_expirations(expirations: Iterable[str], today: date) -> 
     return {"near": near_sel, "far": far_sel}
 
 
+def select_target_dte_expiration(
+    expirations: Iterable[str],
+    today: date,
+    target_dte: int,
+    min_dte: int,
+    max_dte: int,
+) -> Optional[Tuple[str, int]]:
+    """Select the single expiration within [min_dte, max_dte] closest to `target_dte`."""
+    parsed: List[Tuple[int, str]] = []
+    seen_dtes = set()
+    for raw in expirations or []:
+        s = str(raw)[:8]
+        if len(s) != 8 or not s.isdigit():
+            continue
+        try:
+            dte = (datetime.strptime(s, "%Y%m%d").date() - today).days
+        except ValueError:
+            continue
+        if dte < min_dte or dte > max_dte or dte in seen_dtes:
+            continue
+        seen_dtes.add(dte)
+        parsed.append((dte, s))
+
+    if not parsed:
+        return None
+
+    best_dte, best_exp = min(parsed, key=lambda x: (abs(x[0] - target_dte), x[0]))
+    return (best_exp, best_dte)
+
+
 def _snap_strike(target: float, sorted_strikes: Optional[List[float]], step: float) -> float:
     if sorted_strikes:
         return float(min(sorted_strikes, key=lambda x: (abs(x - target), abs(x))))
@@ -97,6 +127,12 @@ def compute_25d_smile_strikes(
     sorted_strikes: Optional[List[float]] = None
     if available_strikes is not None:
         cleaned = sorted({float(k) for k in available_strikes if k and float(k) > 0 and math.isfinite(float(k))})
+        if step and step > 0:
+            # IBKR's sec-def chain returns the union of strikes across all expirations (including 5-pt weeklies);
+            # filter to multiples of `step` so 25-pt / 50-pt monthly/90D grids don't pick non-existent 5-pt strikes.
+            step_filtered = [k for k in cleaned if abs(k - round(k / step) * step) < 1e-6]
+            if len(step_filtered) >= 3:
+                cleaned = step_filtered
         if len(cleaned) >= 3:
             sorted_strikes = cleaned
 
@@ -233,6 +269,7 @@ def compute_tenor_smile(
             norm_slope = norm_rr / span_pct
 
     net_credit = (float(put_mid) - float(call_mid)) if (put_mid is not None and call_mid is not None) else None
+    cls_info = classify_skew_regime(norm_rr, put_wing, call_wing, butterfly_norm)
 
     return {
         "expiration": str(expiration or ""),
@@ -262,6 +299,7 @@ def compute_tenor_smile(
         "butterfly_norm": round(butterfly_norm, 4),
         "raw_slope": round(raw_slope, 4) if raw_slope is not None else None,
         "norm_slope": round(norm_slope, 5) if norm_slope is not None else None,
+        **cls_info,
     }
 
 

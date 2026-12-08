@@ -2,7 +2,7 @@
 vol_playbook_engine.py
 Unified Active Volatility Playbook Radar for Overvix (SPX / VIX / VIX9D / VIX3M / VVIX / COR1M / 25D Smile / VIX Futures):
   1. Variance-implied Forward Volatility metrics (9D->30D and 30D->90D)
-  2. Intraday Equal-Delta Term Rotation buffer (25D Put / ATM / 25D Call across Near / Far / 4M)
+  2. Intraday Equal-Delta Term Rotation buffer (25D Put / ATM / 25D Call across 9D / 30D / 90D, Near/Far fallback)
   3. Normalized 0-100 scoring across 6 complementary volatility structures with hard veto / trap filters
 """
 
@@ -93,11 +93,13 @@ def update_equal_delta_rotation(
     session_date: Optional[str],
     ts_epoch: float,
     rr_30d: Optional[Dict[str, Any]],
-    rr_4m: Optional[Dict[str, Any]],
+    rr_4m: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Track 1-minute intraday samples of equal-delta term slopes (Near - Far, Near - 4M, 30D RR - 4M RR)
-    using live SPX 25D smile legs stored inside `rr_30d["tenors"]` and `rr_4m`.
+    Track 1-minute intraday samples of equal-delta 25D term slopes across the
+    9D / Constant-30D / 90D surface (`9D-30D` and `30D-90D`), plus `Near-Far`
+    fallback when `d9` and `d90` are unavailable.
+    (`rr_4m` is fixed +10%/-15% moneyness, so it is intentionally excluded.)
     """
     sess_key = str(session_date or "")[:10]
     if not isinstance(ring, dict):
@@ -106,35 +108,42 @@ def update_equal_delta_rotation(
         ring["session_date"] = sess_key
         ring["samples"] = []
 
-    tenors = (rr_30d or {}).get("tenors") or {}
+    rr30 = rr_30d or {}
+    tenors = rr30.get("tenors") or {}
+    d9 = tenors.get("d9") or {}
     near = tenors.get("near") or {}
     far = tenors.get("far") or {}
-    m4 = rr_4m or {}
+    d90 = tenors.get("d90") or {}
 
-    near_put = _sf(near.get("put_iv"))
-    near_atm = _sf(near.get("atm_iv"))
-    near_call = _sf(near.get("call_iv"))
-    far_put = _sf(far.get("put_iv"))
-    far_atm = _sf(far.get("atm_iv"))
-    far_call = _sf(far.get("call_iv"))
-    m4_put = _sf(m4.get("put_iv"))
-    m4_call = _sf(m4.get("call_iv"))
+    d9_put, d9_atm, d9_call = _sf(d9.get("put_iv")), _sf(d9.get("atm_iv")), _sf(d9.get("call_iv"))
+    d30_put, d30_atm, d30_call = _sf(rr30.get("put_iv")), _sf(rr30.get("atm_iv")), _sf(rr30.get("call_iv"))
+    d90_put, d90_atm, d90_call = _sf(d90.get("put_iv")), _sf(d90.get("atm_iv")), _sf(d90.get("call_iv"))
 
-    rr_30_raw = _sf((rr_30d or {}).get("raw_rr"))
-    rr_4m_raw = _sf(m4.get("raw_rr"))
+    near_put, near_atm, near_call = _sf(near.get("put_iv")), _sf(near.get("atm_iv")), _sf(near.get("call_iv"))
+    far_put, far_atm, far_call = _sf(far.get("put_iv")), _sf(far.get("atm_iv")), _sf(far.get("call_iv"))
+
+    has_d9 = any(v is not None for v in (d9_put, d9_atm, d9_call))
+    has_d90 = any(v is not None for v in (d90_put, d90_atm, d90_call))
+    has_d30 = any(v is not None for v in (d30_put, d30_atm, d30_call))
+    has_nf = any(v is not None for v in (near_put, near_atm, near_call, far_put, far_atm, far_call))
+
+    surface_mode = "9D_30D_90D" if (has_d9 or has_d90) else "NEAR_FAR"
 
     curr_vals = {
+        "put_9_30": _diff_opt(d9_put, d30_put),
+        "atm_9_30": _diff_opt(d9_atm, d30_atm),
+        "call_9_30": _diff_opt(d9_call, d30_call),
+        "put_30_90": _diff_opt(d30_put, d90_put),
+        "atm_30_90": _diff_opt(d30_atm, d90_atm),
+        "call_30_90": _diff_opt(d30_call, d90_call),
         "put_nf": _diff_opt(near_put, far_put),
         "atm_nf": _diff_opt(near_atm, far_atm),
         "call_nf": _diff_opt(near_call, far_call),
-        "put_n4m": _diff_opt(near_put, m4_put),
-        "call_n4m": _diff_opt(near_call, m4_call),
-        "rr_term": _diff_opt(rr_30_raw, rr_4m_raw),
     }
 
-    has_any_slope = any(v is not None for v in curr_vals.values())
+    has_any_slope = any(v is not None for v in curr_vals.values()) or has_d9 or has_d30 or has_d90 or has_nf
     samples: List[Dict[str, Any]] = ring["samples"]
-    if has_any_slope:
+    if any(v is not None for v in curr_vals.values()):
         last_ts = float(samples[-1]["ts"]) if samples else -1e12
         if not samples or (ts_epoch - last_ts) >= 55.0:
             samples.append({"ts": float(ts_epoch), **curr_vals})
@@ -142,13 +151,22 @@ def update_equal_delta_rotation(
                 del samples[:-480]
 
     metric_labels = {
+        "put_9_30": "25D Put (9D-30D)",
+        "atm_9_30": "ATM (9D-30D)",
+        "call_9_30": "25D Call (9D-30D)",
+        "put_30_90": "25D Put (30D-90D)",
+        "atm_30_90": "ATM (30D-90D)",
+        "call_30_90": "25D Call (30D-90D)",
         "put_nf": "25D Put (Near-Far)",
         "atm_nf": "ATM (Near-Far)",
         "call_nf": "25D Call (Near-Far)",
-        "put_n4m": "25D Put (Near-4M)",
-        "call_n4m": "25D Call (Near-4M)",
-        "rr_term": "Skew Term (30D-4M)",
     }
+
+    active_keys = (
+        {"put_9_30", "atm_9_30", "call_9_30", "put_30_90", "atm_30_90", "call_30_90"}
+        if surface_mode == "9D_30D_90D"
+        else {"put_nf", "atm_nf", "call_nf"}
+    )
 
     metrics: Dict[str, Dict[str, Any]] = {}
     max_abs_delta = 0.0
@@ -168,7 +186,7 @@ def update_equal_delta_rotation(
         rng = round(max(series) - min(series), 2) if len(series) >= 2 else (0.0 if cur is not None else None)
 
         eff_delta = max(abs(sess_delta or 0.0), abs(delta_2h or 0.0))
-        if cur is not None:
+        if cur is not None and k in active_keys:
             if eff_delta > max_abs_delta:
                 max_abs_delta = round(eff_delta, 2)
             if rng is not None and rng > max_range:
@@ -187,46 +205,58 @@ def update_equal_delta_rotation(
             "intraday_range": rng,
         }
 
+    def _build_leg(d9_v, d30_v, d90_v, near_v, far_v, k930, k3090, knf):
+        return {
+            "d9": d9_v,
+            "d30": d30_v,
+            "d90": d90_v,
+            "near": near_v,
+            "far": far_v,
+            "slope_9_30": curr_vals[k930],
+            "delta_9_30": metrics[k930]["session_delta"],
+            "delta_2h_9_30": metrics[k930]["delta_2h"],
+            "range_9_30": metrics[k930]["intraday_range"],
+            "slope_30_90": curr_vals[k3090],
+            "delta_30_90": metrics[k3090]["session_delta"],
+            "delta_2h_30_90": metrics[k3090]["delta_2h"],
+            "range_30_90": metrics[k3090]["intraday_range"],
+            "nf": curr_vals[knf],
+            "delta": metrics[knf]["session_delta"],
+            "delta_2h": metrics[knf]["delta_2h"],
+            "range": metrics[knf]["intraday_range"],
+        }
+
     legs = {
-        "put": {
-            "near": near_put,
-            "far": far_put,
-            "m4": m4_put,
-            "nf": curr_vals["put_nf"],
-            "n4m": curr_vals["put_n4m"],
-            "delta": metrics["put_nf"]["session_delta"],
-            "delta_2h": metrics["put_nf"]["delta_2h"],
-            "range": metrics["put_nf"]["intraday_range"],
-        },
-        "atm": {
-            "near": near_atm,
-            "far": far_atm,
-            "m4": None,
-            "nf": curr_vals["atm_nf"],
-            "n4m": None,
-            "delta": metrics["atm_nf"]["session_delta"],
-            "delta_2h": metrics["atm_nf"]["delta_2h"],
-            "range": metrics["atm_nf"]["intraday_range"],
-        },
-        "call": {
-            "near": near_call,
-            "far": far_call,
-            "m4": m4_call,
-            "nf": curr_vals["call_nf"],
-            "n4m": curr_vals["call_n4m"],
-            "delta": metrics["call_nf"]["session_delta"],
-            "delta_2h": metrics["call_nf"]["delta_2h"],
-            "range": metrics["call_nf"]["intraday_range"],
-        },
+        "put": _build_leg(d9_put, d30_put, d90_put, near_put, far_put, "put_9_30", "put_30_90", "put_nf"),
+        "atm": _build_leg(d9_atm, d30_atm, d90_atm, near_atm, far_atm, "atm_9_30", "atm_30_90", "atm_nf"),
+        "call": _build_leg(d9_call, d30_call, d90_call, near_call, far_call, "call_9_30", "call_30_90", "call_nf"),
     }
+
+    d30_dte = 30 if rr30.get("is_constant_maturity") else rr30.get("dte")
+    d9_rr = _sf(d9.get("raw_rr"))
+    d30_rr = _sf(rr30.get("raw_rr"))
+    d90_rr = _sf(d90.get("raw_rr"))
 
     return {
         "available": has_any_slope,
+        "surface_mode": surface_mode,
         "session_date": sess_key,
         "sample_count": len(samples),
+        "d9_dte": d9.get("dte"),
+        "d30_dte": d30_dte,
+        "d90_dte": d90.get("dte"),
         "near_dte": near.get("dte"),
         "far_dte": far.get("dte"),
-        "dte_4m": m4.get("dte"),
+        "rr_summary": {
+            "d9": d9_rr,
+            "d30": d30_rr,
+            "d90": d90_rr,
+            "norm_d9": _sf(d9.get("norm_rr")),
+            "norm_d30": _sf(rr30.get("norm_rr")),
+            "norm_d90": _sf(d90.get("norm_rr")),
+            "slope_9_30": _diff_opt(d9_rr, d30_rr),
+            "slope_30_90": _diff_opt(d30_rr, d90_rr),
+        },
         "metrics": metrics,
         "legs": legs,
         "max_abs_delta": round(max_abs_delta, 2),
@@ -648,35 +678,69 @@ def evaluate_vol_playbook(
     max_d = _sf(rot.get("max_abs_delta")) or 0.0
     max_r = _sf(rot.get("max_range")) or 0.0
     rot_m = rot.get("metrics") or {}
+    surface_mode = str(rot.get("surface_mode") or "NEAR_FAR")
+
+    put_9_30_cur = _sf((rot_m.get("put_9_30") or {}).get("current"))
+    atm_9_30_cur = _sf((rot_m.get("atm_9_30") or {}).get("current"))
+    call_9_30_cur = _sf((rot_m.get("call_9_30") or {}).get("current"))
+    put_30_90_cur = _sf((rot_m.get("put_30_90") or {}).get("current"))
+    atm_30_90_cur = _sf((rot_m.get("atm_30_90") or {}).get("current"))
+    call_30_90_cur = _sf((rot_m.get("call_30_90") or {}).get("current"))
+
     put_nf_cur = _sf((rot_m.get("put_nf") or {}).get("current"))
     put_nf_del = _sf((rot_m.get("put_nf") or {}).get("session_delta"))
+    atm_nf_cur = _sf((rot_m.get("atm_nf") or {}).get("current"))
+    call_nf_cur = _sf((rot_m.get("call_nf") or {}).get("current"))
     call_nf_del = _sf((rot_m.get("call_nf") or {}).get("session_delta"))
-    rr_term_cur = _sf((rot_m.get("rr_term") or {}).get("current"))
 
     if rot_live_ready:
-        crit6 = [
-            ("Session / 2h Slope Shift >= 1.5 vol pts", 45.0, max_d >= 1.5, f"{max_d:.2f} pts", True),
-            ("Intraday Equal-Delta Range >= 2.0 pts", 35.0, max_r >= 2.0, f"{max_r:.2f} pts", True),
-            ("Cross-Tenor Put or Skew Dislocation", 20.0, bool(abs(rr_term_cur or 0.0) >= 2.0 or abs(put_nf_cur or 0.0) >= 1.5), f"30-4M {_fmt(rr_term_cur, signed=True)} | 25P {_fmt(put_nf_cur, signed=True)}", True),
-        ]
-        s6_score, s6_conf, s6_conds = _score_weighted(crit6)
-        s6_status = _resolve_status(s6_score, False, standby=False)
-        dom_key = rot.get("dominant_metric")
-        dom_lbl = (rot_m.get(dom_key) or {}).get("label", "Term Slope") if dom_key else "Term Slope"
-        s6_structs = []
-        if put_nf_del is not None and put_nf_del >= 1.0:
-            s6_structs.append("Front 25D Put rich: Sell front OTM put vs Far/4M put (Diagonal / Put Calendar)")
-        if call_nf_del is not None and call_nf_del <= -0.8:
-            s6_structs.append("Front 25D Call crushed: Buy short-dated OTM call vs Far call")
-        if not s6_structs:
-            s6_structs = ["Dynamic Front/Back Equal-Delta Calendar / Diagonal Adjustment"]
-        s6_summary = f"Equal-delta rotation led by {dom_lbl}: max shift {max_d:.2f} pts, range {max_r:.2f} pts ({rot_samples}m sampled)."
+        if surface_mode == "9D_30D_90D":
+            surface_vals = (put_9_30_cur, atm_9_30_cur, call_9_30_cur, put_30_90_cur, atm_30_90_cur, call_30_90_cur)
+            disloc_met = any(v is not None and abs(v) >= 1.5 for v in surface_vals)
+            disloc_val = f"9-30 P:{_fmt(put_9_30_cur, signed=True)}/C:{_fmt(call_9_30_cur, signed=True)} | 30-90 P:{_fmt(put_30_90_cur, signed=True)}"
+            crit6 = [
+                ("Session / 2h Slope Shift >= 1.5 vol pts", 45.0, max_d >= 1.5, f"{max_d:.2f} pts", True),
+                ("Intraday Equal-Delta Range >= 2.0 pts", 35.0, max_r >= 2.0, f"{max_r:.2f} pts", True),
+                ("Cross-Tenor 25D Wing / ATM Dislocation", 20.0, disloc_met, disloc_val, True),
+            ]
+            s6_score, s6_conf, s6_conds = _score_weighted(crit6)
+            s6_status = _resolve_status(s6_score, False, standby=False)
+            dom_key = rot.get("dominant_metric")
+            dom_lbl = (rot_m.get(dom_key) or {}).get("label", "9D/30D/90D Surface") if dom_key else "9D/30D/90D Surface"
+            s6_structs = []
+            if put_9_30_cur is not None and put_9_30_cur >= 1.0:
+                s6_structs.append("9D 25D Put rich vs 30D: Sell 9D 25D put vs 30D 25D put (Put Calendar / Diagonal)")
+            if call_9_30_cur is not None and call_9_30_cur <= -0.8:
+                s6_structs.append("9D 25D Call crushed vs 30D: Buy 9D 25D call vs 30D 25D call")
+            if put_30_90_cur is not None and put_30_90_cur >= 1.0:
+                s6_structs.append("30D 25D Put rich vs 90D: Sell 30D 25D put vs 90D 25D put (30D/90D Put Calendar)")
+            if not s6_structs:
+                s6_structs = ["Dynamic 9D/30D/90D Equal-Delta Calendar / Diagonal Adjustment"]
+            s6_summary = f"9D/30D/90D rotation led by {dom_lbl}: max shift {max_d:.2f} pts, range {max_r:.2f} pts ({rot_samples}m sampled)."
+        else:
+            crit6 = [
+                ("Session / 2h Slope Shift >= 1.5 vol pts", 45.0, max_d >= 1.5, f"{max_d:.2f} pts", True),
+                ("Intraday Equal-Delta Range >= 2.0 pts", 35.0, max_r >= 2.0, f"{max_r:.2f} pts", True),
+                ("Near-Far 25D Wing / ATM Dislocation", 20.0, bool(abs(put_nf_cur or 0.0) >= 1.5 or abs(call_nf_cur or 0.0) >= 1.5 or abs(atm_nf_cur or 0.0) >= 1.5), f"25P {_fmt(put_nf_cur, signed=True)} | ATM {_fmt(atm_nf_cur, signed=True)} | 25C {_fmt(call_nf_cur, signed=True)}", True),
+            ]
+            s6_score, s6_conf, s6_conds = _score_weighted(crit6)
+            s6_status = _resolve_status(s6_score, False, standby=False)
+            dom_key = rot.get("dominant_metric")
+            dom_lbl = (rot_m.get(dom_key) or {}).get("label", "Term Slope") if dom_key else "Term Slope"
+            s6_structs = []
+            if put_nf_del is not None and put_nf_del >= 1.0:
+                s6_structs.append("Front 25D Put rich: Sell front 25D put vs Far 25D put (Diagonal / Put Calendar)")
+            if call_nf_del is not None and call_nf_del <= -0.8:
+                s6_structs.append("Front 25D Call crushed: Buy short-dated OTM call vs Far call")
+            if not s6_structs:
+                s6_structs = ["Dynamic Front/Back Equal-Delta Calendar / Diagonal Adjustment"]
+            s6_summary = f"Equal-delta rotation led by {dom_lbl}: max shift {max_d:.2f} pts, range {max_r:.2f} pts ({rot_samples}m sampled)."
     else:
         standby_reason = "Historical mode (live 25D option Greeks required)" if is_historical else (f"Warming ring buffer ({rot_samples}/2 samples)" if rot_avail else "Waiting for live IBKR 25D option chain ticks")
         s6_score = 0
         s6_conf = "INDEX_ONLY"
         s6_conds = [
-            {"label": "Live Near/Far/4M Equal-Delta Feed", "met": False, "value": standby_reason, "available": False, "weight": 100.0}
+            {"label": "Live 9D/30D/90D 25D Equal-Delta Feed", "met": False, "value": standby_reason, "available": False, "weight": 100.0}
         ]
         s6_status = "STANDBY"
         s6_structs = ["Equal-Delta Calendar / Diagonal Spreads (Live IBKR Only)"]
