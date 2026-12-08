@@ -252,6 +252,82 @@ def refine_25d_strikes_from_greeks(
     )
 
 
+def suggest_tighter_25d_strikes(
+    put_strike: float,
+    atm_strike: float,
+    call_strike: float,
+    put_delta: Optional[float],
+    atm_delta: Optional[float],
+    call_delta: Optional[float],
+    refined_strikes: Optional[Tuple[float, float, float]] = None,
+    step: float = 5.0,
+    available_strikes: Optional[Iterable[float]] = None,
+    wing_tol: float = 0.012,
+    atm_tol: float = 0.015,
+) -> Tuple[float, float, float]:
+    """
+    Pick candidate strikes closer to (-0.25Δ Put, +0.50Δ ATM, +0.25Δ Call).
+    When BS rounding in `refined_strikes` snaps back to the current strike despite delta drift > tol,
+    steps 1 strike increment along `available_strikes` / `step` in the delta-correcting direction.
+    """
+    step_val = float(step) if (step and step > 0) else 5.0
+    sorted_grid: Optional[List[float]] = None
+    if available_strikes is not None:
+        cleaned = sorted({float(k) for k in available_strikes if k and float(k) > 0 and math.isfinite(float(k))})
+        step_filtered = [k for k in cleaned if abs(k - round(k / step_val) * step_val) < 1e-6]
+        if len(step_filtered) >= 3:
+            cleaned = step_filtered
+        if len(cleaned) >= 3:
+            sorted_grid = cleaned
+
+    def _step_strike(curr: float, direction: int) -> float:
+        if sorted_grid:
+            if direction > 0:
+                nxt = next((k for k in sorted_grid if k > curr + 1e-6), None)
+                return float(nxt) if nxt is not None else float(curr + step_val)
+            prv = next((k for k in reversed(sorted_grid) if k < curr - 1e-6), None)
+            return float(prv) if prv is not None else float(curr - step_val)
+        return float(curr + direction * step_val)
+
+    def _pick_leg(curr: float, delta: Optional[float], target: float, tol: float, ref_k: Optional[float], dir_when_above: int) -> float:
+        if delta is None or not math.isfinite(delta) or abs(float(delta) - target) <= tol:
+            return float(curr)
+        # If delta > target, move by dir_when_above; if delta < target, move opposite
+        direction = dir_when_above if float(delta) > target else -dir_when_above
+        if ref_k is not None and math.isfinite(ref_k):
+            if (direction > 0 and float(ref_k) > curr + 1e-6) or (direction < 0 and float(ref_k) < curr - 1e-6):
+                return float(ref_k)
+        return _step_strike(float(curr), direction)
+
+    ref_p = refined_strikes[0] if refined_strikes and len(refined_strikes) >= 1 else None
+    ref_a = refined_strikes[1] if refined_strikes and len(refined_strikes) >= 2 else None
+    ref_c = refined_strikes[2] if refined_strikes and len(refined_strikes) >= 3 else None
+
+    # Put: delta > -0.25 means too OTM (step UP +1 toward spot); delta < -0.25 means too ITM (step DOWN -1 away)
+    new_put = _pick_leg(float(put_strike), put_delta, -0.25, wing_tol, ref_p, dir_when_above=+1)
+    # ATM Call: delta > +0.50 means strike too low (step UP +1); delta < +0.50 means strike too high (step DOWN -1)
+    new_atm = _pick_leg(float(atm_strike), atm_delta, 0.50, atm_tol, ref_a, dir_when_above=+1)
+    # Call: delta > +0.25 means strike too low / ITM (step UP +1 away); delta < +0.25 means too OTM (step DOWN -1)
+    new_call = _pick_leg(float(call_strike), call_delta, 0.25, wing_tol, ref_c, dir_when_above=+1)
+
+    if new_put >= new_atm:
+        if float(put_strike) < new_atm:
+            new_put = float(put_strike)
+        else:
+            new_atm = float(atm_strike)
+            if new_put >= new_atm:
+                new_put = float(put_strike)
+    if new_call <= new_atm:
+        if float(call_strike) > new_atm:
+            new_call = float(call_strike)
+        else:
+            new_atm = float(atm_strike)
+            if new_call <= new_atm:
+                new_call = float(call_strike)
+
+    return float(new_put), float(new_atm), float(new_call)
+
+
 def classify_skew_regime(
     norm_rr: Optional[float],
     put_wing: Optional[float] = None,

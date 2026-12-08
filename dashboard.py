@@ -84,6 +84,7 @@ from skew_engine import (
     refine_25d_strikes_from_greeks,
     select_constant_30d_expirations,
     select_target_dte_expiration,
+    suggest_tighter_25d_strikes,
 )
 from calendar_artifact_engine import (
     fit_calendar_vix_effect,
@@ -783,7 +784,8 @@ async def _qualify_rr_tenor_roles(
 async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -> None:
     """
     Wait briefly for live IBKR option modelGreeks after initial subscription/recalibration,
-    then re-target any tenor whose Put/Call delta drifted > 0.03 from ±0.25Δ using actual wing IVs & implied forward.
+    then re-target any tenor whose Put/Call/ATM delta drifted (> 0.012 wings / > 0.015 ATM)
+    using actual wing IVs, implied forward, and strict keep-closer leg merging.
     """
     if ib_client is None or not state.spx_rr_tenors:
         return
@@ -819,6 +821,7 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
     if spx_curr and spx_curr > 0 and state.spx_rr_ref_mode == "live_spot":
         spot_ref = spx_curr
 
+    now_et = datetime.now(ET_TZ)
     roles_to_update: List[Tuple[str, str, int, str, Tuple[float, float, float]]] = []
     for role in ("d9", "near", "far", "d90"):
         t_info = state.spx_rr_tenors.get(role)
@@ -829,16 +832,32 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
         c_iv, c_del = _read_greeks(t_info.get("call_ticker"))
         if p_del is None or c_del is None or p_iv is None or c_iv is None:
             continue
-        if abs(p_del + 0.25) <= 0.03 and abs(c_del - 0.25) <= 0.03:
+        put_drifted = abs(p_del + 0.25) > 0.012
+        call_drifted = abs(c_del - 0.25) > 0.012
+        atm_drifted = a_del is not None and abs(a_del - 0.50) > 0.015
+        if not (put_drifted or call_drifted or atm_drifted):
             continue
 
         strikes = t_info.get("strikes") or (None, None, None)
+        if len(strikes) != 3 or not all(strikes):
+            continue
         tc_role = t_info.get("trading_class", "SPX")
+        exp_r = str(t_info.get("exp") or "")
+        dte_r = int(t_info.get("dte") or 30)
+        t_yr_ovr = None
+        if dte_r <= 7 and len(exp_r) >= 8:
+            try:
+                exp_d = datetime.strptime(exp_r[:8], "%Y%m%d").date()
+                settle_dt = datetime.combine(exp_d, dtime(9, 30) if tc_role == "SPX" else dtime(16, 0), tzinfo=ET_TZ)
+                t_yr_ovr = max(0.15 / 365.0, (settle_dt - now_et).total_seconds() / (365.0 * 86400.0))
+            except Exception:
+                t_yr_ovr = None
+
         r_strikes = state.spx_rr_spxw_strikes if (tc_role == "SPXW" and state.spx_rr_spxw_strikes) else state.spx_rr_chain_strikes
         r_step = 5.0 if tc_role == "SPXW" else 25.0
         refined = refine_25d_strikes_from_greeks(
             spot=spot_ref,
-            dte=int(t_info.get("dte") or 30),
+            dte=dte_r,
             put_iv=p_iv,
             atm_iv=a_iv,
             call_iv=c_iv,
@@ -850,9 +869,23 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
             call_delta=c_del,
             available_strikes=r_strikes,
             step=r_step,
+            t_yr_override=t_yr_ovr,
         )
-        if refined and tuple(refined) != tuple(strikes):
-            roles_to_update.append((role, t_info["exp"], int(t_info["dte"]), tc_role, refined))
+        tight = suggest_tighter_25d_strikes(
+            put_strike=float(strikes[0]),
+            atm_strike=float(strikes[1]),
+            call_strike=float(strikes[2]),
+            put_delta=p_del,
+            atm_delta=a_del,
+            call_delta=c_del,
+            refined_strikes=refined,
+            step=r_step,
+            available_strikes=r_strikes,
+            wing_tol=0.012,
+            atm_tol=0.015,
+        )
+        if tuple(tight) != tuple(float(x) for x in strikes):
+            roles_to_update.append((role, exp_r, dte_r, tc_role, tight))
 
     if not roles_to_update:
         return
@@ -866,14 +899,77 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
     if not updated_tenors:
         return
 
-    old_contracts = []
-    for r in updated_tenors:
+    # Briefly wait for new contracts' modelGreeks so keep-closer comparison only swaps when delta actually improves
+    for _ in range(4):
+        await asyncio.sleep(0.5)
+        all_new_ready = True
+        for nt in updated_tenors.values():
+            for tk in ("put_ticker", "atm_ticker", "call_ticker"):
+                _, dl = _read_greeks(nt.get(tk))
+                if nt.get(tk) is not None and dl is None:
+                    all_new_ready = False
+                    break
+            if not all_new_ready:
+                break
+        if all_new_ready:
+            break
+
+    candidate_unused = []
+    merged_roles = set()
+    for r, new_t in updated_tenors.items():
         old_t = state.spx_rr_tenors.get(r) or {}
-        for ck in ("put_contract", "atm_contract", "call_contract"):
-            if old_t.get(ck):
-                old_contracts.append(old_t[ck])
-        state.spx_rr_tenors[r] = updated_tenors[r]
+        old_strikes = old_t.get("strikes") or (None, None, None)
+        new_strikes = new_t.get("strikes") or (None, None, None)
+        if len(old_strikes) != 3 or len(new_strikes) != 3:
+            for ck in ("put_contract", "atm_contract", "call_contract"):
+                if old_t.get(ck):
+                    candidate_unused.append(old_t[ck])
+            state.spx_rr_tenors[r] = new_t
+            state.spx_rr_tenor_cache.pop(r, None)
+            merged_roles.add(r)
+            continue
+
+        chosen_legs = {}
+        for idx, (leg_name, target_del) in enumerate((("put", -0.25), ("atm", 0.50), ("call", 0.25))):
+            ck, tk = f"{leg_name}_contract", f"{leg_name}_ticker"
+            old_iv, old_del = _read_greeks(old_t.get(tk))
+            new_iv, new_del = _read_greeks(new_t.get(tk))
+            old_k, new_k = float(old_strikes[idx]), float(new_strikes[idx])
+            take_new = False
+            if abs(new_k - old_k) < 1e-6:
+                take_new = True
+            elif new_iv is not None and new_del is not None:
+                if old_del is None or abs(new_del - target_del) <= abs(old_del - target_del):
+                    take_new = True
+            chosen_legs[leg_name] = {
+                "contract": new_t.get(ck) if take_new else old_t.get(ck),
+                "ticker": new_t.get(tk) if take_new else old_t.get(tk),
+                "strike": new_k if take_new else old_k,
+                "discarded": old_t.get(ck) if take_new else new_t.get(ck),
+            }
+
+        # Preserve strict put < atm < call strike ordering
+        if chosen_legs["put"]["strike"] >= chosen_legs["atm"]["strike"]:
+            chosen_legs["put"] = {"contract": old_t.get("put_contract"), "ticker": old_t.get("put_ticker"), "strike": float(old_strikes[0]), "discarded": new_t.get("put_contract")}
+        if chosen_legs["call"]["strike"] <= chosen_legs["atm"]["strike"]:
+            chosen_legs["call"] = {"contract": old_t.get("call_contract"), "ticker": old_t.get("call_ticker"), "strike": float(old_strikes[2]), "discarded": new_t.get("call_contract")}
+
+        merged_t = {
+            **new_t,
+            "strikes": (chosen_legs["put"]["strike"], chosen_legs["atm"]["strike"], chosen_legs["call"]["strike"]),
+            "put_contract": chosen_legs["put"]["contract"],
+            "atm_contract": chosen_legs["atm"]["contract"],
+            "call_contract": chosen_legs["call"]["contract"],
+            "put_ticker": chosen_legs["put"]["ticker"],
+            "atm_ticker": chosen_legs["atm"]["ticker"],
+            "call_ticker": chosen_legs["call"]["ticker"],
+        }
+        state.spx_rr_tenors[r] = merged_t
         state.spx_rr_tenor_cache.pop(r, None)
+        merged_roles.add(r)
+        for leg_name in ("put", "atm", "call"):
+            if chosen_legs[leg_name]["discarded"]:
+                candidate_unused.append(chosen_legs[leg_name]["discarded"])
 
     active_cids = set()
     for t_info in state.spx_rr_tenors.values():
@@ -883,7 +979,7 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
                 active_cids.add(cid)
 
     cancelled_cids = set()
-    for c_obj in old_contracts:
+    for c_obj in candidate_unused:
         cid = getattr(c_obj, "conId", None)
         if cid and cid not in active_cids and cid not in cancelled_cids:
             cancelled_cids.add(cid)
@@ -894,8 +990,9 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
 
     role_tags = {"d9": "9D", "near": "T1", "far": "T2", "d90": "90D"}
     parts = [
-        f"{role_tags.get(r, r)} ({e_s}, {d_v}d): P{sk[0]:.0f}/A{sk[1]:.0f}/C{sk[2]:.0f}"
-        for r, e_s, d_v, _, sk in resolved_meta if r in updated_tenors
+        f"{role_tags.get(r, r)} ({state.spx_rr_tenors[r]['exp']}, {state.spx_rr_tenors[r]['dte']}d): "
+        f"P{state.spx_rr_tenors[r]['strikes'][0]:.0f}/A{state.spx_rr_tenors[r]['strikes'][1]:.0f}/C{state.spx_rr_tenors[r]['strikes'][2]:.0f}"
+        for r in merged_roles if r in state.spx_rr_tenors
     ]
     if parts:
         print(f" [30D Surface] Auto-refined from live Greeks: {' | '.join(parts)}")
@@ -1737,45 +1834,78 @@ async def fetch_expiry_25d_skew(
         atm_leg = legs.get("atm") or {}
         call_leg = legs.get("call") or {}
 
-        # 1-pass Greek refinement when live ±25Δ wing deltas drift > 0.04 on >=1 DTE expiries
-        if dte_days >= 1 and (put_leg or call_leg):
+        # 1-pass Greek refinement for tightest listed strike near (-0.25Δ Put / +0.50Δ ATM / +0.25Δ Call)
+        if put_leg or atm_leg or call_leg:
             p_del = put_leg.get("delta")
+            a_del = atm_leg.get("delta")
             c_del = call_leg.get("delta")
-            put_drifted = p_del is not None and abs(float(p_del) + 0.25) > 0.04
-            call_drifted = c_del is not None and abs(float(c_del) - 0.25) > 0.04
-            if put_drifted or call_drifted:
+            put_drifted = p_del is not None and abs(float(p_del) + 0.25) > 0.012
+            atm_drifted = a_del is not None and abs(float(a_del) - 0.50) > 0.015
+            call_drifted = c_del is not None and abs(float(c_del) - 0.25) > 0.012
+            if put_drifted or atm_drifted or call_drifted:
+                cur_put_k = float(put_leg.get("strike") or put_k)
+                cur_atm_k = float(atm_leg.get("strike") or atm_k)
+                cur_call_k = float(call_leg.get("strike") or call_k)
                 refined = refine_25d_strikes_from_greeks(
                     spot=spot_ref,
                     dte=dte_days,
                     put_iv=put_leg.get("iv"),
                     atm_iv=atm_leg.get("iv") or iv_hint,
                     call_iv=call_leg.get("iv"),
-                    put_strike=put_leg.get("strike") or put_k,
-                    atm_strike=atm_leg.get("strike") or atm_k,
-                    call_strike=call_leg.get("strike") or call_k,
+                    put_strike=cur_put_k,
+                    atm_strike=cur_atm_k,
+                    call_strike=cur_call_k,
                     put_delta=p_del,
-                    atm_delta=atm_leg.get("delta"),
+                    atm_delta=a_del,
                     call_delta=c_del,
                     available_strikes=avail_strikes,
                     step=step,
                     t_yr_override=t_yr_ovr,
                 )
-                if refined:
-                    r_put_k, r_atm_k, r_call_k = refined
-                    cur_atm_k = float(atm_leg.get("strike") or atm_k)
-                    cur_put_k = float(put_leg.get("strike") or put_k)
-                    cur_call_k = float(call_leg.get("strike") or call_k)
-                    refetch_specs: List[Tuple[str, float, str]] = []
-                    if put_drifted and r_put_k < cur_atm_k and abs(r_put_k - cur_put_k) >= 1.0:
-                        refetch_specs.append(("put", r_put_k, "P"))
-                    if call_drifted and r_call_k > cur_atm_k and abs(r_call_k - cur_call_k) >= 1.0:
-                        refetch_specs.append(("call", r_call_k, "C"))
-                    if refetch_specs:
-                        legs_2 = await _qualify_and_stream_legs(refetch_specs)
-                        if legs_2.get("put") and legs_2["put"].get("iv") is not None and float(legs_2["put"]["strike"]) < cur_atm_k:
-                            put_leg = legs_2["put"]
-                        if legs_2.get("call") and legs_2["call"].get("iv") is not None and float(legs_2["call"]["strike"]) > cur_atm_k:
-                            call_leg = legs_2["call"]
+                r_put_k, r_atm_k, r_call_k = suggest_tighter_25d_strikes(
+                    put_strike=cur_put_k,
+                    atm_strike=cur_atm_k,
+                    call_strike=cur_call_k,
+                    put_delta=p_del,
+                    atm_delta=a_del,
+                    call_delta=c_del,
+                    refined_strikes=refined,
+                    step=step,
+                    available_strikes=avail_strikes,
+                    wing_tol=0.012,
+                    atm_tol=0.015,
+                )
+                refetch_specs: List[Tuple[str, float, str]] = []
+                if put_drifted and abs(r_put_k - cur_put_k) >= 1.0:
+                    refetch_specs.append(("put", r_put_k, "P"))
+                if atm_drifted and abs(r_atm_k - cur_atm_k) >= 1.0:
+                    refetch_specs.append(("atm", r_atm_k, "C"))
+                if call_drifted and abs(r_call_k - cur_call_k) >= 1.0:
+                    refetch_specs.append(("call", r_call_k, "C"))
+                if refetch_specs:
+                    legs_2 = await _qualify_and_stream_legs(refetch_specs)
+
+                    def _keep_closer(old_l: Dict[str, Any], new_l: Optional[Dict[str, Any]], target_d: float) -> Dict[str, Any]:
+                        if not new_l or new_l.get("iv") is None:
+                            return old_l
+                        nd = new_l.get("delta")
+                        od = old_l.get("delta")
+                        if nd is None:
+                            return old_l
+                        if od is None or abs(float(nd) - target_d) < abs(float(od) - target_d):
+                            return new_l
+                        return old_l
+
+                    cand_atm = _keep_closer(atm_leg, legs_2.get("atm"), 0.50)
+                    cand_put = _keep_closer(put_leg, legs_2.get("put"), -0.25)
+                    cand_call = _keep_closer(call_leg, legs_2.get("call"), 0.25)
+                    eff_atm_k = float(cand_atm.get("strike") or cur_atm_k)
+                    if float(cand_put.get("strike") or cur_put_k) < eff_atm_k:
+                        put_leg = cand_put
+                    if float(cand_call.get("strike") or cur_call_k) > eff_atm_k:
+                        call_leg = cand_call
+                    if float(put_leg.get("strike") or cur_put_k) < eff_atm_k < float(call_leg.get("strike") or cur_call_k):
+                        atm_leg = cand_atm
 
         smile = compute_tenor_smile(
             put_iv=put_leg.get("iv"),
@@ -4675,6 +4805,13 @@ def compute_live_payload() -> Dict[str, Any]:
             a_delta = a_delta if a_delta is not None else cached_t.get("atm_delta")
             c_delta = c_delta if c_delta is not None else cached_t.get("call_delta")
 
+        ts_pts = (state.opt_ts_snapshot.get("points") if isinstance(state.opt_ts_snapshot, dict) else None) or []
+        tc_up = str(t_info.get("trading_class") or "SPXW").upper()
+        ts_pt = next((p for p in ts_pts if str(p.get("exp") or "")[:8] == exp_s[:8] and str(p.get("trading_class") or "SPXW").upper() == tc_up), None)
+        if ts_pt is None:
+            ts_pt = next((p for p in ts_pts if str(p.get("exp") or "")[:8] == exp_s[:8]), None)
+        has_tier1_ev_t = any(bool(ev.get("tier") == 1 or ev.get("is_custom")) for ev in ((ts_pt.get("interval_events") if ts_pt else None) or []) if isinstance(ev, dict))
+
         smile = compute_tenor_smile(
             put_iv=p_iv,
             atm_iv=a_iv,
@@ -4690,6 +4827,7 @@ def compute_live_payload() -> Dict[str, Any]:
             put_delta=p_delta,
             atm_delta=a_delta,
             call_delta=c_delta,
+            has_tier1_event=has_tier1_ev_t,
         )
         if smile:
             state.spx_rr_tenor_cache[role] = smile

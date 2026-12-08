@@ -11352,6 +11352,8 @@ function renderRr25Popover(rrData, refCloses) {
       popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-red-900 text-red-200 border border-red-500 animate-pulse';
     } else if (viewRegime === 'ELEVATED') {
       popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-amber-950/70 text-amber-300 border border-amber-800/60';
+    } else if (viewRegime === 'EVENT_FLAT') {
+      popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-violet-950/85 text-violet-200 border border-violet-500/70';
     } else if (viewRegime === 'COMPLACENT') {
       popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-cyan-950/70 text-cyan-300 border border-cyan-800/60';
     } else {
@@ -11493,8 +11495,12 @@ function renderRr25Popover(rrData, refCloses) {
         popDesc.textContent = `Extreme normalized ${tenorTag} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote} ${convexity === 'FAT TAILS' ? 'Fat-tail wing convexity bid up.' : ''}`;
       } else if (viewRegime === 'ELEVATED') {
         popDesc.textContent = `Elevated normalized ${tenorTag} skew (${fmtNum(normRr, 2)}x ATM IV). ${driverNote}`;
+      } else if (viewRegime === 'EVENT_FLAT') {
+        popDesc.textContent = `Two-sided event smile on ${tenorTag} (${fmtNum(normRr, 2)}x ATM IV): elevated ATM & wing bid ahead of catalyst compress normalized RR.`;
       } else if (viewRegime === 'COMPLACENT') {
-        popDesc.textContent = `Compressed normalized ${tenorTag} skew (${fmtNum(normRr, 2)}x ATM IV). Low crash-protection premium.`;
+        popDesc.textContent = (viewObj && viewObj.badge === 'FLAT SMILE')
+          ? `Flat short-dated ${tenorTag} smile (${fmtNum(normRr, 2)}x ATM IV). Narrow strike span limits raw put-call spread.`
+          : `Compressed normalized ${tenorTag} skew (${fmtNum(normRr, 2)}x ATM IV). Low crash-protection premium.`;
       } else {
         popDesc.textContent = `Normal ${tenorTag} skew regime (${fmtNum(normRr, 2)}x ATM IV). ${driverNote}`;
       }

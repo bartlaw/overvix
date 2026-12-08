@@ -15,7 +15,7 @@ from macro_calendar_engine import (
     generate_structural_events,
     get_events_in_range,
 )
-from skew_engine import classify_skew_regime, compute_25d_smile_strikes, compute_tenor_smile
+from skew_engine import classify_skew_regime, compute_25d_smile_strikes, compute_tenor_smile, suggest_tighter_25d_strikes
 from term_structure_engine import (
     DEFAULT_DIV_YIELD,
     DEFAULT_RF_RATE,
@@ -304,6 +304,53 @@ class TestExpiry25DeltaSkewHelpers(unittest.TestCase):
         cls_30d = classify_skew_regime(0.18, dte=30, has_tier1_event=False)
         self.assertEqual(cls_30d["regime"], "COMPLACENT")
         self.assertEqual(cls_30d["badge"], "COMPLACENT")
+
+    def test_suggest_tighter_25d_strikes_directional_step_and_guards(self):
+        strikes_5 = [float(k) for k in range(7050, 7450, 5)]
+        # Even if BS rounding snapped back to 7290 / 7170 / 7235, directional 1-step steps to closer listed strikes
+        new_p, new_a, new_c = suggest_tighter_25d_strikes(
+            put_strike=7170.0,
+            atm_strike=7235.0,
+            call_strike=7290.0,
+            put_delta=-0.263,
+            atm_delta=0.520,
+            call_delta=0.285,
+            refined_strikes=(7170.0, 7235.0, 7290.0),
+            step=5.0,
+            available_strikes=strikes_5,
+            wing_tol=0.012,
+            atm_tol=0.015,
+        )
+        self.assertEqual((new_p, new_a, new_c), (7165.0, 7240.0, 7295.0))
+
+        # Within tolerance (0.012 wings, 0.015 ATM) -> stays unchanged
+        keep_p, keep_a, keep_c = suggest_tighter_25d_strikes(
+            put_strike=7165.0,
+            atm_strike=7235.0,
+            call_strike=7295.0,
+            put_delta=-0.243,
+            atm_delta=0.510,
+            call_delta=0.254,
+            refined_strikes=None,
+            step=5.0,
+            available_strikes=strikes_5,
+        )
+        self.assertEqual((keep_p, keep_a, keep_c), (7165.0, 7235.0, 7295.0))
+
+        # Strict ordering guard (put < atm < call) prevents adjacent step collision on ultra-tight wings
+        ord_p, ord_a, ord_c = suggest_tighter_25d_strikes(
+            put_strike=7230.0,
+            atm_strike=7235.0,
+            call_strike=7240.0,
+            put_delta=-0.210,
+            atm_delta=0.500,
+            call_delta=0.210,
+            refined_strikes=None,
+            step=5.0,
+            available_strikes=strikes_5,
+        )
+        self.assertLess(ord_p, ord_a)
+        self.assertGreater(ord_c, ord_a)
 
 
 if __name__ == "__main__":
