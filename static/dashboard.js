@@ -1040,6 +1040,7 @@ function setupGthToggle() {
 
 function updateSkewCardVisibilityForAsset(isNdx) {
   const gridEl = document.getElementById('kpi-cards-grid');
+  const cardSecVol = document.getElementById('card-sec-vol');
   const cardCor1m = document.getElementById('card-cor1m');
   const cardRr25 = document.getElementById('card-rr25');
   const cardRr4m = document.getElementById('card-rr4m');
@@ -1065,6 +1066,7 @@ function updateSkewCardVisibilityForAsset(isNdx) {
   const popPlaybook = document.getElementById('popover-vol-playbook');
 
   if (isNdx) {
+    if (cardSecVol) cardSecVol.classList.remove('hidden');
     if (cardCor1m) cardCor1m.classList.add('hidden');
     if (cardRr25) cardRr25.classList.add('hidden');
     if (cardRr4m) cardRr4m.classList.add('hidden');
@@ -1089,10 +1091,11 @@ function updateSkewCardVisibilityForAsset(isNdx) {
     if (subOvArt) subOvArt.classList.add('hidden');
     if (cardOv) cardOv.classList.remove('cursor-pointer');
     if (gridEl) {
-      gridEl.classList.remove('xl:grid-cols-8', 'lg:grid-cols-8', 'lg:grid-cols-6', 'lg:grid-cols-5');
-      gridEl.classList.add('lg:grid-cols-5');
+      gridEl.classList.remove('kpi-grid-spx', 'xl:grid-cols-8', 'xl:grid-cols-7', 'lg:grid-cols-8', 'lg:grid-cols-7', 'lg:grid-cols-6', 'lg:grid-cols-5', 'md:grid-cols-4', 'grid-cols-2');
+      gridEl.classList.add('kpi-grid-ndx');
     }
   } else {
+    if (cardSecVol) cardSecVol.classList.add('hidden');
     if (cardCor1m) cardCor1m.classList.remove('hidden');
     if (cardRr25) cardRr25.classList.remove('hidden');
     if (cardRr4m) cardRr4m.classList.remove('hidden');
@@ -1111,8 +1114,8 @@ function updateSkewCardVisibilityForAsset(isNdx) {
     if (subOvArt) subOvArt.classList.remove('hidden');
     if (cardOv) cardOv.classList.add('cursor-pointer');
     if (gridEl) {
-      gridEl.classList.remove('lg:grid-cols-5', 'lg:grid-cols-6', 'lg:grid-cols-8');
-      gridEl.classList.add('xl:grid-cols-8');
+      gridEl.classList.remove('kpi-grid-ndx', 'lg:grid-cols-5', 'lg:grid-cols-6', 'lg:grid-cols-7', 'lg:grid-cols-8', 'xl:grid-cols-8', 'md:grid-cols-4', 'grid-cols-2');
+      gridEl.classList.add('kpi-grid-spx');
     }
   }
 }
@@ -9158,7 +9161,12 @@ function updateUI(data) {
     document.getElementById('lbl-kpi-ratio').textContent = "VXN / VIX";
     const techRatioVal = techVol ? techVol.ratio : 1.0;
     document.getElementById('kpi-ratio-val').textContent = fmtNum(techRatioVal, 4);
-    document.getElementById('lbl-kpi-ratio-sub').textContent = "Equilibrium ~ 1.25x – 1.30x";
+    const ratioSubNdxEl = document.getElementById('lbl-kpi-ratio-sub');
+    if (ratioSubNdxEl) {
+      ratioSubNdxEl.className = 'text-[10px] text-slate-400 mt-0.5 truncate';
+      ratioSubNdxEl.removeAttribute('title');
+      ratioSubNdxEl.textContent = "Equilibrium ~ 1.25x – 1.30x";
+    }
     if (spreadVal >= 9.0 || techRatioVal >= 1.50) {
       ratioBadge.textContent = 'TECH PANIC';
       ratioBadge.title = 'Acute Tech Vol Shock';
@@ -9277,7 +9285,17 @@ function updateUI(data) {
 
     document.getElementById('lbl-kpi-ratio').textContent = "VIX / VIX3M";
     document.getElementById('kpi-ratio-val').textContent = fmtNum(ts.ratio, 4);
-    document.getElementById('lbl-kpi-ratio-sub').textContent = "Inversion @ ≥ 1.00";
+    const ratioSubEl = document.getElementById('lbl-kpi-ratio-sub');
+    if (ratioSubEl) {
+      const v3mCurr = (mkt && mkt.vix3m && typeof mkt.vix3m.current === 'number') ? fmtNum(mkt.vix3m.current) : '--.--';
+      const v3mPt = (mkt && mkt.vix3m && typeof mkt.vix3m.pt_change === 'number') ? mkt.vix3m.pt_change : null;
+      const v3mPtTxt = v3mPt !== null ? fmtPts(v3mPt) : '--.--';
+      const v3mPtCls = v3mPt !== null ? (v3mPt >= 0 ? 'text-red-400' : 'text-emerald-400') : 'text-slate-400';
+      const rthTag = useGthKpi ? ' <span class="text-[9px] text-slate-500">RTH</span>' : '';
+      ratioSubEl.className = 'text-[10px] font-mono text-slate-300 mt-0.5 truncate';
+      ratioSubEl.title = 'Inversion threshold: VIX / VIX3M >= 1.00';
+      ratioSubEl.innerHTML = `VIX3M: <strong class="text-amber-300">${v3mCurr}</strong> <span class="${v3mPtCls}">(${v3mPtTxt})</span>${rthTag}`;
+    }
     if (ts.ratio >= 1.0) {
       ratioBadge.textContent = 'BACKW';
       ratioBadge.title = 'Backwardation: VIX ≥ VIX3M';

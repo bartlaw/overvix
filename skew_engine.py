@@ -107,22 +107,43 @@ def compute_25d_smile_strikes(
     dte: int,
     available_strikes: Optional[Iterable[float]] = None,
     step: float = 25.0,
+    carry_rate: float = 0.03,
+    put_vol_pct: Optional[float] = None,
+    call_vol_pct: Optional[float] = None,
+    forward_override: Optional[float] = None,
 ) -> Tuple[float, float, float]:
     """
-    Compute BS vol-adjusted ~25Δ Put, ATM, and ~25Δ Call strikes snapped to chain strikes (or `step`).
-    Uses skew-adjusted wing vols (1.05 * sigma for puts, 0.85 * sigma for calls) so wings track ~±0.25Δ.
+    Compute BS forward-anchored ~25Δ Put, ATM, and ~25Δ Call strikes snapped to chain strikes (or `step`).
+    When wing IVs are not supplied explicitly, applies tenor-aware VIX-to-wing ratios because VIX/VIX3M
+    variance-swap indices sit above OTM call wing IV (especially at 3M/90D).
     """
     s_spot = float(spot) if spot and spot > 0 else 6000.0
     sigma = max(0.08, min(0.80, float(vol_pct or 20.0) / 100.0))
-    t_yr = max(int(dte or 30), 1) / 365.0
+    dte_val = max(int(dte or 30), 1)
+    t_yr = dte_val / 365.0
     sqrt_t = math.sqrt(t_yr)
+    fwd = float(forward_override) if (forward_override is not None and forward_override > 0) else (s_spot * math.exp(float(carry_rate) * t_yr))
 
-    sig_p = 1.05 * sigma
-    sig_c = 0.85 * sigma
+    if dte_val >= 60:
+        default_p_mult, default_c_mult = 0.96, 0.62
+    elif dte_val >= 20:
+        default_p_mult, default_c_mult = 0.98, 0.70
+    else:
+        default_p_mult, default_c_mult = 1.02, 0.78
 
-    raw_atm = s_spot
-    raw_put = s_spot * math.exp(-0.6745 * sig_p * sqrt_t - 0.5 * sig_p * sig_p * t_yr)
-    raw_call = s_spot * math.exp(0.6745 * sig_c * sqrt_t - 0.5 * sig_c * sig_c * t_yr)
+    if put_vol_pct is not None and math.isfinite(put_vol_pct) and put_vol_pct > 0:
+        sig_p = max(0.05, min(1.00, float(put_vol_pct) / 100.0))
+    else:
+        sig_p = default_p_mult * sigma
+
+    if call_vol_pct is not None and math.isfinite(call_vol_pct) and call_vol_pct > 0:
+        sig_c = max(0.05, min(1.00, float(call_vol_pct) / 100.0))
+    else:
+        sig_c = default_c_mult * sigma
+
+    raw_atm = fwd
+    raw_put = fwd * math.exp(-0.6745 * sig_p * sqrt_t + 0.5 * sig_p * sig_p * t_yr)
+    raw_call = fwd * math.exp(0.6745 * sig_c * sqrt_t + 0.5 * sig_c * sig_c * t_yr)
 
     sorted_strikes: Optional[List[float]] = None
     if available_strikes is not None:
@@ -156,6 +177,68 @@ def compute_25d_smile_strikes(
             call_k = atm_k + step
 
     return float(put_k), float(atm_k), float(call_k)
+
+
+def refine_25d_strikes_from_greeks(
+    spot: float,
+    dte: int,
+    put_iv: Optional[float],
+    atm_iv: Optional[float],
+    call_iv: Optional[float],
+    put_strike: Optional[float],
+    atm_strike: Optional[float],
+    call_strike: Optional[float],
+    put_delta: Optional[float],
+    atm_delta: Optional[float],
+    call_delta: Optional[float],
+    available_strikes: Optional[Iterable[float]] = None,
+    step: float = 25.0,
+    div_yield: float = 0.015,
+    carry_rate: float = 0.03,
+) -> Optional[Tuple[float, float, float]]:
+    """
+    Re-solve ~25Δ Put, forward ATM, and ~25Δ Call strikes from live IBKR option IVs & deltas.
+    Infers the expiry's implied forward F from ATM strike + delta + IV so carry/dividends are exact.
+    """
+    from scipy.stats import norm
+
+    dte_val = max(int(dte or 30), 1)
+    t_yr = dte_val / 365.0
+    sqrt_t = math.sqrt(t_yr)
+
+    # Infer IBKR implied forward F from ATM Call (preferred), or Call/Put fallback
+    fwd: Optional[float] = None
+    if (
+        atm_strike and atm_strike > 0
+        and atm_iv and math.isfinite(atm_iv) and atm_iv > 0
+        and atm_delta is not None and math.isfinite(atm_delta)
+        and 0.15 < atm_delta < 0.85
+    ):
+        sig_a = float(atm_iv) / 100.0
+        n_d1 = min(0.99, max(0.01, float(atm_delta) * math.exp(float(div_yield) * t_yr)))
+        d1 = float(norm.ppf(n_d1))
+        fwd = float(atm_strike) * math.exp(d1 * sig_a * sqrt_t - 0.5 * sig_a * sig_a * t_yr)
+    elif spot and spot > 0:
+        fwd = float(spot) * math.exp(float(carry_rate) * t_yr)
+
+    if fwd is None or fwd <= 0:
+        return None
+
+    base_vol = atm_iv if (atm_iv and math.isfinite(atm_iv) and atm_iv > 0) else 20.0
+    p_vol = put_iv if (put_iv and math.isfinite(put_iv) and put_iv > 0) else None
+    c_vol = call_iv if (call_iv and math.isfinite(call_iv) and call_iv > 0) else None
+
+    return compute_25d_smile_strikes(
+        spot=float(spot or fwd),
+        vol_pct=float(base_vol),
+        dte=dte_val,
+        available_strikes=available_strikes,
+        step=step,
+        carry_rate=carry_rate,
+        put_vol_pct=p_vol,
+        call_vol_pct=c_vol,
+        forward_override=fwd,
+    )
 
 
 def classify_skew_regime(

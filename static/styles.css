@@ -192,5 +192,25 @@ body {
   height: 100% !important;
 }
 
+/* Deterministic Top KPI Card Grid Columns (independent of Tailwind CDN dynamic class injection) */
+#kpi-cards-grid.kpi-grid-spx,
+#kpi-cards-grid.kpi-grid-ndx {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (min-width: 768px) {
+  #kpi-cards-grid.kpi-grid-spx,
+  #kpi-cards-grid.kpi-grid-ndx {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1024px) {
+  #kpi-cards-grid.kpi-grid-spx {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+  #kpi-cards-grid.kpi-grid-ndx {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+
 
 

@@ -81,6 +81,7 @@ from skew_engine import (
     compute_tenor_smile,
     interpolate_constant_30d,
     record_skew_history,
+    refine_25d_strikes_from_greeks,
     select_constant_30d_expirations,
     select_target_dte_expiration,
 )
@@ -741,6 +742,127 @@ async def _qualify_rr_tenor_roles(
     return new_tenors, resolved_meta
 
 
+async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -> None:
+    """
+    Wait briefly for live IBKR option modelGreeks after initial subscription/recalibration,
+    then re-target any tenor whose Put/Call delta drifted > 0.03 from ±0.25Δ using actual wing IVs & implied forward.
+    """
+    if ib_client is None or not state.spx_rr_tenors:
+        return
+
+    def _read_greeks(ticker):
+        if not ticker:
+            return None, None
+        mg = getattr(ticker, "modelGreeks", None)
+        if not mg:
+            return None, None
+        iv = mg.impliedVol * 100.0 if (mg.impliedVol and not math.isnan(mg.impliedVol) and mg.impliedVol > 0) else None
+        dl = float(mg.delta) if (mg.delta is not None and not math.isnan(mg.delta)) else None
+        return iv, dl
+
+    steps = max(1, int(wait_sec / 0.5))
+    for _ in range(steps):
+        await asyncio.sleep(0.5)
+        all_ready = True
+        for t_info in state.spx_rr_tenors.values():
+            piv, pdl = _read_greeks(t_info.get("put_ticker"))
+            civ, cdl = _read_greeks(t_info.get("call_ticker"))
+            if piv is None or pdl is None or civ is None or cdl is None:
+                all_ready = False
+                break
+        if all_ready:
+            break
+
+    if not ib_client.isConnected():
+        return
+
+    spot_ref = state.spx_rr_ref_spot or state.latest_spx_close or 7200.0
+    spx_curr, _ = get_current_price(state.spx_ticker, spot_ref)
+    if spx_curr and spx_curr > 0 and state.spx_rr_ref_mode == "live_spot":
+        spot_ref = spx_curr
+
+    roles_to_update: List[Tuple[str, str, int, str, Tuple[float, float, float]]] = []
+    for role in ("d9", "near", "far", "d90"):
+        t_info = state.spx_rr_tenors.get(role)
+        if not t_info:
+            continue
+        p_iv, p_del = _read_greeks(t_info.get("put_ticker"))
+        a_iv, a_del = _read_greeks(t_info.get("atm_ticker"))
+        c_iv, c_del = _read_greeks(t_info.get("call_ticker"))
+        if p_del is None or c_del is None or p_iv is None or c_iv is None:
+            continue
+        if abs(p_del + 0.25) <= 0.03 and abs(c_del - 0.25) <= 0.03:
+            continue
+
+        strikes = t_info.get("strikes") or (None, None, None)
+        tc_role = t_info.get("trading_class", "SPX")
+        r_strikes = state.spx_rr_spxw_strikes if (tc_role == "SPXW" and state.spx_rr_spxw_strikes) else state.spx_rr_chain_strikes
+        r_step = 5.0 if tc_role == "SPXW" else 25.0
+        refined = refine_25d_strikes_from_greeks(
+            spot=spot_ref,
+            dte=int(t_info.get("dte") or 30),
+            put_iv=p_iv,
+            atm_iv=a_iv,
+            call_iv=c_iv,
+            put_strike=strikes[0],
+            atm_strike=strikes[1],
+            call_strike=strikes[2],
+            put_delta=p_del,
+            atm_delta=a_del,
+            call_delta=c_del,
+            available_strikes=r_strikes,
+            step=r_step,
+        )
+        if refined and tuple(refined) != tuple(strikes):
+            roles_to_update.append((role, t_info["exp"], int(t_info["dte"]), tc_role, refined))
+
+    if not roles_to_update:
+        return
+
+    try:
+        updated_tenors, resolved_meta = await _qualify_rr_tenor_roles(ib_client, roles_to_update)
+    except Exception as e:
+        print(f" [30D Surface] Auto-refine warning: {e}")
+        return
+
+    if not updated_tenors:
+        return
+
+    old_contracts = []
+    for r in updated_tenors:
+        old_t = state.spx_rr_tenors.get(r) or {}
+        for ck in ("put_contract", "atm_contract", "call_contract"):
+            if old_t.get(ck):
+                old_contracts.append(old_t[ck])
+        state.spx_rr_tenors[r] = updated_tenors[r]
+        state.spx_rr_tenor_cache.pop(r, None)
+
+    active_cids = set()
+    for t_info in state.spx_rr_tenors.values():
+        for ck in ("put_contract", "atm_contract", "call_contract"):
+            cid = getattr(t_info.get(ck), "conId", None)
+            if cid:
+                active_cids.add(cid)
+
+    cancelled_cids = set()
+    for c_obj in old_contracts:
+        cid = getattr(c_obj, "conId", None)
+        if cid and cid not in active_cids and cid not in cancelled_cids:
+            cancelled_cids.add(cid)
+            try:
+                ib_client.cancelMktData(c_obj)
+            except Exception:
+                pass
+
+    role_tags = {"d9": "9D", "near": "T1", "far": "T2", "d90": "90D"}
+    parts = [
+        f"{role_tags.get(r, r)} ({e_s}, {d_v}d): P{sk[0]:.0f}/A{sk[1]:.0f}/C{sk[2]:.0f}"
+        for r, e_s, d_v, _, sk in resolved_meta if r in updated_tenors
+    ]
+    if parts:
+        print(f" [30D Surface] Auto-refined from live Greeks: {' | '.join(parts)}")
+
+
 async def resolve_and_subscribe_rr_contracts(ib_client):
     """
     Resolve and subscribe to SPX Constant-30D 25Δ Smile (2 bracketing expirations x 3 legs: Put, ATM, Call)
@@ -1077,6 +1199,7 @@ async def connect_and_init_ibkr(host: str, port: int, client_id: int):
 
     # 4. Resolve & Subscribe to 25Δ Risk Reversal Options Contracts (SPX & QQQ)
     await resolve_and_subscribe_rr_contracts(state.ib)
+    asyncio.create_task(_refine_rr_tenors_from_live_greeks(state.ib))
 
     # 5. Resolve & Subscribe to Standard Monthly VIX Futures Contracts (M1 .. M8)
     await resolve_and_subscribe_vix_futures(state.ib)
@@ -3215,13 +3338,21 @@ async def recalibrate_25d_risk_reversal(asset: str = "SPX", mode: str = "spot") 
                     try: state.ib.cancelMktData(c_obj)
                     except Exception: pass
 
+    cached_ivs = dict(state.spx_rr_tenor_cache)
     meta_roles = []
     vol_by_role = {"d9": vol_9_ref, "near": vol_30_ref, "far": vol_30_ref, "d90": vol_90_ref}
     for role, exp_s, dte_v, tc_role in tenor_specs:
         r_strikes = state.spx_rr_spxw_strikes if (tc_role == 'SPXW' and state.spx_rr_spxw_strikes) else state.spx_rr_chain_strikes
         r_step = 5.0 if tc_role == 'SPXW' else 25.0
+        c_t = cached_ivs.get(role) or {}
         put_k, atm_k, call_k = compute_25d_smile_strikes(
-            ref_spot, vol_by_role.get(role, vol_30_ref), dte_v, available_strikes=r_strikes, step=r_step
+            ref_spot,
+            vol_by_role.get(role, vol_30_ref),
+            dte_v,
+            available_strikes=r_strikes,
+            step=r_step,
+            put_vol_pct=c_t.get("put_iv"),
+            call_vol_pct=c_t.get("call_iv"),
         )
         meta_roles.append((role, exp_s, dte_v, tc_role, (put_k, atm_k, call_k)))
 
@@ -3234,6 +3365,7 @@ async def recalibrate_25d_risk_reversal(asset: str = "SPX", mode: str = "spot") 
 
     if new_tenors:
         state.spx_rr_tenors = new_tenors
+        asyncio.create_task(_refine_rr_tenors_from_live_greeks(state.ib))
     state.spx_rr_tenor_cache = {}
     state.spx_rr_ref_spot = ref_spot
     state.spx_rr_ref_time = ref_time
