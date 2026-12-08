@@ -66,7 +66,7 @@ The **Overvix Terminal** tracks the live relationship between index spot moves, 
 - **Normalized Dual Overlay + Lower Residual Pane**: Plots normalized Spot % vs Vol pts (with an inverted vol scale toggle) in the upper pane and instantaneous Overvix Residual in the lower pane.
 - **Extended Hours / GTH Support**: On `1D`, `5D`, and `10D`, optionally synchronizes pre-market / GTH bars using CME `ES` futures vs CBOE `VIX` GTH.
 - **Recovery Anchor & Leader Diagnostic**:
-  - Click any bar or use `[SPX Low]`, `[VIX High]`, or `[Custom Time]` to anchor $t_0$ with zero-aligned dual Y-axes.
+  - Click any bar on the chart (`Anchor`) or toggle `Daily` (Daily Reset anchored to each prior official close) with zero-aligned dual Y-axes.
   - Computes post-anchor Overvix residual (plus Gap vs Intraday split on 1D Daily mode), elapsed time, and whether vol crushed first (`VOL CRUSH LEADING`) or equities rebounded first (`EQUITIES LEADING`).
 
 ### 5. Constant-30D 25Δ & 4M Volatility Smile / Skew Engine (`skew_engine.py`)
@@ -146,11 +146,16 @@ The **Overvix Terminal** tracks the live relationship between index spot moves, 
   - **Read-Only API**: Unchecked optional (dashboard only reads market data)
 
 ### 2. Market Data Subscriptions (IBKR)
-- **Indices**: `SPX`, `NDX`, `VIX`, `VIX3M` (or `VXV`), `VIX9D`, `VVIX`, `VXN`, `COR1M`
-- **Optional / Extended Feeds**:
-  - `ES` (CME futures) for pre-market / GTH extended-hours synchronization
-  - `VIX` (`CFE` futures) for the live VIX Futures Curve & `VX30` confirmation
-  - `SPX` options chain data for Constant-30D 25Δ and 4M Risk Reversal / Equal-Delta Slope panels
+Enable the following **North America (Non-Professional)** subscriptions in IBKR Account Management (`Market Data Subscriptions`):
+
+| IBKR Subscription | Monthly Fee | Symbols / Features Covered |
+| :--- | :--- | :--- |
+| `US Securities Snapshot and Futures Value Bundle (NP,L1)` | `USD 10.00 / Month` *(waived at $30+ monthly commissions)* | `SPX`, Cboe indices (`VIX`, `VIX3M`/`VXV`, `VIX9D`, `VVIX`, `VXN`, `COR1M`), CME `ES` futures (GTH), and base bundle required for Options Add-On |
+| `US Equity and Options Add-On Streaming Bundle (NP)` | `USD 4.50 / Month` | Live `SPX` option chains (Constant-30D 25Δ & 4M Risk Reversal, Equal-Delta Term Slope) |
+| `CFE Enhanced (NP,L1)` | `USD 4.50 / Month` | Live CFE VIX futures (`VX1..VXn`) for the VIX Futures Curve & `VX30` confirmation |
+| `NASDAQ Global Index Data Service (NP)` | `USD 3.50 / Month` | `NDX` (Nasdaq-100 Index) for the `NDX / VXN` view |
+
+*(Free waived add-ons such as `US Real-Time Non Consolidated Streaming Quotes` can remain enabled alongside these.)*
 
 ---
 
