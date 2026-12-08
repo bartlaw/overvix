@@ -12,16 +12,16 @@ The **Overvix Terminal** tracks the live relationship between index spot moves, 
 +---------------------------------------------------------------------------------------------------+
 |  OVERVIX & VOLATILITY TERM STRUCTURE TERMINAL   [SPX/VIX | NDX/VXN]  [Date Replay]  [Config]      |
 |  Strip: [Spot] [VIX / Fwd Vol] [VIX/VIX3M] [Fair VIX] [Overvix + Shield] [VX Curve] [25D/4M RR]   |
-|         [VVIX] [COR1M] [Tech Premium] [Swing Div Radar] [Vol Playbook Radar (SPX)]               |
+|         [VVIX] [COR1M] [Tech Premium] [Swing Div Radar] [Vol Playbook Radar (SPX)]                |
 +---------------------------------------------------------------------------------------------------+
 |  [Spot-Vol Regression & Overvix Zone]            |   [Volatility Term Structure (VIX / VIX3M)]    |
-|  - 60D OLS Trendline, R², Slope, 1/beta, +Band  |   - 9-step Sync Slider (1D 1m .. MAX 2Y 1d)    |
+|  - 60D OLS Trendline, R², Slope, 1/beta, +Band   |   - 9-step Sync Slider (1D 1m .. MAX 2Y 1d)    |
 |  - Intraday Breadcrumb Trail & Beacon            |   - VIX/VIX3M, VIX9D/VIX, Optional Fwd 9->30D  |
 +--------------------------------------------------+------------------------------------------------+
 |  [SPX & VIX Spot-Vol & Overvix Residual Monitor] |   [Composite Fair VIX & Structural Residual]   |
-|  - Spot % vs Vol pts (Invertible Scale) + GTH    |   - PDV-4 + Constrained Quad DD Composite        |
-|  - Recovery Anchor + Post-Anchor Residual & Leader |   - Standalone HAR-RV & Structural Fair Gap      |
-|  - Lower Pane: Instantaneous Overvix Residual    |   - Configurable Blend Mode & VRP Mode           |
+|  - Spot % vs Vol pts (Invertible Scale) + GTH    |   - PDV-4 + Constrained Quad DD Composite      |
+|  - Recovery Anchor + Post-Anchor Residual        |   - Standalone HAR-RV & Structural Fair Gap    |
+|  - Lower Pane: Instantaneous Overvix Residual    |   - Configurable Blend Mode & VRP Mode         |
 +---------------------------------------------------------------------------------------------------+
 ```
 
@@ -109,10 +109,10 @@ The **Overvix Terminal** tracks the live relationship between index spot moves, 
                                      | ib-async (native socket)
                                      v
 +------------------------------------+---------------------------------------+
-|  BACKEND: dashboard.py (FastAPI + asyncio)                                  |
+|  BACKEND: dashboard.py (FastAPI + asyncio)                                 |
 |                                                                            |
-|  - fair_vix_engine.py         PDV-4, Quad DD composite & HAR-RV / RV      |
-|  - calendar_artifact_engine.py Calendar drift shield & VX30 confirmation    |
+|  - fair_vix_engine.py         PDV-4, Quad DD composite & HAR-RV / RV       |
+|  - calendar_artifact_engine.py Calendar drift shield & VX30 confirmation   |
 |  - skew_engine.py             Constant-30D 25Δ & 4M smile / EOD history    |
 |  - swing_divergence_engine.py Close-only multi-session swing divergences   |
 |  - vol_playbook_engine.py     Forward vol, Eq-Delta ring, 6-setup Radar    |
@@ -163,7 +163,7 @@ Enable the following **North America (Non-Professional)** subscriptions in IBKR 
 
 1. **Navigate to the repository directory**:
    ```powershell
-   cd "C:\Users\barla\Documents\Python Scripts\overvix"
+   cd overvix
    ```
 
 2. **Activate the virtual environment**:
