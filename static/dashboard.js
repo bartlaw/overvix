@@ -8569,6 +8569,9 @@ function setupVolPlaybookControls() {
     const sdPop = document.getElementById('popover-swing-div');
     if (sdPop) sdPop.classList.add('hidden');
     pop.classList.toggle('hidden');
+    if (!pop.classList.contains('hidden') && typeof loadTacticalSignal === 'function') {
+      loadTacticalSignal();
+    }
   });
   pop.addEventListener('click', (e) => e.stopPropagation());
   document.addEventListener('click', () => {
@@ -8917,6 +8920,7 @@ function updateUI(data) {
         if (incomingGthStatus) cachedGthStatus = incomingGthStatus;
         if (incomingHistVer !== undefined) cachedHistVersion = incomingHistVer;
         bootstrapData();
+        if (typeof loadTacticalSignal === 'function') loadTacticalSignal();
         return;
       }
       if (incomingDate) cachedActiveSessionDate = incomingDate;
@@ -13220,6 +13224,183 @@ function setupOptTermStructureControls() {
   loadOptTermStructure(false);
 }
 
+// =========================================================================
+// PLAYBOOK SUB-SECTION: 3-PILLAR CAUSAL BREAKDOWN & LONG CONFIRMATION BOOSTERS
+// =========================================================================
+let tacticalSignalData = null;
+let tacticalViewMode = 'auto'; // 'auto' | 'eod' | 'live'
+
+const TACTICAL_SCORE_COLORS = {
+  1: { pill: 'bg-rose-950/80 border-rose-700 text-rose-300' },
+  2: { pill: 'bg-amber-950/70 border-amber-700/80 text-amber-300' },
+  3: { pill: 'bg-slate-800 border-slate-600 text-slate-300' },
+  4: { pill: 'bg-teal-950/70 border-teal-700/80 text-teal-300' },
+  5: { pill: 'bg-emerald-950/80 border-emerald-700 text-emerald-300' },
+};
+
+function _tacticalStyle(score) {
+  return TACTICAL_SCORE_COLORS[score] || TACTICAL_SCORE_COLORS[3];
+}
+
+function _syncTacticalButtons(hasLive) {
+  const btnEod = document.getElementById('btn-tactical-eod');
+  const btnLive = document.getElementById('btn-tactical-live');
+  const effectiveLive = (tacticalViewMode === 'live' || (tacticalViewMode === 'auto' && hasLive)) && hasLive;
+
+  if (btnEod) {
+    btnEod.className = `px-1.5 py-0.5 rounded transition cursor-pointer ${
+      !effectiveLive ? 'bg-indigo-500/85 text-white' : 'text-slate-400 hover:text-indigo-300'
+    }`;
+  }
+  if (btnLive) {
+    btnLive.disabled = !hasLive;
+    btnLive.className = `px-1.5 py-0.5 rounded transition ${
+      !hasLive
+        ? 'text-slate-600 cursor-not-allowed opacity-50'
+        : (effectiveLive ? 'bg-cyan-500/85 text-black cursor-pointer' : 'text-slate-400 hover:text-cyan-300 cursor-pointer')
+    }`;
+    btnLive.title = hasLive ? 'Show Live RTH Intraday Preview' : 'Available during RTH session (09:30-16:00 ET)';
+  }
+}
+
+function renderTacticalSignalCard() {
+  const pillEl = document.getElementById('tactical-score-pill');
+  const pillarsEl = document.getElementById('tactical-pillars');
+  const lcBadgeEl = document.getElementById('tactical-long-confirm-badge');
+  const lcGridEl = document.getElementById('tactical-long-confirm-grid');
+
+  if (!tacticalSignalData || !tacticalSignalData.ready) {
+    if (pillEl) pillEl.textContent = 'Unavailable';
+    _syncTacticalButtons(false);
+    return;
+  }
+
+  const hasLive = Boolean(tacticalSignalData.live_preview);
+  _syncTacticalButtons(hasLive);
+
+  const useLive = (tacticalViewMode === 'live' || (tacticalViewMode === 'auto' && hasLive)) && hasLive;
+  const activeSnap = useLive ? tacticalSignalData.live_preview : tacticalSignalData.official_eod;
+  if (!activeSnap) return;
+
+  const st = _tacticalStyle(activeSnap.score);
+  if (pillEl) {
+    const modeTag = useLive ? 'LIVE' : `EOD ${(activeSnap.date || '').slice(5)}`;
+    pillEl.textContent = `${modeTag} ${activeSnap.score} · ${activeSnap.short_label || activeSnap.label} (${activeSnap.percentile.toFixed(0)}%)`;
+    pillEl.title = `${activeSnap.label} · Comp ${activeSnap.composite_z >= 0 ? '+' : ''}${activeSnap.composite_z.toFixed(2)}σ · SPX ${activeSnap.spx.toFixed(2)}`;
+    pillEl.className = `px-1.5 py-0.5 rounded border text-[9px] font-mono font-semibold ${st.pill}`;
+  }
+
+  // 3-Pillar Causal Breakdown
+  if (pillarsEl) {
+    const pillars = Array.isArray(activeSnap.pillars) ? activeSnap.pillars : [];
+    pillarsEl.innerHTML = pillars.map((pl) => {
+      const zVal = (typeof pl.z === 'number') ? pl.z : 0;
+      const clamped = Math.max(-2.5, Math.min(2.5, zVal));
+      const pctMag = Math.round((Math.abs(clamped) / 2.5) * 50);
+      const isPos = clamped >= 0;
+      const leftPos = isPos ? 50 : (50 - pctMag);
+      const barCol = isPos ? 'bg-emerald-500/85' : 'bg-rose-500/85';
+      const valCol = zVal >= 0.35 ? 'text-emerald-300' : (zVal <= -0.35 ? 'text-rose-300' : 'text-slate-200');
+      return `
+        <div class="space-y-1">
+          <div class="flex items-center justify-between text-[11px]">
+            <span class="font-semibold text-slate-200">${pl.name} <span class="text-slate-500 font-mono">(${Math.round(pl.weight * 100)}%)</span></span>
+            <span class="font-mono font-bold ${valCol}">${zVal >= 0 ? '+' : ''}${zVal.toFixed(2)}σ</span>
+          </div>
+          <div class="relative h-2.5 rounded bg-slate-900 border border-slate-800 overflow-hidden">
+            <div class="absolute left-1/2 top-0 bottom-0 w-px bg-slate-600/80"></div>
+            <div class="absolute top-0 bottom-0 ${barCol}" style="left:${leftPos}%; width:${pctMag}%"></div>
+          </div>
+          <div class="flex items-center justify-between text-[10px] font-mono text-slate-400">
+            <span>${pl.summary || ''}</span>
+            <span class="text-slate-500">${isPos ? pl.bull_hint : pl.bear_hint}</span>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  // Long-Side Confirmation Boosters (Skew63 / VRP / CIR Low)
+  const lc = activeSnap.long_confirmations || {};
+  const btBoosters = (tacticalSignalData.backtest && tacticalSignalData.backtest.long_boosters) || {};
+  if (lcBadgeEl) {
+    lcBadgeEl.textContent = lc.badge || '0/3 CONFIRMED';
+    if (lc.blocked_by_bear) {
+      lcBadgeEl.className = 'px-1.5 py-0.5 rounded border border-rose-700/80 bg-rose-950/70 text-[10px] font-mono font-semibold text-rose-300';
+    } else if ((lc.active_count || 0) > 0) {
+      lcBadgeEl.className = 'px-1.5 py-0.5 rounded border border-emerald-700/80 bg-emerald-950/70 text-[10px] font-mono font-semibold text-emerald-300';
+    } else {
+      lcBadgeEl.className = 'px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900 text-[10px] font-mono font-semibold text-slate-400';
+    }
+  }
+  if (lcGridEl) {
+    const items = Array.isArray(lc.items) ? lc.items : [];
+    const blocked = Boolean(lc.blocked_by_bear);
+    lcGridEl.innerHTML = items.map((it) => {
+      const bStat = btBoosters[it.key] || {};
+      const ps = bStat.short_ps_30d || {};
+      const cd = bStat.call_diag_60_30 || {};
+      const psStr = (ps.win_pct != null && ps.pf != null) ? `PS ${ps.win_pct.toFixed(0)}%/${ps.pf.toFixed(1)}` : '';
+      const cdStr = (cd.win_pct != null && cd.pf != null) ? `CD ${cd.win_pct.toFixed(0)}%/${cd.pf.toFixed(1)}` : '';
+      const isOn = Boolean(it.active) && !blocked;
+      const boxCls = blocked && it.active
+        ? 'border-amber-700/70 bg-amber-950/25 text-amber-200'
+        : (isOn ? 'border-emerald-600/80 bg-emerald-950/35 text-emerald-200' : 'border-slate-800 bg-slate-900/60 text-slate-400');
+      const dotCls = blocked && it.active
+        ? 'text-amber-400'
+        : (isOn ? 'text-emerald-400' : 'text-slate-600');
+      const pctStr = (typeof it.pct === 'number') ? `${it.pct.toFixed(0)}%ile` : '--';
+      return `
+        <div class="rounded-lg border p-2 flex flex-col justify-between gap-1 ${boxCls}" title="${it.name}: ${it.target} (${psStr} · ${cdStr})">
+          <div class="flex items-center justify-between gap-1">
+            <span class="font-bold text-[10px] truncate">${it.name}</span>
+            <span class="text-[11px] font-bold ${dotCls}">${isOn ? '✓' : (blocked && it.active ? '!' : '·')}</span>
+          </div>
+          <div class="flex items-baseline justify-between gap-1">
+            <span class="text-[11px] font-bold text-white">${it.raw_label || '--'}</span>
+            <span class="text-[9px] text-slate-400">${pctStr}</span>
+          </div>
+          <div class="text-[9px] text-slate-400 border-t border-slate-800/70 pt-1 leading-tight">
+            <div>${psStr || it.target}</div>
+            ${cdStr ? `<div>${cdStr}</div>` : ''}
+          </div>
+        </div>`;
+    }).join('');
+  }
+}
+
+async function loadTacticalSignal() {
+  try {
+    const resp = await fetch('/api/tactical-signal');
+    if (resp.ok) {
+      tacticalSignalData = await resp.json();
+      renderTacticalSignalCard();
+    }
+  } catch (err) {
+    console.warn('[Tactical Signal] Load warning:', err);
+  }
+}
+
+function setupTacticalSignalControls() {
+  const btnEod = document.getElementById('btn-tactical-eod');
+  const btnLive = document.getElementById('btn-tactical-live');
+
+  if (btnEod) {
+    btnEod.addEventListener('click', () => {
+      tacticalViewMode = 'eod';
+      renderTacticalSignalCard();
+    });
+  }
+  if (btnLive) {
+    btnLive.addEventListener('click', () => {
+      if (!tacticalSignalData || !tacticalSignalData.live_preview) return;
+      tacticalViewMode = 'live';
+      renderTacticalSignalCard();
+    });
+  }
+
+  loadTacticalSignal();
+}
+
 // Start Dashboard on load
 window.addEventListener('DOMContentLoaded', () => {
   setupTimeframeButtons();
@@ -13234,6 +13415,7 @@ window.addEventListener('DOMContentLoaded', () => {
   setupSwingDivControls();
   setupVolPlaybookControls();
   setupOptTermStructureControls();
+  setupTacticalSignalControls();
   setupChartFullscreenButtons();
   initHistoricalControls();
   bootstrapData();

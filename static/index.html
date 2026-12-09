@@ -341,6 +341,34 @@
                 <div class="px-2 py-1.5 text-slate-500">Loading...</div>
               </div>
             </div>
+
+            <!-- EOD 7DTE 3-Pillar Causal Breakdown & Long-Side Confirmation Boosters -->
+            <div id="vp-tactical-section" class="mt-2.5 pt-2.5 border-t border-slate-800 space-y-2.5">
+              <div class="rounded-xl border border-slate-800 bg-slate-950/80 p-3">
+                <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="text-[10px] font-bold uppercase tracking-wider text-slate-300">3-Pillar Causal Breakdown</span>
+                    <span id="tactical-score-pill" class="px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900 text-[9px] font-mono font-semibold text-slate-300">--</span>
+                  </div>
+                  <div class="flex items-center gap-1.5">
+                    <div class="flex items-center space-x-0.5 bg-slate-900 p-0.5 rounded border border-slate-800 text-[9px] font-semibold">
+                      <button id="btn-tactical-eod" type="button" class="px-1.5 py-0.5 rounded bg-indigo-500/85 text-white cursor-pointer">EOD</button>
+                      <button id="btn-tactical-live" type="button" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-cyan-300 cursor-pointer">Live</button>
+                    </div>
+                    <span class="text-[9px] font-mono text-slate-500 hidden sm:inline">&minus; Bear &larr; 0 &rarr; + Bull</span>
+                  </div>
+                </div>
+                <div id="tactical-pillars" class="space-y-2.5"></div>
+              </div>
+
+              <div id="tactical-long-confirm-box" class="rounded-xl border border-slate-800 bg-slate-950/80 p-3">
+                <div class="flex items-center justify-between mb-2">
+                  <span class="text-[10px] font-bold uppercase tracking-wider text-slate-300">Long-Side Confirmation Boosters</span>
+                  <span id="tactical-long-confirm-badge" class="px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900 text-[10px] font-mono font-semibold text-slate-300">0/3 CONFIRMED</span>
+                </div>
+                <div id="tactical-long-confirm-grid" class="grid grid-cols-3 gap-1.5 font-mono text-[10px]"></div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1592,7 +1620,7 @@
   </div>
 
   <!-- DASHBOARD SCRIPT (v10.98 - Exclude 0D from SPX Term Structure chart & HUD while keeping 1D FIV anchor) -->
-  <script src="/static/dashboard.js?v=10.99"></script>
+  <script src="/static/dashboard.js?v=11.03"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

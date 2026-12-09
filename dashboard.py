@@ -107,6 +107,7 @@ from vol_playbook_engine import (
     update_equal_delta_rotation,
     evaluate_vol_playbook,
 )
+from tactical_signal_engine import compute_tactical_regime_signal
 from term_structure_engine import (
     DEFAULT_DIV_YIELD,
     DEFAULT_RF_RATE,
@@ -405,6 +406,8 @@ class DashboardState:
         self.opt_ts_lock: Optional[asyncio.Lock] = None
         self.opt_ts_skew_lock: Optional[asyncio.Lock] = None
         self.opt_ts_skew_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+        self.tactical_backtest_cache: Optional[Dict[str, Any]] = None
+        self.tactical_backtest_key: Optional[Any] = None
         try:
             _ts_hist = load_ts_history()
             if _ts_hist:
@@ -7068,6 +7071,74 @@ async def delete_macro_event(event_id: str):
         resp = _build_opt_ts_api_response(include_opex=True)
         resp["deleted_id"] = event_id
         return _sanitize_json_floats(resp)
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.get("/api/tactical-signal")
+async def get_tactical_signal():
+    """Evaluate Transparent EOD & Live 7DTE Tactical Regime Signal (1-5) with 3-pillar breakdown & walk-forward stats."""
+    try:
+        daily_df = state.df_daily
+        ohlc_df = state.df_daily_ohlc
+        if daily_df is None or daily_df.empty:
+            if os.path.exists(CACHE_PATH):
+                with open(CACHE_PATH, "rb") as f:
+                    c_data = pickle.load(f)
+                if isinstance(c_data, dict):
+                    daily_df = c_data.get("df_daily")
+                    ohlc_df = c_data.get("df_daily_ohlc")
+
+        if daily_df is None or daily_df.empty:
+            return {"status": "ok", "ready": False, "reason": "Historical daily dataset not loaded yet."}
+
+        last_key = (str(daily_df.index[-1])[:10], int(len(daily_df)))
+        cached_bt = state.tactical_backtest_cache if state.tactical_backtest_key == last_key else None
+
+        now_et = datetime.now(ET_TZ)
+        win_cur = classify_market_window(now_et)
+        live_override = None
+        if win_cur.get("is_rth_window"):
+            spx_curr, _ = get_current_price(state.spx_ticker, state.latest_spx_close)
+            vix_curr, _ = get_current_price(state.vix_ticker, state.latest_vix_close)
+            vix9d_curr, _ = get_current_price(state.vix9d_ticker, state.latest_vix9d_close)
+            vix3m_curr, _ = get_current_price(state.vix3m_ticker, state.latest_vix3m_close)
+            vvix_curr, _ = get_current_price(state.vvix_ticker, state.latest_vvix_close)
+            vxn_curr, _ = get_current_price(state.vxn_ticker, state.latest_vxn_close)
+            if all(v and v > 0 for v in (spx_curr, vix_curr, vix9d_curr, vix3m_curr, vvix_curr, vxn_curr)):
+                spx_hi = spx_curr
+                spx_lo = spx_curr
+                if state.df_ts_1d is not None and not state.df_ts_1d.empty and "spx" in state.df_ts_1d.columns:
+                    try:
+                        spx_hi = max(spx_hi, float(state.df_ts_1d["spx"].max()))
+                        spx_lo = min(spx_lo, float(state.df_ts_1d["spx"].min()))
+                    except Exception:
+                        pass
+                live_override = {
+                    "is_rth": True,
+                    "date": now_et.strftime("%Y-%m-%d"),
+                    "as_of_label": f"Live Preview ({now_et.strftime('%H:%M')} ET)",
+                    "spx": spx_curr,
+                    "spx_high": spx_hi,
+                    "spx_low": spx_lo,
+                    "vix": vix_curr,
+                    "vix9d": vix9d_curr,
+                    "vix3m": vix3m_curr,
+                    "vvix": vvix_curr,
+                    "vxn": vxn_curr,
+                }
+
+        res = compute_tactical_regime_signal(
+            daily_df,
+            df_daily_ohlc=ohlc_df,
+            live_override=live_override,
+            cached_backtest=cached_bt,
+        )
+        if res.get("ready") and isinstance(res.get("backtest"), dict) and res["backtest"].get("available"):
+            state.tactical_backtest_key = last_key
+            state.tactical_backtest_cache = res["backtest"]
+
+        return _sanitize_json_floats({"status": "ok", **res})
     except Exception as ex:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
 
