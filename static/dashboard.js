@@ -13176,6 +13176,28 @@ function setupOptTermStructureControls() {
   const btnSkewClear = document.getElementById('btn-optts-skew-clear');
   const skewCardsEl = document.getElementById('optts-skew-cards');
 
+  const btnCalc = document.getElementById('btn-optts-calc');
+  const btnSkewCalc = document.getElementById('btn-optts-skew-calc');
+  const openCalcWithContext = () => {
+    if (!window.OvervixSpreadCalc) return;
+    const hudSpot = parseFloat(document.getElementById('optts-hud-spot')?.textContent);
+    const liveSpot = (optTsData && optTsData.snapshot && typeof optTsData.snapshot.spot === 'number')
+      ? optTsData.snapshot.spot
+      : (Number.isFinite(hudSpot) ? hudSpot : 7200);
+    const slopeVal = parseFloat(document.getElementById('param-slope')?.textContent);
+    window.OvervixSpreadCalc.open({
+      optTsData,
+      selectedSlots: optTsSelectedSlots,
+      liveSpot,
+      spotVolBeta: Number.isFinite(slopeVal) ? slopeVal : undefined,
+    });
+  };
+  if (btnCalc) {
+    btnCalc.addEventListener('click', openCalcWithContext);
+  }
+  if (btnSkewCalc) {
+    btnSkewCalc.addEventListener('click', openCalcWithContext);
+  }
   if (btnSkewClear) {
     btnSkewClear.addEventListener('click', () => {
       clearOptTsSkewSelections();
@@ -13512,6 +13534,7 @@ window.addEventListener('DOMContentLoaded', () => {
   setupSwingDivControls();
   setupVolPlaybookControls();
   setupOptTermStructureControls();
+  if (window.OvervixSpreadCalc) window.OvervixSpreadCalc.init();
   setupTacticalSignalControls();
   setupChartFullscreenButtons();
   initHistoricalControls();

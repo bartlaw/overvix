@@ -1998,6 +1998,219 @@ async def fetch_expiry_25d_skew(
         return res_live
 
 
+async def fetch_custom_option_quotes(ib_client, legs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    On-demand IBKR live Mid/IV/Delta fetcher for 1 to 4 user-specified (exp, strike, right) legs.
+    Temporarily subscribes only the requested contracts under opt_ts_skew_lock and cancels them cleanly in finally.
+    """
+    if not legs or len(legs) > 4:
+        return {"status": "error", "http_status": 400, "detail": "Provide 1 to 4 option legs."}
+    if not ib_client or not ib_client.isConnected() or not state.spx_contract or not state.spx_contract.conId:
+        return {"status": "error", "http_status": 503, "detail": "IBKR is offline or SPX contract is not qualified."}
+
+    now_et = datetime.now(ET_TZ)
+    snap = state.opt_ts_snapshot if isinstance(state.opt_ts_snapshot, dict) else {}
+    snap_pts = snap.get("points") if isinstance(snap.get("points"), list) else []
+
+    parsed: List[Dict[str, Any]] = []
+    for idx_l, raw_l in enumerate(legs):
+        exp_c = str(raw_l.get("exp") or "").strip()[:8]
+        if len(exp_c) != 8 or not exp_c.isdigit():
+            return {"status": "error", "http_status": 400, "detail": f"Invalid expiration '{raw_l.get('exp')}'."}
+        try:
+            k_val = float(raw_l.get("strike") or 0.0)
+        except (TypeError, ValueError):
+            k_val = 0.0
+        if not math.isfinite(k_val) or k_val <= 0:
+            return {"status": "error", "http_status": 400, "detail": f"Invalid strike '{raw_l.get('strike')}'."}
+        r_c = str(raw_l.get("right") or "C").strip().upper()[:1]
+        if r_c not in ("C", "P"):
+            r_c = "C"
+        tc_c = str(raw_l.get("trading_class") or "SPXW").strip().upper()
+        if tc_c not in ("SPX", "SPXW"):
+            tc_c = "SPXW"
+        lid = str(raw_l.get("id") or f"leg_{idx_l}")
+
+        snap_match = next(
+            (p for p in snap_pts if str(p.get("exp") or "")[:8] == exp_c and str(p.get("trading_class") or "SPXW").upper() == tc_c),
+            None,
+        ) or next((p for p in snap_pts if str(p.get("exp") or "")[:8] == exp_c), None)
+
+        if snap_match and snap_match.get("t_cal") and float(snap_match["t_cal"]) > 0:
+            t_cal_l = float(snap_match["t_cal"])
+        else:
+            exp_dt_d = datetime.strptime(exp_c, "%Y%m%d").date()
+            close_t = dtime(9, 30) if tc_c == "SPX" else dtime(16, 0)
+            exp_dt_et = datetime.combine(exp_dt_d, close_t, tzinfo=ET_TZ)
+            t_cal_l = max((exp_dt_et - now_et).total_seconds(), 0.15 * 86400.0) / (365.0 * 86400.0)
+
+        parsed.append({
+            "id": lid,
+            "exp": exp_c,
+            "strike": k_val,
+            "right": r_c,
+            "trading_class": tc_c,
+            "t_cal": max(t_cal_l, 0.15 / 365.0),
+        })
+
+    if state.opt_ts_skew_lock is None:
+        state.opt_ts_skew_lock = asyncio.Lock()
+
+    async with state.opt_ts_skew_lock:
+        if not ib_client.isConnected():
+            return {"status": "error", "http_status": 503, "detail": "IBKR disconnected."}
+
+        protected_con_ids, protected_tickers_by_conid = _get_protected_option_subscriptions()
+        spot_ref, spot_src = _resolve_live_spx_ref_spot()
+
+        uniq_specs: Dict[Tuple[str, float, str, str], Any] = {}
+        init_reqs = []
+        for item in parsed:
+            uk = (item["exp"], item["strike"], item["right"], item["trading_class"])
+            if uk not in uniq_specs:
+                uniq_specs[uk] = None
+                init_reqs.append(Option('SPX', item["exp"], float(item["strike"]), item["right"], 'SMART', currency='USD', tradingClass=item["trading_class"]))
+
+        try:
+            q_res = await asyncio.wait_for(ib_client.qualifyContractsAsync(*init_reqs), timeout=6.0)
+        except Exception as qe:
+            print(f" [Custom Option Quotes] Qualify warning: {qe}")
+            q_res = []
+
+        for qc in (q_res or []):
+            if qc and getattr(qc, "conId", None):
+                qk = (
+                    str(getattr(qc, "lastTradeDateOrContractMonth", "") or "")[:8],
+                    float(getattr(qc, "strike", 0) or 0),
+                    str(getattr(qc, "right", "") or ""),
+                    str(getattr(qc, "tradingClass", "") or ""),
+                )
+                uniq_specs[qk] = qc
+
+        # 25-pt snap fallback for any exact strike miss (e.g. >14D non-Friday weeklies)
+        retry_reqs = []
+        fallback_map: Dict[Tuple[str, float, str, str], List[float]] = {}
+        seen_fb = set()
+        for item in parsed:
+            uk = (item["exp"], item["strike"], item["right"], item["trading_class"])
+            if uniq_specs.get(uk) is not None:
+                continue
+            snapped = float(round(item["strike"] / 25.0) * 25.0)
+            cands = [snapped, snapped - 25.0, snapped + 25.0]
+            fallback_map[uk] = cands
+            for cs in cands:
+                fk = (item["exp"], cs, item["right"], item["trading_class"])
+                if cs > 0 and fk not in seen_fb and uniq_specs.get(fk) is None:
+                    seen_fb.add(fk)
+                    retry_reqs.append(Option('SPX', item["exp"], cs, item["right"], 'SMART', currency='USD', tradingClass=item["trading_class"]))
+        if retry_reqs:
+            try:
+                fb_res = await asyncio.wait_for(ib_client.qualifyContractsAsync(*retry_reqs), timeout=6.0)
+            except Exception:
+                fb_res = []
+            for qc in (fb_res or []):
+                if qc and getattr(qc, "conId", None):
+                    qk = (
+                        str(getattr(qc, "lastTradeDateOrContractMonth", "") or "")[:8],
+                        float(getattr(qc, "strike", 0) or 0),
+                        str(getattr(qc, "right", "") or ""),
+                        str(getattr(qc, "tradingClass", "") or ""),
+                    )
+                    uniq_specs[qk] = qc
+
+        resolved_by_id: Dict[str, Tuple[Dict[str, Any], float, Any]] = {}
+        stream_by_conid: Dict[int, Tuple[Any, Any, bool]] = {}
+        try:
+            for item in parsed:
+                uk = (item["exp"], item["strike"], item["right"], item["trading_class"])
+                qc = uniq_specs.get(uk)
+                eff_k = item["strike"]
+                if qc is None:
+                    for cs in fallback_map.get(uk, []):
+                        fk = (item["exp"], cs, item["right"], item["trading_class"])
+                        if uniq_specs.get(fk) is not None:
+                            qc = uniq_specs[fk]
+                            eff_k = cs
+                            break
+                if qc is None:
+                    resolved_by_id[item["id"]] = (item, eff_k, None)
+                    continue
+
+                cid = int(getattr(qc, "conId"))
+                if cid in protected_tickers_by_conid:
+                    t_obj = protected_tickers_by_conid[cid]
+                    is_temp = False
+                elif cid in stream_by_conid:
+                    t_obj = stream_by_conid[cid][1]
+                    is_temp = stream_by_conid[cid][2]
+                else:
+                    t_obj = ib_client.reqMktData(qc, '', False, False)
+                    is_temp = cid not in protected_con_ids
+                    stream_by_conid[cid] = (qc, t_obj, is_temp)
+                resolved_by_id[item["id"]] = (item, eff_k, t_obj)
+
+            temp_tickers = [t_o for (_, t_o, is_t) in stream_by_conid.values() if is_t]
+            if temp_tickers:
+                for step_i in range(10):
+                    await asyncio.sleep(0.25)
+                    ready_cnt = 0
+                    for t_o in temp_tickers:
+                        mg = getattr(t_o, "modelGreeks", None)
+                        has_iv = bool(mg and getattr(mg, "impliedVol", None) and not math.isnan(mg.impliedVol) and mg.impliedVol > 0)
+                        b_px = getattr(t_o, "bid", None)
+                        a_px = getattr(t_o, "ask", None)
+                        mg_op = getattr(mg, "optPrice", None) if mg else None
+                        has_px = bool((b_px and a_px and not math.isnan(b_px) and not math.isnan(a_px) and b_px > 0) or (mg_op and not math.isnan(mg_op) and mg_op > 0))
+                        if has_iv and (has_px or step_i >= 4):
+                            ready_cnt += 1
+                    if ready_cnt == len(temp_tickers) and step_i >= 1:
+                        break
+
+            quotes_out: Dict[str, Dict[str, Any]] = {}
+            for lid, (item, eff_k, t_obj) in resolved_by_id.items():
+                if t_obj is None:
+                    quotes_out[lid] = {
+                        "exp": item["exp"],
+                        "requested_strike": item["strike"],
+                        "strike": eff_k,
+                        "right": item["right"],
+                        "trading_class": item["trading_class"],
+                        "error": f"No listed {item['trading_class']} contract near {int(round(item['strike']))}{item['right']}.",
+                    }
+                    continue
+                iv_v, bid_v, ask_v, mid_v, del_v, src_v = _extract_opt_quote_and_iv(
+                    t_obj, spot_ref, eff_k, item["t_cal"], fallback_iv_source="modelGreeks", right=item["right"]
+                )
+                quotes_out[lid] = {
+                    "exp": item["exp"],
+                    "requested_strike": item["strike"],
+                    "strike": eff_k,
+                    "right": item["right"],
+                    "trading_class": item["trading_class"],
+                    "iv": iv_v,
+                    "bid": bid_v,
+                    "ask": ask_v,
+                    "mid": mid_v,
+                    "delta": del_v,
+                    "iv_source": src_v,
+                }
+
+            return {
+                "status": "ok",
+                "spot_ref": round(float(spot_ref), 2) if spot_ref else None,
+                "spot_source": spot_src,
+                "as_of_et": now_et.strftime("%H:%M:%S ET"),
+                "quotes": quotes_out,
+            }
+        finally:
+            for cid, (qc, _, is_temp) in stream_by_conid.items():
+                if is_temp and cid not in protected_con_ids:
+                    try:
+                        ib_client.cancelMktData(qc)
+                    except Exception:
+                        pass
+
+
 async def resolve_and_subscribe_rr_contracts(ib_client):
     """
     Resolve and subscribe to SPX Constant-30D 25Δ Smile (2 bracketing expirations x 3 legs: Put, ATM, Call)
@@ -6990,6 +7203,18 @@ class MacroEventCreateRequest(BaseModel):
     category: str = "custom"
 
 
+class CustomLegQuoteSpec(BaseModel):
+    id: str = ""
+    exp: str
+    strike: float
+    right: str = "C"
+    trading_class: str = "SPXW"
+
+
+class CustomQuotesRequest(BaseModel):
+    legs: List[CustomLegQuoteSpec]
+
+
 def _build_opt_ts_api_response(include_opex: bool = True) -> Dict[str, Any]:
     """Build enriched /api/term-structure/options response with live-merged macro & custom events."""
     now_et = datetime.now(ET_TZ)
@@ -7083,6 +7308,21 @@ async def get_option_term_structure_skew(
         if res.get("status") != "ok":
             code = int(res.get("http_status") or 503)
             return JSONResponse(status_code=code, content={"status": "error", "detail": res.get("detail") or "Unable to fetch 25Δ skew."})
+        return _sanitize_json_floats(res)
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.post("/api/term-structure/options/quotes")
+async def post_option_term_structure_quotes(req: CustomQuotesRequest):
+    try:
+        res = await fetch_custom_option_quotes(
+            state.ib,
+            [leg.model_dump() for leg in (req.legs or [])],
+        )
+        if res.get("status") != "ok":
+            code = int(res.get("http_status") or 503)
+            return JSONResponse(status_code=code, content={"status": "error", "detail": res.get("detail") or "Unable to fetch custom quotes."})
         return _sanitize_json_floats(res)
     except Exception as ex:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
