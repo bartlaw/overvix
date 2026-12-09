@@ -1147,14 +1147,20 @@
     document.getElementById('sc-select-front-exp')?.addEventListener('change', onExpChange);
     document.getElementById('sc-select-back-exp')?.addEventListener('change', onExpChange);
 
-    document.getElementById('sc-btn-type-call')?.addEventListener('click', () => {
-      sc.mode = 'single'; sc.type = 'call'; sc.activePreset = '';
-      syncInputsFromState(); recalculateAll();
-    });
-    document.getElementById('sc-btn-type-put')?.addEventListener('click', () => {
-      sc.mode = 'single'; sc.type = 'put'; sc.activePreset = '';
-      syncInputsFromState(); recalculateAll();
-    });
+    const setSingleOptionType = (nextType) => {
+      if (sc.type !== nextType) {
+        sc.shortOverride = null;
+        sc.longOverride = null;
+        document.getElementById('sc-fetch-status')?.classList.add('hidden');
+      }
+      sc.mode = 'single';
+      sc.type = nextType;
+      sc.activePreset = '';
+      syncInputsFromState();
+      recalculateAll();
+    };
+    document.getElementById('sc-btn-type-call')?.addEventListener('click', () => setSingleOptionType('call'));
+    document.getElementById('sc-btn-type-put')?.addEventListener('click', () => setSingleOptionType('put'));
     document.getElementById('sc-btn-type-double')?.addEventListener('click', () => {
       sc.mode = 'double'; sc.activePreset = '';
       syncInputsFromState(); recalculateAll();
