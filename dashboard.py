@@ -92,6 +92,7 @@ from calendar_artifact_engine import (
     compute_vx30_metrics,
     evaluate_overvix_confirmation,
     compute_overnight_intraday_split,
+    us_nyse_holidays,
 )
 from swing_divergence_engine import (
     DEFAULT_SWING_MIN_DAYS,
@@ -107,7 +108,10 @@ from vol_playbook_engine import (
     update_equal_delta_rotation,
     evaluate_vol_playbook,
 )
-from tactical_signal_engine import compute_tactical_regime_signal
+from tactical_signal_engine import (
+    compute_tactical_regime_signal,
+    compute_tactical_playbook_signals,
+)
 from term_structure_engine import (
     DEFAULT_DIV_YIELD,
     DEFAULT_RF_RATE,
@@ -408,6 +412,9 @@ class DashboardState:
         self.opt_ts_skew_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
         self.tactical_backtest_cache: Optional[Dict[str, Any]] = None
         self.tactical_backtest_key: Optional[Any] = None
+        self.tactical_vp_cache: Optional[Dict[str, Any]] = None
+        self.tactical_vp_ts: float = 0.0
+        self.tactical_vp_key: Optional[Any] = None
         try:
             _ts_hist = load_ts_history()
             if _ts_hist:
@@ -5775,6 +5782,49 @@ def compute_live_payload() -> Dict[str, Any]:
         "calendar_effect_pts": ov_conf["calendar_effect_pts"],
         "calendar": cal_adj,
     }
+
+    tac_sig = None
+    try:
+        daily_ref = state.df_daily
+        ohlc_ref = state.df_daily_ohlc
+        if daily_ref is not None and not daily_ref.empty:
+            now_tac_ts = time.time()
+            tac_key = (str(daily_ref.index[-1])[:10], int(len(daily_ref)), bool(is_live_rth))
+            if (
+                state.tactical_vp_cache is not None
+                and state.tactical_vp_key == tac_key
+                and (now_tac_ts - state.tactical_vp_ts) < 30.0
+            ):
+                tac_sig = state.tactical_vp_cache
+            else:
+                tac_live_ovr = None
+                if is_live_rth and all(v and v > 0 for v in (spx_curr, vix_curr, vix9d_curr, vix3m_curr, vvix_curr, vxn_curr)):
+                    spx_hi_t, spx_lo_t = spx_curr, spx_curr
+                    if state.df_ts_1d is not None and not state.df_ts_1d.empty and "spx" in state.df_ts_1d.columns:
+                        try:
+                            spx_hi_t = max(spx_hi_t, float(state.df_ts_1d["spx"].max()))
+                            spx_lo_t = min(spx_lo_t, float(state.df_ts_1d["spx"].min()))
+                        except Exception:
+                            pass
+                    tac_live_ovr = {
+                        "is_rth": True,
+                        "date": today_et,
+                        "spx": spx_curr,
+                        "spx_high": spx_hi_t,
+                        "spx_low": spx_lo_t,
+                        "vix": vix_curr,
+                        "vix9d": vix9d_curr,
+                        "vix3m": vix3m_curr,
+                        "vvix": vvix_curr,
+                        "vxn": vxn_curr,
+                    }
+                tac_sig = compute_tactical_playbook_signals(daily_ref, df_daily_ohlc=ohlc_ref, live_override=tac_live_ovr)
+                state.tactical_vp_cache = tac_sig
+                state.tactical_vp_key = tac_key
+                state.tactical_vp_ts = now_tac_ts
+    except Exception:
+        tac_sig = state.tactical_vp_cache
+
     spx_vp_snapshot = {
         "session_date": state.active_session_date or today_et,
         "is_historical": False,
@@ -5796,6 +5846,7 @@ def compute_live_payload() -> Dict[str, Any]:
         "risk_reversal": spx_rr_payload,
         "rr_4m": spx_4m_rr_payload,
         "vix_futures": vix_futures_payload,
+        "tactical": tac_sig,
     }
     spx_vol_playbook = evaluate_vol_playbook(spx_vp_snapshot, rotation_metrics=eq_rot)
 
@@ -6972,12 +7023,24 @@ def _build_opt_ts_api_response(include_opex: bool = True) -> Dict[str, Any]:
     cur_sess = (snap.get("session_date") if isinstance(snap, dict) else None) or state.active_session_date or now_et.strftime("%Y-%m-%d")
     prev_close = get_prev_close_snapshot(cur_sess)
 
+    nyse_holidays_in_range: List[str] = []
+    try:
+        h_set = set()
+        for yr_h in range(start_d.year, end_d.year + 1):
+            h_set.update(us_nyse_holidays(yr_h))
+        nyse_holidays_in_range = sorted(
+            hd.isoformat() for hd in h_set if hd.weekday() < 5 and start_d <= hd <= end_d
+        )
+    except Exception:
+        nyse_holidays_in_range = []
+
     return _sanitize_json_floats({
         "status": "ok",
         "snapshot": enriched_snap,
         "prev_close": prev_close,
         "events": events_list,
         "custom_events": load_custom_events(),
+        "holidays": nyse_holidays_in_range,
         "is_refreshing": state.opt_ts_is_refreshing,
         "opt_ts_version": state.opt_ts_version,
         "last_error": state.opt_ts_last_error,

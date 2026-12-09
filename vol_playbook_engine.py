@@ -381,6 +381,22 @@ def evaluate_vol_playbook(
     fut_inv_count = int(fut.get("inv_count") or 0)
     fut_avail = (fut_m1_m2_pct is not None) or bool(fut_regime)
 
+    tac = snap.get("tactical") or {}
+    tac_avail = bool(tac.get("available"))
+    tac_score = int(tac["score"]) if tac_avail and tac.get("score") is not None else None
+    tac_p_term = _sf(tac.get("p_term"))
+    tac_p_ext = _sf(tac.get("p_ext"))
+    tac_p_tail = _sf(tac.get("p_tail"))
+    tac_vix_chg = _sf(tac.get("vix_chg_pts"))
+    tac_lc = tac.get("long_confirmations") or {}
+    tac_lc_cnt = int(tac_lc.get("active_count") or 0)
+    tac_skew_on = bool(tac_lc.get("skew63_active"))
+    tac_vrp_on = bool(tac_lc.get("vrp_active"))
+    tac_cir_on = bool(tac_lc.get("cir_low_active"))
+    tac_lc_tags = [
+        lbl for lbl, on in (("Skew63", tac_skew_on), ("VRP", tac_vrp_on), ("CIR", tac_cir_on)) if on
+    ]
+
     fwd = compute_forward_vol_metrics(vix9d, vix, vix3m)
     fwd_9_30 = fwd["fwd_9_30"]
     fwd_9_30_disc = fwd["fwd_9_30_discount"]
@@ -466,13 +482,21 @@ def evaluate_vol_playbook(
         vvix_div_type in ("VOL_EXHAUSTION", "BEARISH_LAG")
         or (vvix_pt is not None and vvix_pt < 0 and (vix_pt or 0.0) > 0.3)
     )
-    vvix_or_sd = bool(vvix_exhaust or bull_sd_active)
-    vvix_or_sd_val = "Bull Swing Div" if bull_sd_active else ("VVIX Exhaustion" if vvix_exhaust else _fmt(vvix_pt, signed=True))
+    tac_tail_exhaust = bool(tac_avail and (tac_score == 5 or (tac_p_tail is not None and tac_p_tail >= 0.50)))
+    vvix_or_sd = bool(vvix_exhaust or bull_sd_active or tac_tail_exhaust)
+    if bull_sd_active:
+        vvix_or_sd_val = "Bull Swing Div"
+    elif vvix_exhaust:
+        vvix_or_sd_val = "VVIX Exhaustion"
+    elif tac_tail_exhaust and tac_p_tail is not None:
+        vvix_or_sd_val = f"TailVol {tac_p_tail:+.2f}σ"
+    else:
+        vvix_or_sd_val = _fmt(vvix_pt, signed=True)
     crit2 = [
         ("Curve Inverted (VX1/VX2 or VIX/3M)", 35.0, curve_inv_cond, curve_inv_val, fut_avail or (ratio_30d_90d is not None)),
         ("VIX Rich vs Fair VIX (>= +1.0 pts)", 25.0, bool(fv_gap is not None and fv_gap >= 1.0), _fmt(fv_gap, 2, " pts", signed=True), fv_gap is not None),
         ("Overvix Residual Stretched (>= +1.5)", 20.0, bool(ov_clean is not None and ov_clean >= 1.5), _fmt(ov_clean, 2, " pts", signed=True), ov_clean is not None),
-        ("Exhaustion: VVIX Lag or Bull Swing Div", 20.0, vvix_or_sd, vvix_or_sd_val, True),
+        ("Exhaustion: VVIX Lag / Tail-Vol / Bull Div", 20.0, vvix_or_sd, vvix_or_sd_val, True),
     ]
     s2_score, s2_conf, s2_conds = _score_weighted(crit2)
     vetoes2: List[Dict[str, Any]] = []
@@ -485,6 +509,10 @@ def evaluate_vol_playbook(
         s2_warnings.append("Full Backwardation active: wait for VVIX/Overvix peak before fading front futures.")
     else:
         s2_warnings.append("Scale conservatively if macro selloff lacks follow-through exhaustion.")
+    if tac_avail and tac_p_tail is not None and tac_p_tail <= -0.50:
+        s2_warnings.append(
+            f"Quiet Tail-Vol Bid active (Tail-Vol {tac_p_tail:+.2f}σ): VVIX outpacing VIX — wait for tail hedging to stall before shorting VX1."
+        )
     setups.append({
         "id": "VX_CURVE_SNAPBACK",
         "title": "VIX Curve Snap-Back",
@@ -528,14 +556,33 @@ def evaluate_vol_playbook(
         or (rr_put_share is not None and rr_put_share >= 0.60)
         or (rr_net_credit is not None and rr_net_credit > 0)
     )
+    long_tac_met = bool(
+        tac_avail
+        and (tac_score == 5 or tac_lc_cnt >= 1 or (tac_p_tail is not None and tac_p_tail >= 0.50))
+    )
+    if tac_avail:
+        tags_str = f" [{', '.join(tac_lc_tags)}]" if tac_lc_tags else ""
+        tail_str = f" · Tail {tac_p_tail:+.2f}σ" if tac_p_tail is not None else ""
+        long_tac_val = f"Score {tac_score} · {tac_lc_cnt}/3{tags_str}{tail_str}"
+    else:
+        long_tac_val = "--"
     crit3 = [
-        ("Stressed Tape (VIX >= 18 or DD >= 3%)", 25.0, stressed_tape, stress_val, vix is not None or dd_pct is not None),
-        ("Exhaustion (Bull Div / Overvix / 9D Peak)", 35.0, exh_trig, exh_val, True),
-        ("Steep 25D Skew (Norm RR >= 0.25)", 20.0, steep_skew, _fmt(rr_norm, 2, "x"), smile_avail),
-        ("Crushed Upside Call Wing / Put-Led Bid", 20.0, call_crushed, f"CallWing {_fmt(rr_call_wing_norm, 2)} / PutShare {_fmt(rr_put_share, 2)}", smile_avail),
+        ("Stressed Tape (VIX >= 18 or DD >= 3%)", 20.0, stressed_tape, stress_val, vix is not None or dd_pct is not None),
+        ("Exhaustion (Bull Div / Overvix / 9D Peak)", 30.0, exh_trig, exh_val, True),
+        ("Steep 25D Skew (Norm RR >= 0.25)", 18.0, steep_skew, _fmt(rr_norm, 2, "x"), smile_avail),
+        ("Crushed Upside Call Wing / Put-Led Bid", 17.0, call_crushed, f"CallWing {_fmt(rr_call_wing_norm, 2)} / PutShare {_fmt(rr_put_share, 2)}", smile_avail),
+        ("Long Tactical Confirm (Score 5 / Skew63 / VRP / CIR)", 15.0, long_tac_met, long_tac_val, tac_avail),
     ]
     s3_score, s3_conf, s3_conds = _score_weighted(crit3)
-    s3_status = _resolve_status(s3_score, False)
+    vetoes3: List[Dict[str, Any]] = []
+    if tac_avail and tac_score == 1:
+        vetoes3.append({
+            "label": "Tactical Bearish Score 1",
+            "triggered": True,
+            "reason": "3-pillar regime at Score 1 (complacent highs + quiet tail-vol bid); historically negative expectancy for bullish spreads (30D PS PF 0.88 / CD PF 0.44).",
+        })
+    s3_vetoed = any(v["triggered"] for v in vetoes3)
+    s3_status = _resolve_status(s3_score, s3_vetoed)
     s3_warnings = [
         "Vol-crush risk on 1x2 Call Backspreads: net long Vega bleeds on spot-up/vol-down bounces and stalls in the expiry 'valley of death' — prefer Risk Reversal, Call Spread, or Broken-Wing Call Fly unless targeting a violent gap.",
         "Monetize or roll up into strength (spot-up/vol-down).",
@@ -544,6 +591,14 @@ def evaluate_vol_playbook(
         s3_warnings.append(
             f"Active vol-crush headwind ({stress_val}): short-Vega / Vega-neutral structures benefit from IV compression while 1x2 backspreads lose Vega."
         )
+    s3_structs = [
+        "Bull Risk Reversal / Put-Spread-Financed Call",
+        "OTM Call Spread (Vertical)",
+        "Broken-Wing Call Fly",
+        "5-14D 1x2 Call Ratio Backspread (violent gap only)",
+    ]
+    if tac_avail and tac_vrp_on:
+        s3_structs.insert(0, "7DTE Short 30Δ/15Δ Put Spread (VRP Vol-Crush)")
     if s3_score >= 45 and exh_trig:
         s3_summary = f"Fear exhaustion ({exh_val}) on stressed tape ({stress_val}) + put-skew asymmetry leaves OTM upside calls discounted for short-covering bounces."
     elif s3_score >= 45:
@@ -560,14 +615,9 @@ def evaluate_vol_playbook(
         "score": s3_score,
         "confidence": s3_conf,
         "conditions": s3_conds,
-        "vetoes": [],
+        "vetoes": vetoes3,
         "warnings": s3_warnings,
-        "structures": [
-            "Bull Risk Reversal / Put-Spread-Financed Call",
-            "OTM Call Spread (Vertical)",
-            "Broken-Wing Call Fly",
-            "5-14D 1x2 Call Ratio Backspread (violent gap only)",
-        ],
+        "structures": s3_structs,
         "summary": s3_summary,
     })
 
@@ -582,20 +632,53 @@ def evaluate_vol_playbook(
     coiled_or_bear = bool(cor1m_coiled or bear_sd_active)
     quiet_vvix = bool((vvix is not None and vvix <= 90.0) or (vvix_pt is not None and vvix_pt >= 1.5 and abs(vix_pt or 0.0) <= 0.4))
     cheap_wings = bool(rr_bf_norm is not None and rr_bf_norm <= 0.04)
+    bear_tac_met = bool(
+        tac_avail
+        and (
+            tac_score == 1
+            or (
+                (tac_p_ext is not None and tac_p_ext <= -0.75)
+                and (tac_p_tail is not None and tac_p_tail <= -0.50)
+            )
+        )
+    )
+    bear_tac_val = (
+        f"Score {tac_score} · Ext {_fmt(tac_p_ext, signed=True)}σ / Tail {_fmt(tac_p_tail, signed=True)}σ"
+        if tac_avail
+        else "--"
+    )
     crit4 = [
         ("Steep Contango (9D/30D<=0.88 & 30/90<=0.86)", 30.0, steep_contango, f"{_fmt(ratio_9d_30d, 3)} / {_fmt(ratio_30d_90d, 3)}", ratio_9d_30d is not None and ratio_30d_90d is not None),
         ("Cheap Vol vs Fair VIX or HAR-RV", 25.0, cheap_vol, f"Gap {_fmt(fv_gap, 2, ' pts', signed=True)} / HAR {_fmt(fv_har)}", fv_gap is not None or fv_har is not None),
         ("Coiled COR1M or Bearish Swing Div", 25.0, coiled_or_bear, f"COR1M {_fmt(cor1m_val, 1)}{' (Coiled)' if cor1m_coiled else ''}{' + BearDiv' if bear_sd_active else ''}", cor1m_val is not None or bear_sd_active),
         ("Low VVIX (<=90) or Quiet VVIX Bid", 20.0, quiet_vvix, f"VVIX {_fmt(vvix, 1)} ({_fmt(vvix_pt, 1, '', signed=True)})", vvix is not None),
         ("Low Tail Curvature (25D Butterfly <=0.04)", 15.0, cheap_wings, _fmt(rr_bf_norm, 3), rr_bf_norm is not None),
+        ("Tactical Bearish Regime (Score 1 / Stretched + Tail Bid)", 25.0, bear_tac_met, bear_tac_val, tac_avail),
     ]
     s4_score, s4_conf, s4_conds = _score_weighted(crit4)
     vetoes4: List[Dict[str, Any]] = []
     if (ratio_30d_90d is not None and ratio_30d_90d >= 1.00) or (vix is not None and vix >= 22.0):
         vetoes4.append({"label": "Stress Already Priced", "triggered": True, "reason": "Curve already stressed (VIX >= 22 or 30/90 >= 1.00); window for cheap pre-shock entry passed."})
+    if tac_avail and tac_score == 5:
+        vetoes4.append({
+            "label": "Tactical Exhaustion Score 5",
+            "triggered": True,
+            "reason": "3-pillar regime at Score 5 (oversold / VVIX-lagging panic); historically strong 5D rebound (+0.76% avg) — avoid initiating fresh bearish spreads.",
+        })
     s4_vetoed = any(v["triggered"] for v in vetoes4)
     s4_status = _resolve_status(s4_score, s4_vetoed)
     s4_warnings = ["Watch slow-grind 'dead zone' on 1x2 put backspreads if SPX drifts down -3% without vol expansion."]
+    s4_structs = [
+        "Short Calendar (Long 7-14D gamma / Short 30-60D vega)",
+        "Put Diagonal (30-60D OTM / Short 5-10D)",
+        "21-45D 1x2 Put Ratio Backspread",
+    ]
+    if tac_avail and (tac_score == 1 or (tac_p_ext is not None and tac_p_ext <= -0.50)):
+        s4_structs = [
+            "7DTE Short 30Δ/15Δ Call Spread (Score 1 Bear)",
+            "Long 21D 60Δ / Short 7D 30Δ Put Diagonal",
+            *s4_structs,
+        ]
     setups.append({
         "id": "COILED_DOWNSIDE_VEGA",
         "title": "Coiled Pre-Shock Convexity",
@@ -608,7 +691,7 @@ def evaluate_vol_playbook(
         "conditions": s4_conds,
         "vetoes": vetoes4,
         "warnings": s4_warnings,
-        "structures": ["Short Calendar (Long 7-14D gamma / Short 30-60D vega)", "Put Diagonal (30-60D OTM / Short 5-10D)", "21-45D 1x2 Put Ratio Backspread"],
+        "structures": s4_structs,
         "summary": (
             f"Complacent steep curve + cheap vol ({_fmt(fv_gap, 2, ' pts', signed=True)}) favors carry-neutral downside convexity."
             if s4_score >= 45
@@ -793,6 +876,10 @@ def evaluate_vol_playbook(
             tensions.append("Downside Vega still accelerating — wait for Overvix/VVIX stall before fading VX1.")
     if cv.get("score", 0) >= 50 and ug.get("score", 0) >= 50:
         tensions.append("Mixed regime: Pre-shock downside convexity overlaps stressed upside gamma — check curve & drawdown first.")
+    if tac_avail and tac_score == 1 and (ug.get("score", 0) >= 45 or vx.get("score", 0) >= 45):
+        tensions.append("Tactical Score 1 (Bearish / Capped): avoid Short Put Spreads & Call Diagonals; favors 7DTE Short Call Spreads / Put Diagonals.")
+    if tac_avail and tac_score == 5 and (tac_vix_chg or 0.0) > 0 and (cv.get("score", 0) >= 45 or (dv.get("sub_phase") == "ACCELERATING" and dv.get("score", 0) >= 45)):
+        tensions.append("Tactical Score 5 Panic Exhaustion (VIX↑ / VVIX Lag): historically sharp 5D rebound (+1.30% avg) — watch for short-covering squeeze.")
 
     active_count = sum(1 for s in setups if s["status"] == "ACTIVE")
     forming_count = sum(1 for s in setups if s["status"] == "FORMING")
@@ -803,6 +890,7 @@ def evaluate_vol_playbook(
         "asset_pair": "SPX",
         "session_date": session_date,
         "is_historical": is_historical,
+        "tactical_summary": tac if tac_avail else None,
         "forward_vol": fwd,
         "rotation": rot,
         "active_count": active_count,

@@ -28,6 +28,7 @@ let currentSdConfig = { min_days: 5, max_days: 30, min_vix_pts: 0.40, max_spot_d
 
 // SPX Options Term Structure & Forward IV (FIV) Chart State
 let optTsData = null;
+let optTsShow0Dte = false;
 let optTsShowPrev = false;
 let optTsShowBase = true;
 let optTsShowCallouts = true;
@@ -12049,6 +12050,61 @@ function _addIsoDays(isoDateStr, days) {
   return d.toISOString().slice(0, 10);
 }
 
+function _computeUsNyseHolidaysForRange(startIso, endIso) {
+  const sYr = Number(String(startIso || '').slice(0, 4)) || new Date().getUTCFullYear();
+  const eYr = Number(String(endIso || '').slice(0, 4)) || (sYr + 1);
+  const out = new Set();
+  const fmt = (d) => d.toISOString().slice(0, 10);
+  const obs = (yr, mo, dy) => {
+    const d = new Date(Date.UTC(yr, mo - 1, dy));
+    if (d.getUTCDay() === 6) return new Date(Date.UTC(yr, mo - 1, dy - 1));
+    if (d.getUTCDay() === 0) return new Date(Date.UTC(yr, mo - 1, dy + 1));
+    return d;
+  };
+  const nth = (yr, mo, wd, n) => {
+    const first = new Date(Date.UTC(yr, mo - 1, 1));
+    const offset = (wd - first.getUTCDay() + 7) % 7;
+    return new Date(Date.UTC(yr, mo - 1, 1 + offset + 7 * (n - 1)));
+  };
+  const lastWd = (yr, mo, wd) => {
+    const last = new Date(Date.UTC(yr, mo, 0));
+    const offset = (last.getUTCDay() - wd + 7) % 7;
+    return new Date(Date.UTC(yr, mo, 0 - offset));
+  };
+  const goodFri = (yr) => {
+    const a = yr % 19, b = Math.floor(yr / 100), c = yr % 100;
+    const d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+    const g = Math.floor((b - f + 1) / 3);
+    const h = (19 * a + b - d - g + 15) % 30;
+    const i = Math.floor(c / 4), k = c % 4;
+    const l = (32 + 2 * e + 2 * i - h - k) % 7;
+    const m = Math.floor((a + 11 * h + 22 * l) / 451);
+    const mo = Math.floor((h + l - 7 * m + 114) / 31);
+    const dy = ((h + l - 7 * m + 114) % 31) + 1;
+    return new Date(Date.UTC(yr, mo - 1, dy - 2));
+  };
+  for (let yr = sYr - 1; yr <= eYr + 1; yr += 1) {
+    [
+      obs(yr, 1, 1),          // New Year's Day
+      nth(yr, 1, 1, 3),       // MLK Jr. Day (3rd Mon Jan)
+      nth(yr, 2, 1, 3),       // Presidents' Day (3rd Mon Feb)
+      goodFri(yr),            // Good Friday
+      lastWd(yr, 5, 1),       // Memorial Day (last Mon May)
+      obs(yr, 6, 19),         // Juneteenth
+      obs(yr, 7, 4),          // Independence Day
+      nth(yr, 9, 1, 1),       // Labor Day (1st Mon Sep)
+      nth(yr, 11, 4, 4),      // Thanksgiving (4th Thu Nov)
+      obs(yr, 12, 25),        // Christmas
+    ].forEach((dt) => {
+      if (dt.getUTCDay() >= 1 && dt.getUTCDay() <= 5) {
+        const s = fmt(dt);
+        if ((!startIso || s >= startIso) && (!endIso || s <= endIso)) out.add(s);
+      }
+    });
+  }
+  return Array.from(out).sort();
+}
+
 function renderCustomMacroEventsList(customEvents) {
   const listEl = document.getElementById('optts-custom-events-list');
   if (!listEl) return;
@@ -12132,10 +12188,18 @@ function updateOptTermStructureHUD() {
   }
 
   const sum = snap.summary || {};
-  const frontVal = sum.front_iv;
+  const zeroPt = optTsShow0Dte
+    ? snap.points.find((p) => p && Number(p.dte_days) === 0)
+    : null;
+  const frontVal = zeroPt
+    ? ((typeof zeroPt.atm_iv_var === 'number') ? zeroPt.atm_iv_var : zeroPt.atm_iv)
+    : sum.front_iv;
   const d30Val = sum.iv_30d;
   const d90Val = sum.iv_90d;
-  const slopeVal = sum.slope_front_90d;
+  const slopeVal = (zeroPt && typeof d90Val === 'number' && typeof frontVal === 'number')
+    ? (d90Val - frontVal)
+    : sum.slope_front_90d;
+  const expCountVal = zeroPt ? snap.points.length : ((sum.expiry_count != null) ? sum.expiry_count : snap.points.length);
 
   if (asofEl) {
     asofEl.textContent = snap.as_of_label || snap.as_of_et || snap.session_date || 'Live Snapshot';
@@ -12152,7 +12216,7 @@ function updateOptTermStructureHUD() {
       spotEl.title = '';
     }
   }
-  if (countEl) countEl.textContent = (sum.expiry_count != null) ? `${sum.expiry_count}` : `${snap.points.length}`;
+  if (countEl) countEl.textContent = `${expCountVal}`;
   if (frontEl) frontEl.textContent = (typeof frontVal === 'number') ? `${frontVal.toFixed(2)}%` : '--.--%';
   if (d30El) d30El.textContent = (typeof d30Val === 'number') ? `${d30Val.toFixed(2)}%` : '--.--%';
   if (d90El) d90El.textContent = (typeof d90Val === 'number') ? `${d90Val.toFixed(2)}%` : '--.--%';
@@ -12214,7 +12278,7 @@ function renderOptTermStructureChart() {
     return;
   }
 
-  const nonZeroPts = snap.points.filter((p) => p && Number(p.dte_days) >= 1);
+  const nonZeroPts = optTsShow0Dte ? snap.points : snap.points.filter((p) => p && Number(p.dte_days) >= 1);
   const points = nonZeroPts.length ? nonZeroPts : snap.points;
   const atmKey = 'atm_iv_var';
   const fivKey = 'fiv_var';
@@ -12224,7 +12288,7 @@ function renderOptTermStructureChart() {
   // Map previous close points by iso_date for delta comparison + optional dashed overlay
   const prevByDate = new Map();
   const prevRawPts = (prevSnap && Array.isArray(prevSnap.points)) ? prevSnap.points : [];
-  const prevNonZeroPts = prevRawPts.filter((p) => p && Number(p.dte_days) >= 1);
+  const prevNonZeroPts = optTsShow0Dte ? prevRawPts : prevRawPts.filter((p) => p && Number(p.dte_days) >= 1);
   const prevPlotPts = prevNonZeroPts.length ? prevNonZeroPts : prevRawPts;
   prevPlotPts.forEach((p) => {
     if (p && p.iso_date) prevByDate.set(p.iso_date, p);
@@ -12502,9 +12566,20 @@ function renderOptTermStructureChart() {
   const yMax = maxIv + ivSpan * 0.24;
 
   // Default 90-day initial visible X window matching SpotGamma while preserving user's rangeslider zoom across clicks/toggles
+  const holidayVals = (Array.isArray(optTsData && optTsData.holidays) && optTsData.holidays.length)
+    ? optTsData.holidays
+    : _computeUsNyseHolidaysForRange(_addIsoDays(firstExp, -5), _addIsoDays(lastExp, 5));
+  const holidaySet = new Set(holidayVals);
+  let prevTradingDay = _addIsoDays(firstExp, -1);
+  for (let s = 0; s < 6; s += 1) {
+    const parts = prevTradingDay.split('-').map(Number);
+    const wd = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+    if (wd >= 1 && wd <= 5 && !holidaySet.has(prevTradingDay)) break;
+    prevTradingDay = _addIsoDays(prevTradingDay, -1);
+  }
   const defaultEndIso = _addIsoDays(firstExp, 90);
   const defaultXEnd = (defaultEndIso < lastExp) ? defaultEndIso : _addIsoDays(lastExp, 2);
-  const defaultXStart = _addIsoDays(firstExp, -1);
+  const defaultXStart = prevTradingDay;
   const existingXAxis = (chartEl._fullLayout && chartEl._fullLayout.xaxis) ? chartEl._fullLayout.xaxis : null;
   const hasExistingDateRange = Boolean(
     existingXAxis &&
@@ -12512,7 +12587,15 @@ function renderOptTermStructureChart() {
     Array.isArray(existingXAxis.range) &&
     existingXAxis.range.length === 2
   );
-  const xRangeStart = hasExistingDateRange ? existingXAxis.range[0] : defaultXStart;
+  const existingStartIso = hasExistingDateRange ? String(existingXAxis.range[0]).slice(0, 10) : null;
+  let xRangeStart = hasExistingDateRange ? existingXAxis.range[0] : defaultXStart;
+  if (hasExistingDateRange && existingStartIso) {
+    if (optTsShow0Dte && existingStartIso <= _addIsoDays(firstExp, 2) && defaultXStart < existingStartIso) {
+      xRangeStart = defaultXStart;
+    } else if (!optTsShow0Dte && existingStartIso < defaultXStart) {
+      xRangeStart = defaultXStart;
+    }
+  }
   const xRangeEnd = hasExistingDateRange ? existingXAxis.range[1] : defaultXEnd;
 
   // Highlight up to 2 selected expirations on the chart (Slot A = Cyan, Slot B = Amber)
@@ -12595,6 +12678,10 @@ function renderOptTermStructureChart() {
       type: 'date',
       title: { text: 'Expiration Date', font: { color: '#94a3b8', size: 11 }, standoff: 6 },
       range: [xRangeStart, xRangeEnd],
+      rangebreaks: [
+        { bounds: ['sat', 'mon'] },
+        ...(holidayVals.length ? [{ values: holidayVals }] : []),
+      ],
       tickformat: '%Y-%m-%d',
       tickfont: { color: '#94a3b8', size: 10 },
       gridcolor: 'rgba(148, 163, 184, 0.08)',
@@ -13075,6 +13162,7 @@ async function loadOptTermStructure(forceRefresh = false, pollCount = 0) {
 }
 
 function setupOptTermStructureControls() {
+  const btn0Dte = document.getElementById('btn-optts-0dte');
   const btnPrev = document.getElementById('btn-optts-prev');
   const btnBase = document.getElementById('btn-optts-base');
   const btnCallouts = document.getElementById('btn-optts-callouts');
@@ -13114,12 +13202,21 @@ function setupOptTermStructureControls() {
       if (!el) return;
       el.className = `px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap ${active ? activeClasses : inactiveClasses}`;
     };
+    setActive(btn0Dte, optTsShow0Dte, 'bg-teal-500/85 text-black shadow-sm', 'text-slate-400 hover:text-teal-300');
     setActive(btnPrev, optTsShowPrev, 'bg-cyan-500/80 text-black shadow-sm', 'text-slate-400 hover:text-cyan-300');
     setActive(btnBase, optTsShowBase, 'bg-violet-500/85 text-white shadow-sm', 'text-slate-400 hover:text-violet-300');
     setActive(btnCallouts, optTsShowCallouts, 'bg-amber-500/90 text-black shadow-sm', 'text-slate-400 hover:text-amber-300');
     setActive(btnOpex, optTsShowOpex, 'bg-sky-500/90 text-black shadow-sm', 'text-slate-400 hover:text-sky-300');
   };
 
+  if (btn0Dte) {
+    btn0Dte.addEventListener('click', () => {
+      optTsShow0Dte = !optTsShow0Dte;
+      syncOptTsButtons();
+      updateOptTermStructureHUD();
+      renderOptTermStructureChart();
+    });
+  }
   if (btnPrev) {
     btnPrev.addEventListener('click', () => {
       optTsShowPrev = !optTsShowPrev;

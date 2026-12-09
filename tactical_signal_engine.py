@@ -751,3 +751,120 @@ def compute_tactical_regime_signal(
         "last_daily_date": df.index[last_idx].strftime("%Y-%m-%d"),
         "history_rows": len(df),
     }
+
+
+def _last_row_expanding_pct(s: pd.Series) -> Optional[float]:
+    if s is None or len(s) < 127:
+        return None
+    val = _sf(s.iloc[-1])
+    if val is None:
+        return None
+    hist = s.iloc[63:-1].dropna()
+    if len(hist) < 60:
+        return None
+    return float((hist <= val).mean())
+
+
+def compute_tactical_playbook_signals(
+    df_daily: pd.DataFrame,
+    df_daily_ohlc: Optional[pd.DataFrame] = None,
+    live_override: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Fast (<3ms) Vol Playbook integration helper: evaluates the 3-pillar score & long boosters
+    for the active session (Live RTH when available, otherwise Official EOD) without backtest/ladder overhead.
+    """
+    df = _prepare_daily_frame(df_daily, df_daily_ohlc)
+    if df.empty or len(df) < 130:
+        return None
+
+    mode = "EOD"
+    target_df = df
+    if isinstance(live_override, dict) and live_override.get("is_rth"):
+        try:
+            lv_vals = {c: _sf(live_override.get(c)) for c in REQUIRED_COLS}
+            if all(v is not None and v > 0 for v in lv_vals.values()):
+                lv_date = pd.to_datetime(str(live_override.get("date") or "")[:10])
+                df_lv = df.copy()
+                lv_high = _sf(live_override.get("spx_high")) or lv_vals["spx"]
+                lv_low = _sf(live_override.get("spx_low")) or lv_vals["spx"]
+                if lv_date in df_lv.index:
+                    for c, v in lv_vals.items():
+                        df_lv.loc[lv_date, c] = v
+                    df_lv.loc[lv_date, "spx_high"] = max(float(df_lv.loc[lv_date, "spx_high"]), float(lv_high))
+                    df_lv.loc[lv_date, "spx_low"] = min(float(df_lv.loc[lv_date, "spx_low"]), float(lv_low))
+                else:
+                    new_row = pd.DataFrame(
+                        [{
+                            **lv_vals,
+                            "spx_high": max(float(lv_vals["spx"]), float(lv_high)),
+                            "spx_low": min(float(lv_vals["spx"]), float(lv_low)),
+                        }],
+                        index=[lv_date],
+                    )
+                    df_lv = pd.concat([df_lv, new_row]).sort_index()
+                target_df = df_lv
+                mode = "LIVE"
+        except Exception:
+            target_df = df
+            mode = "EOD"
+
+    fac = _compute_factor_series(target_df)
+    pct_comp = _last_row_expanding_pct(fac["comp"])
+    comp_val = _sf(fac["comp"].iloc[-1])
+    if pct_comp is None or comp_val is None:
+        return None
+
+    sc = _pct_to_score(pct_comp)
+    vix_cur = float(target_df["vix"].iloc[-1])
+    vix_prev = float(target_df["vix"].iloc[-2]) if len(target_df) > 1 else vix_cur
+    vix_chg = vix_cur - vix_prev
+
+    r9_tail = fac["r_9_30"].iloc[max(0, len(target_df) - 3):]
+    kink_fade = float(r9_tail.max() - fac["r_9_30"].iloc[-1]) if not r9_tail.empty else 0.0
+    timing_tag = None
+    if sc == 5:
+        if vix_chg > 0:
+            timing_tag = "PANIC EXHAUSTION (VIX↑ / VVIX Lag)"
+        elif kink_fade > 0.005:
+            timing_tag = "9D KINK FADE (Vol Crush Setup)"
+        else:
+            timing_tag = "VOL FADING (Late Bounce)"
+    elif sc == 1:
+        timing_tag = "COMPLACENT EXTENSION"
+
+    sk_p = _last_row_expanding_pct(fac["z_skew63"])
+    vrp_p = _last_row_expanding_pct(fac["z_vrp"])
+    cir_p = _last_row_expanding_pct(fac["z_cir_low"])
+    cir_raw = _sf(fac["cir"].iloc[-1])
+
+    sk_on = bool(sk_p is not None and sk_p >= 0.85)
+    vrp_on = bool(vrp_p is not None and vrp_p >= 0.85)
+    cir_on = bool((cir_p is not None and cir_p >= 0.85) or (cir_raw is not None and cir_raw <= 0.15))
+    active_cnt = int(sk_on) + int(vrp_on) + int(cir_on)
+    blocked = (sc == 1)
+
+    return {
+        "available": True,
+        "mode": mode,
+        "date": target_df.index[-1].strftime("%Y-%m-%d"),
+        "score": sc,
+        "percentile": round(pct_comp * 100.0, 1),
+        "composite_z": round(comp_val, 2),
+        "timing_tag": timing_tag,
+        "p_term": _r(fac["p_term"].iloc[-1], 2),
+        "p_ext": _r(fac["p_ext"].iloc[-1], 2),
+        "p_tail": _r(fac["p_tail"].iloc[-1], 2),
+        "vix_chg_pts": round(vix_chg, 2),
+        "long_confirmations": {
+            "active_count": active_cnt,
+            "blocked_by_bear": blocked,
+            "badge": "BLOCKED (SCORE 1)" if blocked else f"{active_cnt}/3 CONFIRMED",
+            "skew63_active": sk_on,
+            "vrp_active": vrp_on,
+            "cir_low_active": cir_on,
+            "skew63_raw": _r(fac["skew63"].iloc[-1], 2),
+            "vrp_raw": _r(fac["vrp"].iloc[-1], 1),
+            "cir_raw": _r(cir_raw, 2),
+        },
+    }
