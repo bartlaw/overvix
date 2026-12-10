@@ -231,6 +231,10 @@
             <span id="vp-pill-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
             <span id="vp-pill-text">Playbook</span>
           </button>
+          <button id="btn-trade-book" type="button" class="flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 transition cursor-pointer" title="Saved Trades Book — Track open options spreads, live BSM P&amp;L, and manual IBKR marks">
+            <span id="tb-pill-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+            <span id="tb-pill-text">Trades</span>
+          </button>
           <button id="btn-swing-div-radar" type="button" class="flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 transition cursor-pointer" title="Spot-Vol Swing Sentiment Divergence Radar (Close-Only VIX vs SPX Non-Confirmation)">
             <span id="swing-div-pill-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
             <span id="swing-div-pill-text">Swing Radar</span>
@@ -289,6 +293,34 @@
                 </table>
               </div>
             </div>
+          </div>
+
+          <!-- GLOBAL SAVED TRADES BOOK POPOVER -->
+          <div id="popover-trade-book" class="hidden absolute right-0 top-full mt-2 w-[580px] max-w-[94vw] max-h-[82vh] overflow-y-auto bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl p-3.5 z-40 text-xs backdrop-blur-md">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5 mb-2.5">
+              <div class="flex items-center gap-2">
+                <h4 class="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
+                  <span>Saved Trades</span>
+                  <span class="text-[9px] px-1.5 py-0.5 rounded bg-cyan-950/80 text-cyan-300 border border-cyan-800/70 font-mono">SPX</span>
+                </h4>
+                <div class="flex items-center gap-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800">
+                  <button data-tb-filter="open" type="button" class="tb-filter-btn px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer">Open</button>
+                  <button data-tb-filter="closed" type="button" class="tb-filter-btn px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer">Closed</button>
+                  <button data-tb-filter="all" type="button" class="tb-filter-btn px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer">All</button>
+                </div>
+              </div>
+              <div class="flex items-center gap-2">
+                <span id="tb-status" class="text-[10px] font-mono text-slate-400"></span>
+                <button id="tb-btn-mark-all" type="button" class="px-2 py-1 rounded-md text-[10px] font-semibold bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-600/60 text-cyan-200 flex items-center gap-1 cursor-pointer whitespace-nowrap" title="Fetch fresh live IBKR Bid/Ask/Mid &amp; IV sequentially for all open saved trades">
+                  <span id="tb-mark-all-icon">&#8635;</span>
+                  <span id="tb-mark-all-lbl">Mark All Open</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="tb-summary-bar" class="hidden rounded-lg bg-slate-950/80 border border-slate-800/90 px-2.5 py-2 mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] sc-mono-num"></div>
+
+            <div id="tb-list" class="space-y-2"></div>
           </div>
 
           <!-- UNIFIED VOL PLAYBOOK RADAR POPOVER (SPX-Only) -->
@@ -1653,7 +1685,11 @@
           <button data-sc-preset="atm_call_diag" type="button" class="sc-preset-btn px-2 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer">ATM Call Diag</button>
           <button data-sc-preset="put_25d_diag" type="button" class="sc-preset-btn px-2 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer">25&Delta; Put Diag</button>
 
-          <button id="sc-btn-fetch-mids" type="button" class="ml-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-600/70 text-cyan-200 flex items-center gap-1 transition cursor-pointer whitespace-nowrap" title="Fetch live IBKR Mid $, IV %, and Delta for the currently entered strikes">
+          <button id="sc-btn-save-trade" type="button" class="ml-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-950/80 hover:bg-emerald-900/90 border border-emerald-500/60 text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap" title="Save current spread structure to the global Trades book">
+            <span>Save Trade</span>
+          </button>
+
+          <button id="sc-btn-fetch-mids" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-600/70 text-cyan-200 flex items-center gap-1 transition cursor-pointer whitespace-nowrap" title="Fetch live IBKR Mid $, IV %, and Delta for the currently entered strikes">
             <span id="sc-fetch-icon">&#8635;</span>
             <span id="sc-fetch-label">Fetch Live Mids</span>
           </button>
@@ -1663,8 +1699,150 @@
         </div>
       </header>
 
+      <!-- INLINE SAVE TRADE DRAWER -->
+      <section id="sc-save-drawer" class="hidden bg-[#131a2a] border border-emerald-500/40 rounded-xl p-3 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">Save Position</span>
+            <span id="sc-save-preview" class="text-xs sc-mono-num text-slate-300">--</span>
+          </div>
+          <span id="sc-save-error" class="hidden text-[11px] sc-mono-num text-rose-300"></span>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
+          <div class="md:col-span-4">
+            <label for="sc-save-name" class="block text-[10px] uppercase tracking-wide text-slate-400 mb-1">Trade Name</label>
+            <input id="sc-save-name" type="text" maxlength="80" placeholder="e.g. Dec 10/23 7220C Cal" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-white focus:border-emerald-400 focus:outline-none" />
+          </div>
+          <div class="md:col-span-5">
+            <label for="sc-save-notes" class="block text-[10px] uppercase tracking-wide text-slate-400 mb-1">Notes (Optional)</label>
+            <input id="sc-save-notes" type="text" maxlength="500" placeholder="Thesis, CPI target, exit rule..." class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:border-emerald-400 focus:outline-none" />
+          </div>
+          <div class="md:col-span-3 flex items-center justify-end gap-2">
+            <button id="sc-btn-cancel-save" type="button" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer">Cancel</button>
+            <button id="sc-btn-confirm-save" type="button" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer">Confirm Save</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- LIVE TRADE TRACKER BANNER (VISIBLE WHEN INSPECTING A SAVED TRADE) -->
+      <section id="sc-tracker-banner" class="hidden bg-[#131a2a] border border-cyan-500/45 rounded-xl p-3 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <span id="sc-trk-status-badge" class="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">OPEN</span>
+            <h3 id="sc-trk-name" class="text-sm font-bold text-white truncate">--</h3>
+            <span id="sc-trk-meta" class="text-[11px] sc-mono-num text-slate-400">--</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span id="sc-trk-action-status" class="hidden text-[10px] sc-mono-num text-cyan-300 mr-1"></span>
+            <button id="sc-btn-trk-mark" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-500/60 text-cyan-200 flex items-center gap-1 cursor-pointer">
+              <span id="sc-trk-mark-icon">&#8635;</span>
+              <span id="sc-trk-mark-label">Refresh Live Mark</span>
+            </button>
+            <button id="sc-btn-trk-edit" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#0b0f19] hover:bg-slate-800 border border-slate-700 text-slate-200 cursor-pointer">Edit Entry Fill</button>
+            <button id="sc-btn-trk-close" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#0b0f19] hover:bg-slate-800 border border-amber-500/40 text-amber-300 cursor-pointer">Close Trade</button>
+            <button id="sc-btn-trk-history" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#0b0f19] hover:bg-slate-800 border border-slate-700 text-slate-300 cursor-pointer">History</button>
+            <button id="sc-btn-trk-exit" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-300 cursor-pointer">Exit Tracking</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs">
+          <div class="bg-[#0b0f19]/80 border border-slate-800 rounded-lg p-2">
+            <div class="text-[10px] uppercase tracking-wider text-slate-400">Locked Entry Debit</div>
+            <div id="sc-trk-entry-debit" class="text-sm font-bold sc-mono-num text-white mt-0.5">$0</div>
+            <div id="sc-trk-entry-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+          </div>
+          <div class="bg-[#0b0f19]/80 border border-slate-800 rounded-lg p-2">
+            <div class="text-[10px] uppercase tracking-wider text-slate-400">Current Mark Value</div>
+            <div id="sc-trk-live-val" class="text-sm font-bold sc-mono-num text-cyan-300 mt-0.5">$0</div>
+            <div id="sc-trk-live-src" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+          </div>
+          <div class="bg-[#0b0f19]/80 border border-slate-800 rounded-lg p-2">
+            <div id="sc-trk-pnl-lbl" class="text-[10px] uppercase tracking-wider text-slate-400">Unrealized P&amp;L</div>
+            <div id="sc-trk-pnl" class="text-sm font-bold sc-mono-num text-emerald-400 mt-0.5">+$0</div>
+            <div id="sc-trk-roi" class="text-[10px] sc-mono-num text-slate-400 truncate">+0.0% ROI</div>
+          </div>
+          <div class="bg-[#0b0f19]/80 border border-slate-800 rounded-lg p-2">
+            <div class="text-[10px] uppercase tracking-wider text-slate-400">Remaining Time</div>
+            <div id="sc-trk-dte" class="text-sm font-bold sc-mono-num text-slate-100 mt-0.5">--</div>
+            <div id="sc-trk-elapsed" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+          </div>
+          <div class="bg-[#0b0f19]/80 border border-slate-800 rounded-lg p-2 col-span-2 lg:col-span-1">
+            <div class="text-[10px] uppercase tracking-wider text-slate-400">P&amp;L Attribution</div>
+            <div class="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] sc-mono-num mt-0.5">
+              <div class="flex justify-between"><span class="text-slate-400">Spot:</span><span id="sc-trk-attr-spot" class="text-slate-200">$0</span></div>
+              <div class="flex justify-between"><span class="text-slate-400">Theta:</span><span id="sc-trk-attr-theta" class="text-slate-200">$0</span></div>
+              <div class="flex justify-between"><span class="text-slate-400">Vega:</span><span id="sc-trk-attr-vega" class="text-slate-200">$0</span></div>
+              <div class="flex justify-between"><span class="text-slate-400">Basis:</span><span id="sc-trk-attr-basis" class="text-slate-200">$0</span></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Edit Entry Fill Box -->
+        <div id="sc-trk-edit-box" class="hidden bg-[#0b0f19] border border-slate-700/80 rounded-lg p-2.5 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">Edit Actual Entry Fill Prices</span>
+            <span class="text-[10px] text-slate-400">Updating leg fills recalculates Entry Debit &amp; P&amp;L history</span>
+          </div>
+          <div id="sc-trk-edit-legs" class="grid grid-cols-2 md:grid-cols-4 gap-2"></div>
+          <div class="grid grid-cols-1 md:grid-cols-12 gap-2 items-end pt-1">
+            <div class="md:col-span-3">
+              <label for="sc-trk-edit-debit" class="block text-[10px] uppercase text-slate-400 mb-0.5">Total Entry Debit (pts)</label>
+              <input id="sc-trk-edit-debit" type="number" step="0.05" class="w-full bg-[#131a2a] border border-slate-700 rounded px-2 py-1 text-xs sc-mono-num text-amber-300 focus:border-cyan-400 focus:outline-none" />
+            </div>
+            <div class="md:col-span-6">
+              <label for="sc-trk-edit-notes" class="block text-[10px] uppercase text-slate-400 mb-0.5">Notes</label>
+              <input id="sc-trk-edit-notes" type="text" maxlength="500" class="w-full bg-[#131a2a] border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 focus:border-cyan-400 focus:outline-none" />
+            </div>
+            <div class="md:col-span-3 flex items-center justify-end gap-2">
+              <button id="sc-btn-trk-cancel-edit" type="button" class="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer">Cancel</button>
+              <button id="sc-btn-trk-save-edit" type="button" class="px-3 py-1 rounded text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer">Save Fills</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Close Trade Box -->
+        <div id="sc-trk-close-box" class="hidden bg-[#0b0f19] border border-amber-500/40 rounded-lg p-2.5 flex flex-wrap items-end justify-between gap-2">
+          <div class="flex items-end gap-2">
+            <div>
+              <label for="sc-trk-close-val" class="block text-[10px] uppercase text-amber-300 mb-0.5">Exit Spread Value (pts / spread)</label>
+              <input id="sc-trk-close-val" type="number" step="0.05" class="w-40 bg-[#131a2a] border border-slate-700 rounded px-2 py-1 text-xs sc-mono-num text-white focus:border-amber-400 focus:outline-none" />
+            </div>
+            <span id="sc-trk-close-preview" class="text-xs sc-mono-num text-slate-300 pb-1">--</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button id="sc-btn-trk-cancel-close" type="button" class="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer">Cancel</button>
+            <button id="sc-btn-trk-confirm-close" type="button" class="px-3 py-1 rounded text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer">Confirm Close</button>
+          </div>
+        </div>
+
+        <!-- P&L Timeline Sparkline & Check-in History -->
+        <div id="sc-trk-history-box" class="hidden bg-[#0b0f19] border border-slate-800 rounded-lg p-2.5 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">P&amp;L Timeline &amp; Recorded Check-Ins</span>
+            <div id="sc-trk-sparkline" class="flex items-center"></div>
+          </div>
+          <div class="overflow-x-auto max-h-44 overflow-y-auto">
+            <table class="w-full text-left border-collapse text-[11px] sc-mono-num">
+              <thead>
+                <tr class="text-slate-400 border-b border-slate-800">
+                  <th class="py-1 px-2">Time (ET)</th>
+                  <th class="py-1 px-2">Source</th>
+                  <th class="py-1 px-2">Spot</th>
+                  <th class="py-1 px-2">Rem DTE</th>
+                  <th class="py-1 px-2">Spread Val</th>
+                  <th class="py-1 px-2">P&amp;L</th>
+                  <th class="py-1 px-2">ROI</th>
+                  <th class="py-1 px-2">Front / Back IV</th>
+                </tr>
+              </thead>
+              <tbody id="sc-trk-history-tbody" class="divide-y divide-slate-800/60"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- MAIN 2-COLUMN CALCULATOR WORKSPACE -->
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
+      <div id="sc-calc-workspace" class="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
         <!-- LEFT SIDEBAR (4 COLS) -->
         <aside class="lg:col-span-4 space-y-3.5">
           <!-- 1. Position Structure -->
@@ -1718,7 +1896,7 @@
                   </div>
                   <div>
                     <label for="sc-short-dte" class="block text-[10px] uppercase text-slate-400 mb-0.5">DTE</label>
-                    <input id="sc-short-dte" type="number" step="0.01" min="0.01" value="1.4" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-2 py-1 text-xs sc-mono-num text-white focus:border-sky-400 focus:outline-none" />
+                    <input id="sc-short-dte" type="number" step="0.01" min="0" value="1.4" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-2 py-1 text-xs sc-mono-num text-white focus:border-sky-400 focus:outline-none" />
                   </div>
                   <div>
                     <label for="sc-short-mid" class="block text-[10px] uppercase text-slate-400 mb-0.5" title="Leave blank for BSM theo">Mid $</label>
@@ -1988,9 +2166,10 @@
     </div>
   </div>
 
-  <!-- SPX CALENDAR & DIAGONAL SCENARIO CALCULATOR + DASHBOARD SCRIPT -->
-  <script src="/static/spread_calc.js?v=1.1"></script>
-  <script src="/static/dashboard.js?v=11.06"></script>
+  <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + DASHBOARD SCRIPT -->
+  <script src="/static/trade_book.js?v=1.0"></script>
+  <script src="/static/spread_calc.js?v=2.1"></script>
+  <script src="/static/dashboard.js?v=11.07"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

@@ -176,6 +176,41 @@ def _compute_trading_time_years(now_et: datetime, exp_date: date, settlement: st
     return max(MIN_TRADING_YEARS, trd_days / 252.0)
 
 
+def _is_eom_trading_day(d: date) -> bool:
+    """Return True if `d` is the final NYSE trading session of its calendar month."""
+    nxt = d + timedelta(days=1)
+    while not _is_trading_day(nxt):
+        nxt += timedelta(days=1)
+    return nxt.month != d.month
+
+
+FAR_DAILY_CUTOFF_DTE = 30
+
+
+def is_term_structure_expiry_eligible(
+    settle_d: date,
+    dte_days: int,
+    settlement: str = "PM",
+    daily_cutoff_dte: int = FAR_DAILY_CUTOFF_DTE,
+) -> bool:
+    """
+    Keep daily expiries up to `daily_cutoff_dte` DTE; beyond that, retain only Friday weeklies,
+    Thursday expiries shifted by a Friday market holiday, Month-End/Quarter-End (EOM)
+    trading days, and AM-settled monthly SPX expiries to avoid illiquid Mon-Thu FIV noise.
+    """
+    if dte_days <= daily_cutoff_dte:
+        return True
+    if str(settlement or "").upper() == "AM":
+        return True
+    if settle_d.weekday() == 4:
+        return True
+    if settle_d.weekday() == 3 and not _is_trading_day(settle_d + timedelta(days=1)):
+        return True
+    if _is_eom_trading_day(settle_d):
+        return True
+    return False
+
+
 def select_term_structure_expirations(
     spxw_exps: Iterable[str],
     spx_exps: Iterable[str],
@@ -214,6 +249,8 @@ def select_term_structure_expirations(
 
             dte_days = (settle_d - today_d).days
             if dte_days < 0 or dte_days > max_dte:
+                continue
+            if not is_term_structure_expiry_eligible(settle_d, dte_days, settlement):
                 continue
 
             expiry_dt = datetime.combine(settle_d, close_t, tzinfo=ET_TZ)
@@ -465,6 +502,13 @@ def compute_term_structure_curve(
             continue
         if math.isnan(iv_f) or not (1.0 <= iv_f <= 200.0) or t_cal <= 0 or t_trd <= 0 or t_var <= 0:
             continue
+        try:
+            pt_d = date.fromisoformat(str(pt["iso_date"])[:10])
+            pt_dte = int(pt.get("dte_days") if pt.get("dte_days") is not None else round(t_cal * 365.0))
+            if not is_term_structure_expiry_eligible(pt_d, pt_dte, str(pt.get("settlement") or "PM")):
+                continue
+        except (TypeError, ValueError, KeyError):
+            pass
         clean_pt = dict(pt)
         clean_pt["atm_iv"] = round(iv_f, 2)
         clean_pt["t_cal"] = t_cal

@@ -55,6 +55,14 @@
     ivShift: -1.0,
     spotVolBetaEnabled: true,
     spotVolBeta: 1.5,
+    // Saved Trade Tracker State (Trade Book list owned by window.OvervixTradeBook)
+    launchSource: 'Term Structure',
+    contextProvider: null,
+    activeTradeId: null,
+    activeTrade: null,
+    lockedEntryDebitPts: null,
+    liveMarkState: null,
+    savedExpByKey: {},
   };
 
   let chartData = null;
@@ -126,12 +134,69 @@
     return `${prefix}$${rounded.toLocaleString('en-US')}`;
   }
 
+  function _escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function _nowEtParts() {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const map = {};
+    parts.forEach((p) => { map[p.type] = p.value; });
+    return {
+      y: parseInt(map.year, 10),
+      m: parseInt(map.month, 10),
+      d: parseInt(map.day, 10),
+      hh: parseInt(map.hour, 10) % 24,
+      mm: parseInt(map.minute, 10),
+      ss: parseInt(map.second, 10),
+    };
+  }
+
+  function _computeRemainingDte(isoDate, settlement) {
+    const clean = String(isoDate || '').replace(/-/g, '').slice(0, 8);
+    if (clean.length !== 8 || !/^\d{8}$/.test(clean)) return 0;
+    const expY = parseInt(clean.slice(0, 4), 10);
+    const expM = parseInt(clean.slice(4, 6), 10);
+    const expD = parseInt(clean.slice(6, 8), 10);
+    const isAm = String(settlement || '').toUpperCase() === 'AM';
+    const expMs = Date.UTC(expY, expM - 1, expD, isAm ? 9 : 16, isAm ? 30 : 0, 0);
+    const et = _nowEtParts();
+    const nowEtMs = Date.UTC(et.y, et.m - 1, et.d, et.hh, et.mm, et.ss);
+    return Math.max(0, (expMs - nowEtMs) / 86400000);
+  }
+
+  function _formatElapsed(createdAtUtc) {
+    if (!createdAtUtc) return 'Just saved';
+    const ts = Date.parse(createdAtUtc);
+    if (!isFinite(ts)) return '--';
+    const diffMs = Math.max(0, Date.now() - ts);
+    const mins = diffMs / 60000;
+    if (mins < 60) return `+${Math.max(0, Math.round(mins))}m elapsed`;
+    const hrs = mins / 60;
+    if (hrs < 48) return `+${hrs.toFixed(1)}h elapsed`;
+    return `+${(hrs / 24).toFixed(1)}d elapsed`;
+  }
+
   function _expKey(p) {
     return `${p.exp}_${(p.trading_class || 'SPXW').toUpperCase()}`;
   }
 
   function _getExpByKey(key) {
-    return sc.expirations.find((e) => e.key === key) || sc.expirations[0] || null;
+    return sc.expirations.find((e) => e.key === key) || sc.savedExpByKey[key] || sc.expirations[0] || null;
   }
 
   function _strikeStep(expObj) {
@@ -421,6 +486,10 @@
     });
 
     const netDebitDollar = netDebitPts * MULTIPLIER * sc.qty;
+    const isTracking = !!(sc.activeTrade && sc.lockedEntryDebitPts !== null && isFinite(sc.lockedEntryDebitPts));
+    const entryBaselinePts = isTracking ? sc.lockedEntryDebitPts : netDebitPts;
+    const entryBaselineDollar = entryBaselinePts * MULTIPLIER * sc.qty;
+
     const frontExp = _getExpByKey(sc.frontKey);
     const backExp = _getExpByKey(sc.backKey);
     const frontLbl = frontExp ? `${frontExp.dte_days}D ${frontExp.iso_date.slice(5)}` : `${Math.round(sc.shortDTE)}D`;
@@ -473,9 +542,9 @@
       spots.push(s);
       pcts.push(pct);
 
-      const ev = evaluateSpreadPnL(s, elapsedDays, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, netDebitPts);
-      const bs = evaluateSpreadPnL(s, elapsedDays, 0, 0, false, netDebitPts);
-      const nw = evaluateSpreadPnL(s, 0, 0, 0, false, netDebitPts);
+      const ev = evaluateSpreadPnL(s, elapsedDays, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts);
+      const bs = evaluateSpreadPnL(s, elapsedDays, 0, 0, false, entryBaselinePts);
+      const nw = evaluateSpreadPnL(s, 0, 0, 0, false, entryBaselinePts);
       evalCurve.push(ev.pnlDollar);
       baseCurve.push(bs.pnlDollar);
       nowCurve.push(nw.pnlDollar);
@@ -514,12 +583,14 @@
     }
 
     const scenarioSpot = sc.spot * (1 + sc.spotMovePct / 100);
-    const scenRes = evaluateSpreadPnL(scenarioSpot, elapsedDays, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, netDebitPts);
+    const scenRes = evaluateSpreadPnL(scenarioSpot, elapsedDays, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts);
 
-    const costBase = Math.max(1, Math.abs(netDebitDollar));
-    _setText('sc-metric-debit-lbl', netDebitPts >= 0 ? 'Net Debit / Cost' : 'Net Credit Recv.');
-    _setText('sc-metric-debit-dollar', fmtCostDollar(netDebitDollar));
-    _setText('sc-metric-debit-pts', `${netDebitPts >= 0 ? '' : '-'}${Math.abs(netDebitPts).toFixed(2)} pts / ${sc.mode === 'double' ? 'dbl cal' : 'spread'}`);
+    const costBase = Math.max(1, Math.abs(entryBaselineDollar));
+    const displayCostDollar = isTracking ? entryBaselineDollar : netDebitDollar;
+    const displayCostPts = isTracking ? entryBaselinePts : netDebitPts;
+    _setText('sc-metric-debit-lbl', isTracking ? 'Locked Entry Debit' : (displayCostPts >= 0 ? 'Net Debit / Cost' : 'Net Credit Recv.'));
+    _setText('sc-metric-debit-dollar', fmtCostDollar(displayCostDollar));
+    _setText('sc-metric-debit-pts', `${displayCostPts >= 0 ? '' : '-'}${Math.abs(displayCostPts).toFixed(2)} pts / ${sc.mode === 'double' ? 'dbl cal' : 'spread'}`);
 
     const maxRoi = (maxProfitDollar / costBase) * 100;
     const maxEl = document.getElementById('sc-metric-max-dollar');
@@ -588,9 +659,25 @@
         : 'sc-eval-btn flex-1 py-1 px-1.5 rounded text-[10px] sc-mono-num border border-slate-700/80 bg-[#0b0f19] text-slate-300 hover:border-cyan-400/60 cursor-pointer transition-all';
     });
 
-    chartData = { spots, pcts, evalCurve, baseCurve, nowCurve, effFrontIVs, effBackIVs, isShortExpired, scenarioSpot, scenarioPnL: scenRes.pnlDollar };
+    const liveNowRes = evaluateSpreadPnL(sc.spot, 0, 0, 0, false, entryBaselinePts);
+    chartData = {
+      spots,
+      pcts,
+      evalCurve,
+      baseCurve,
+      nowCurve,
+      effFrontIVs,
+      effBackIVs,
+      isShortExpired,
+      scenarioSpot,
+      scenarioPnL: scenRes.pnlDollar,
+      entrySpotPin: isTracking ? Number(sc.activeTrade.entry_spot) : null,
+      liveNowPnL: isTracking ? (netDebitDollar - entryBaselineDollar) : liveNowRes.pnlDollar,
+      isTracking,
+    };
     renderPayoffChart();
-    renderHeatmap(elapsedDays, netDebitPts);
+    renderHeatmap(elapsedDays, entryBaselinePts);
+    if (isTracking) _refreshTrackerBanner();
   }
 
   function resizeCanvas() {
@@ -764,6 +851,45 @@
     drawLine(baseCurve, 'rgba(251, 191, 36, 0.72)', 1.5, [6, 4]);
     drawLine(evalCurve, '#38bdf8', 2.4, []);
 
+    if (chartData.isTracking && typeof chartData.entrySpotPin === 'number' && isFinite(chartData.entrySpotPin)) {
+      const es = chartData.entrySpotPin;
+      if (es >= minSpot && es <= maxSpot) {
+        const ex = xOf(es);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+        ctx.setLineDash([2, 4]);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(ex, pad.top);
+        ctx.lineTo(ex, H - pad.bottom);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.85)';
+        ctx.font = '9px monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(`Entry ${es.toFixed(0)}`, ex, pad.top + 3);
+        ctx.restore();
+      }
+      if (sc.spot >= minSpot && sc.spot <= maxSpot && typeof chartData.liveNowPnL === 'number') {
+        const nx = xOf(sc.spot);
+        const ny = yOf(chartData.liveNowPnL);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(nx, ny, 5, 0, Math.PI * 2);
+        ctx.fillStyle = chartData.liveNowPnL >= 0 ? '#10b981' : '#f43f5e';
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.8;
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = '9px monospace';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`Now ${fmtDollar(chartData.liveNowPnL)}`, nx + 8, ny);
+        ctx.restore();
+      }
+    }
+
     if (scenarioSpot >= minSpot && scenarioSpot <= maxSpot) {
       const sx = xOf(scenarioSpot);
       const sy = yOf(scenarioPnL);
@@ -903,13 +1029,596 @@
     const selF = document.getElementById('sc-select-front-exp');
     const selB = document.getElementById('sc-select-back-exp');
     if (!selF || !selB) return;
-    const optsHtml = sc.expirations.map((e) => {
+    const seen = new Set();
+    const combined = [];
+    sc.expirations.forEach((e) => {
+      if (!seen.has(e.key)) { seen.add(e.key); combined.push(e); }
+    });
+    Object.values(sc.savedExpByKey || {}).forEach((e) => {
+      if (e && e.key && !seen.has(e.key)) { seen.add(e.key); combined.push(e); }
+    });
+    const optsHtml = combined.map((e) => {
       const cat = e.catalyst ? ` · ${e.catalyst}` : '';
       const fiv = e.fiv_var ? ` FIV ${Number(e.fiv_var).toFixed(1)}%` : '';
-      return `<option value="${e.key}">${e.iso_date} (${e.dte_days}D${cat} · ATM ${Number(e.atm_iv || 0).toFixed(1)}%${fiv})</option>`;
+      const dteTxt = e.isSavedFallback ? `${e.dte_days.toFixed(1)}D Saved` : `${e.dte_days}D${cat} · ATM ${Number(e.atm_iv || 0).toFixed(1)}%${fiv}`;
+      return `<option value="${_escHtml(e.key)}">${_escHtml(e.iso_date)} (${_escHtml(dteTxt)})</option>`;
     }).join('');
     selF.innerHTML = optsHtml;
     selB.innerHTML = optsHtml;
+  }
+
+  function _tb() {
+    return window.OvervixTradeBook || null;
+  }
+
+  function _escHtml(s) {
+    return _tb() ? _tb().escHtml(s) : String(s == null ? '' : s);
+  }
+
+  function _computeRemainingDte(isoDate, settlement) {
+    return _tb() ? _tb().computeRemainingDte(isoDate, settlement) : 0;
+  }
+
+  function _formatElapsed(createdAtUtc) {
+    return _tb() ? _tb().formatElapsed(createdAtUtc) : '--';
+  }
+
+  function _estimateTradeLiveState(trade) {
+    return _tb() ? _tb().estimateTradeLiveState(trade, sc.spot) : null;
+  }
+
+  function _buildSparklineSvg(snapshots, width = 148, height = 28) {
+    return _tb() ? _tb().buildSparklineSvg(snapshots, width, height) : '';
+  }
+
+  function _refreshTrackerBanner() {
+    const trade = sc.activeTrade;
+    const banner = document.getElementById('sc-tracker-banner');
+    if (!banner) return;
+    if (!trade) {
+      banner.classList.add('hidden');
+      return;
+    }
+    banner.classList.remove('hidden');
+
+    const est = _estimateTradeLiveState(trade);
+    if (!est) return;
+    sc.liveMarkState = est;
+
+    const stBadge = document.getElementById('sc-trk-status-badge');
+    if (stBadge) {
+      if (est.isClosed) {
+        stBadge.textContent = 'CLOSED';
+        stBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-slate-700 text-slate-300 border border-slate-600';
+      } else if (est.frontRem <= 0) {
+        stBadge.textContent = 'FRONT EXPIRED';
+        stBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/40';
+      } else {
+        stBadge.textContent = 'OPEN';
+        stBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40';
+      }
+    }
+
+    _setText('sc-trk-name', trade.name || 'Saved Spread');
+    const spotDiffPct = est.spotMovePct;
+    _setText('sc-trk-meta', `Entered ${trade.created_at_et || '--'} @ SPX ${Number(trade.entry_spot || 0).toFixed(2)} (Spot ${spotDiffPct >= 0 ? '+' : ''}${spotDiffPct.toFixed(2)}%)${trade.notes ? ' · ' + trade.notes : ''}`);
+
+    _setText('sc-trk-entry-debit', fmtCostDollar(est.entryDebitUsd));
+    _setText('sc-trk-entry-sub', `${est.entryDebitPts.toFixed(2)} pts × ${trade.qty || 1}`);
+    _setText('sc-trk-live-val', fmtCostDollar(est.liveSpreadValUsd));
+    _setText('sc-trk-live-src', `${est.liveSpreadValPts.toFixed(2)} pts · ${est.srcLabel}`);
+
+    _setText('sc-trk-pnl-lbl', est.isClosed ? 'Realized P&L' : 'Unrealized P&L');
+    const pnlEl = document.getElementById('sc-trk-pnl');
+    if (pnlEl) {
+      pnlEl.textContent = fmtDollar(est.pnlUsd);
+      pnlEl.className = `text-sm font-bold sc-mono-num mt-0.5 ${est.pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
+    }
+    _setText('sc-trk-roi', `${est.pnlPts >= 0 ? '+' : ''}${est.pnlPts.toFixed(2)} pts · ${est.roiPct >= 0 ? '+' : ''}${est.roiPct.toFixed(1)}% ROI`);
+    _setText('sc-trk-dte', `${est.frontRem <= 0 ? '0D (Exp)' : est.frontRem.toFixed(2) + 'D'} / ${est.backRem.toFixed(2)}D`);
+    _setText('sc-trk-elapsed', est.elapsedLabel);
+
+    const setAttr = (id, v) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = fmtDollar(v);
+      el.className = v >= 0 ? 'text-emerald-300' : 'text-rose-300';
+    };
+    setAttr('sc-trk-attr-spot', est.attributionUsd.spot);
+    setAttr('sc-trk-attr-theta', est.attributionUsd.theta);
+    setAttr('sc-trk-attr-vega', est.attributionUsd.vega);
+    setAttr('sc-trk-attr-basis', est.attributionUsd.basis);
+
+    const btnClose = document.getElementById('sc-btn-trk-close');
+    if (btnClose) btnClose.textContent = est.isClosed ? 'Reopen Trade' : 'Close Trade';
+    const btnMark = document.getElementById('sc-btn-trk-mark');
+    if (btnMark) btnMark.classList.toggle('hidden', est.isClosed);
+
+    const sparkEl = document.getElementById('sc-trk-sparkline');
+    if (sparkEl) sparkEl.innerHTML = _buildSparklineSvg(trade.snapshots);
+
+    const tbody = document.getElementById('sc-trk-history-tbody');
+    if (tbody) {
+      const snaps = [...(trade.snapshots || [])].reverse();
+      tbody.innerHTML = snaps.map((s) => {
+        const legsArr = Array.isArray(s.legs) ? s.legs : [];
+        const fIv = legsArr.find((l) => l.id === 'shortA' || l.id === 'callShort')?.iv;
+        const bIv = legsArr.find((l) => l.id === 'longB' || l.id === 'callLong')?.iv;
+        const ivStr = (fIv != null && bIv != null) ? `${Number(fIv).toFixed(1)}% / ${Number(bIv).toFixed(1)}%` : '--';
+        const pVal = Number(s.pnl_usd || 0);
+        const pCol = pVal >= 0 ? 'text-emerald-300' : 'text-rose-300';
+        const srcTag = s.source === 'entry' ? 'ENTRY' : String(s.source || 'MARK').toUpperCase();
+        return `<tr>
+          <td class="py-1 px-2 text-slate-300">${_escHtml(s.as_of_et || '--')}</td>
+          <td class="py-1 px-2 text-cyan-300">${_escHtml(srcTag)}</td>
+          <td class="py-1 px-2 text-slate-200">${Number(s.spot || 0).toFixed(2)}</td>
+          <td class="py-1 px-2 text-slate-400">${Number(s.front_dte_rem || 0).toFixed(2)}D / ${Number(s.back_dte_rem || 0).toFixed(2)}D</td>
+          <td class="py-1 px-2 text-white">${Number(s.spread_val_pts || 0).toFixed(2)}</td>
+          <td class="py-1 px-2 font-semibold ${pCol}">${fmtDollar(pVal)}</td>
+          <td class="py-1 px-2 ${pCol}">${Number(s.roi_pct || 0) >= 0 ? '+' : ''}${Number(s.roi_pct || 0).toFixed(1)}%</td>
+          <td class="py-1 px-2 text-slate-300">${_escHtml(ivStr)}</td>
+        </tr>`;
+      }).join('');
+    }
+  }
+
+  function exitTrackingMode(skipRecalc = false) {
+    sc.activeTradeId = null;
+    sc.activeTrade = null;
+    sc.lockedEntryDebitPts = null;
+    sc.liveMarkState = null;
+    document.getElementById('sc-tracker-banner')?.classList.add('hidden');
+    document.getElementById('sc-trk-edit-box')?.classList.add('hidden');
+    document.getElementById('sc-trk-close-box')?.classList.add('hidden');
+    if (!skipRecalc) recalculateAll();
+  }
+
+  function loadTradeIntoTracker(tradeOrId) {
+    const trade = (typeof tradeOrId === 'string') ? _tb()?.getTradeById(tradeOrId) : tradeOrId;
+    if (!trade) return;
+    sc.activeTradeId = trade.id;
+    sc.activeTrade = trade;
+    sc.lockedEntryDebitPts = Number(trade.entry_debit_pts || 0);
+    sc.activePreset = '';
+
+    const legs = trade.legs || [];
+    const frontLeg = legs.find((l) => l.bucket === 'front') || legs[0];
+    const backLeg = legs.find((l) => l.bucket === 'back') || legs[legs.length - 1];
+
+    const ensureSavedExp = (leg) => {
+      if (!leg) return '';
+      const cleanExp = String(leg.exp || leg.iso_date || '').replace(/-/g, '').slice(0, 8);
+      const tc = String(leg.trading_class || 'SPXW').toUpperCase();
+      const key = `${cleanExp}_${tc}`;
+      if (!sc.expirations.some((e) => e.key === key)) {
+        const rem = _computeRemainingDte(leg.iso_date, leg.settlement);
+        sc.savedExpByKey[key] = {
+          key,
+          exp: cleanExp,
+          iso_date: leg.iso_date || cleanExp,
+          dte_days: Math.max(0, Math.round(rem)),
+          dteFrac: rem,
+          trading_class: tc,
+          settlement: leg.settlement || (tc === 'SPX' ? 'AM' : 'PM'),
+          atm_iv: Number(leg.entry_iv || 18),
+          atm_iv_var: Number(leg.entry_iv || 18),
+          base_iv_var: Number(leg.entry_iv || 18),
+          fiv_var: null,
+          atm_strike: Number(leg.strike || sc.spot),
+          mid: null,
+          catalyst: '',
+          isSavedFallback: true,
+        };
+      }
+      return key;
+    };
+
+    sc.frontKey = ensureSavedExp(frontLeg);
+    sc.backKey = ensureSavedExp(backLeg);
+    _populateExpiryDropdowns();
+
+    const est = _estimateTradeLiveState(trade);
+    const markById = {};
+    ((est && est.legMarks) || []).forEach((m) => { markById[m.id] = m; });
+
+    sc.mode = trade.mode === 'double' ? 'double' : 'single';
+    sc.type = trade.type === 'put' ? 'put' : 'call';
+    sc.qty = Math.max(1, Number(trade.qty || 1));
+
+    const fRem = _computeRemainingDte(frontLeg?.iso_date, frontLeg?.settlement);
+    const bRem = _computeRemainingDte(backLeg?.iso_date, backLeg?.settlement);
+    sc.shortDTE = +Math.max(0, fRem).toFixed(2);
+    sc.longDTE = +Math.max(0.1, bRem).toFixed(2);
+
+    const lastSnap = (trade.snapshots && trade.snapshots.length) ? trade.snapshots[trade.snapshots.length - 1] : null;
+    const hasFreshIbkr = !!(lastSnap && lastSnap.source && lastSnap.source !== 'entry');
+
+    if (sc.mode === 'double') {
+      const ps = legs.find((l) => l.id === 'putShort');
+      const pl = legs.find((l) => l.id === 'putLong');
+      const cs = legs.find((l) => l.id === 'callShort');
+      const cl = legs.find((l) => l.id === 'callLong');
+      if (ps) {
+        sc.dblPutStrike = Number(ps.strike);
+        sc.dblPutShortIV = +(markById.putShort?.curIv || ps.entry_iv).toFixed(2);
+        sc.dblPutShortOverride = hasFreshIbkr ? +(markById.putShort?.markPx || 0).toFixed(2) : null;
+      }
+      if (pl) {
+        sc.dblPutLongIV = +(markById.putLong?.curIv || pl.entry_iv).toFixed(2);
+        sc.dblPutLongOverride = hasFreshIbkr ? +(markById.putLong?.markPx || 0).toFixed(2) : null;
+      }
+      if (cs) {
+        sc.dblCallStrike = Number(cs.strike);
+        sc.dblCallShortIV = +(markById.callShort?.curIv || cs.entry_iv).toFixed(2);
+        sc.dblCallShortOverride = hasFreshIbkr ? +(markById.callShort?.markPx || 0).toFixed(2) : null;
+      }
+      if (cl) {
+        sc.dblCallLongIV = +(markById.callLong?.curIv || cl.entry_iv).toFixed(2);
+        sc.dblCallLongOverride = hasFreshIbkr ? +(markById.callLong?.markPx || 0).toFixed(2) : null;
+      }
+    } else {
+      const sA = legs.find((l) => l.id === 'shortA') || frontLeg;
+      const lB = legs.find((l) => l.id === 'longB') || backLeg;
+      if (sA) {
+        sc.type = sA.right === 'P' ? 'put' : 'call';
+        sc.shortStrike = Number(sA.strike);
+        sc.shortIV = +(markById[sA.id]?.curIv || sA.entry_iv).toFixed(2);
+        sc.shortOverride = hasFreshIbkr ? +(markById[sA.id]?.markPx || 0).toFixed(2) : null;
+      }
+      if (lB) {
+        sc.longStrike = Number(lB.strike);
+        sc.longIV = +(markById[lB.id]?.curIv || lB.entry_iv).toFixed(2);
+        sc.longOverride = hasFreshIbkr ? +(markById[lB.id]?.markPx || 0).toFixed(2) : null;
+      }
+    }
+
+    const fExp = _getExpByKey(sc.frontKey);
+    const bExp = _getExpByKey(sc.backKey);
+    sc.defaultFrontCrush = _estimateDefaultFrontCrush(fExp, bExp);
+    sc.spotMovePct = 0.0;
+    sc.evalTimePct = sc.shortDTE <= 0 ? 0 : 55;
+    sc.frontIvShift = 0.0;
+    sc.ivShift = 0.0;
+
+    document.getElementById('sc-trk-edit-box')?.classList.add('hidden');
+    document.getElementById('sc-trk-close-box')?.classList.add('hidden');
+    document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    document.getElementById('sc-trk-action-status')?.classList.add('hidden');
+
+    syncInputsFromState();
+    recalculateAll();
+  }
+
+  function _buildCurrentSpreadTradePayload(name, notes) {
+    const frontExp = _getExpByKey(sc.frontKey);
+    const backExp = _getExpByKey(sc.backKey);
+    const activeLegs = getActiveLegs();
+    let entryDebitPts = 0;
+    let netDelta = 0, netGamma = 0, netTheta = 0, netVega = 0, netVanna = 0;
+
+    const legsPayload = activeLegs.map((leg) => {
+      const expObj = leg.bucket === 'front' ? frontExp : backExp;
+      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, DIV_YIELD, leg.iv / 100.0, leg.type);
+      const hasMid = leg.override !== null && !isNaN(leg.override);
+      const px = hasMid ? Number(leg.override) : +res.price.toFixed(2);
+      entryDebitPts += leg.side * px;
+      netDelta += leg.side * res.delta * sc.qty;
+      netGamma += leg.side * res.gamma * sc.qty;
+      netTheta += leg.side * res.theta * MULTIPLIER * sc.qty;
+      netVega += leg.side * res.vega * MULTIPLIER * sc.qty;
+      netVanna += leg.side * res.vanna * sc.qty;
+      return {
+        id: leg.id,
+        side: leg.side,
+        ratio: 1,
+        bucket: leg.bucket,
+        right: leg.type === 'put' ? 'P' : 'C',
+        exp: expObj ? expObj.exp : '',
+        iso_date: expObj ? expObj.iso_date : '',
+        trading_class: expObj ? expObj.trading_class : 'SPXW',
+        settlement: expObj ? expObj.settlement : 'PM',
+        strike: Number(leg.strike),
+        entry_iv: Number(leg.iv),
+        entry_dte: Number(leg.dte),
+        entry_price: +px.toFixed(4),
+        entry_price_source: hasMid ? 'mid' : 'theo',
+      };
+    });
+
+    const strategyLbl = sc.mode === 'double'
+      ? 'Double Calendar'
+      : (sc.shortStrike === sc.longStrike ? 'Calendar' : 'Diagonal');
+
+    return {
+      name,
+      notes,
+      strategy: strategyLbl,
+      source: sc.launchSource || 'Term Structure',
+      calculator_type: 'calendar_diagonal',
+      underlying: 'SPX',
+      mode: sc.mode,
+      type: sc.type,
+      qty: sc.qty,
+      entry_spot: sc.spot,
+      entry_debit_pts: +entryDebitPts.toFixed(4),
+      entry_greeks: {
+        delta: +netDelta.toFixed(4),
+        gamma: +netGamma.toFixed(5),
+        theta: +netTheta.toFixed(2),
+        vega: +netVega.toFixed(2),
+        vanna: +netVanna.toFixed(5),
+      },
+      legs: legsPayload,
+    };
+  }
+
+  function openSaveDrawer() {
+    const drawer = document.getElementById('sc-save-drawer');
+    if (!drawer) return;
+    const frontExp = _getExpByKey(sc.frontKey);
+    const backExp = _getExpByKey(sc.backKey);
+    const fTag = frontExp ? frontExp.iso_date.slice(5) : `${Math.round(sc.shortDTE)}D`;
+    const bTag = backExp ? backExp.iso_date.slice(5) : `${Math.round(sc.longDTE)}D`;
+    const defName = sc.mode === 'double'
+      ? `${fTag}/${bTag} ${sc.dblPutStrike}P+${sc.dblCallStrike}C 2x Cal`
+      : `${fTag}/${bTag} ${sc.shortStrike}${sc.type === 'put' ? 'P' : 'C'}${sc.longStrike !== sc.shortStrike ? '/' + sc.longStrike : ''} ${sc.shortStrike === sc.longStrike ? 'Cal' : 'Diag'}`;
+
+    const draft = _buildCurrentSpreadTradePayload(defName, '');
+    _setVal('sc-save-name', defName);
+    _setVal('sc-save-notes', '');
+    _setText('sc-save-preview', `Entry Cost: ${fmtCostDollar(draft.entry_debit_pts * MULTIPLIER * sc.qty)} (${draft.entry_debit_pts.toFixed(2)} pts × ${sc.qty}) @ SPX ${sc.spot.toFixed(2)}`);
+    document.getElementById('sc-save-error')?.classList.add('hidden');
+    drawer.classList.remove('hidden');
+    document.getElementById('sc-save-name')?.focus();
+  }
+
+  async function confirmSaveTrade() {
+    const nameEl = document.getElementById('sc-save-name');
+    const notesEl = document.getElementById('sc-save-notes');
+    const errEl = document.getElementById('sc-save-error');
+    const btn = document.getElementById('sc-btn-confirm-save');
+    const name = (nameEl?.value || '').trim();
+    if (!name) {
+      if (errEl) { errEl.textContent = 'Enter a trade name.'; errEl.classList.remove('hidden'); }
+      return;
+    }
+    const payload = _buildCurrentSpreadTradePayload(name, (notesEl?.value || '').trim());
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch('/api/spread-trades', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.status !== 'ok') {
+        throw new Error(data.detail || `HTTP ${resp.status}`);
+      }
+      _tb()?.syncTrades(data.trades, { updatedTradeId: data.trade?.id });
+      document.getElementById('sc-save-drawer')?.classList.add('hidden');
+      if (data.trade) {
+        loadTradeIntoTracker(data.trade);
+      }
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message || 'Save failed';
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function refreshTradeMark(tradeId) {
+    const targetId = tradeId || sc.activeTradeId;
+    if (!targetId) return;
+    const btn = document.getElementById('sc-btn-trk-mark');
+    const stEl = document.getElementById('sc-trk-action-status');
+    const icon = document.getElementById('sc-trk-mark-icon');
+    const lbl = document.getElementById('sc-trk-mark-label');
+
+    if (btn) btn.disabled = true;
+    if (icon) icon.classList.add('animate-spin');
+    if (lbl) lbl.textContent = 'Marking...';
+    if (stEl) {
+      stEl.textContent = 'Fetching live IBKR mark...';
+      stEl.className = 'text-[10px] sc-mono-num text-cyan-300 mr-1';
+      stEl.classList.remove('hidden');
+    }
+
+    try {
+      const data = _tb()
+        ? await _tb().refreshMark(targetId, null)
+        : await fetch(`/api/spread-trades/${encodeURIComponent(targetId)}/mark`, { method: 'POST' }).then((r) => r.json());
+      if (!data || data.status !== 'ok') {
+        throw new Error((data && data.detail) || 'Mark failed');
+      }
+      if (data.snapshot && typeof data.snapshot.spot === 'number' && data.snapshot.spot > 0 && sc.activeTradeId === targetId) {
+        sc.spot = data.snapshot.spot;
+      }
+      if (sc.activeTradeId === targetId && data.trade) {
+        loadTradeIntoTracker(data.trade);
+      }
+      const msg = (data.warnings && data.warnings.length)
+        ? `Marked (${data.warnings[0]})`
+        : `Marked @ ${data.snapshot?.as_of_et || 'IBKR'}`;
+      if (stEl) {
+        stEl.textContent = msg;
+        stEl.className = `text-[10px] sc-mono-num ${data.warnings?.length ? 'text-amber-300' : 'text-emerald-300'} mr-1`;
+        stEl.classList.remove('hidden');
+      }
+    } catch (err) {
+      if (stEl) {
+        stEl.textContent = err.message || 'Mark failed';
+        stEl.className = 'text-[10px] sc-mono-num text-rose-300 mr-1';
+        stEl.classList.remove('hidden');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+      if (icon) icon.classList.remove('animate-spin');
+      if (lbl) lbl.textContent = 'Refresh Live Mark';
+    }
+  }
+
+  function openEditEntryBox() {
+    const trade = sc.activeTrade;
+    const box = document.getElementById('sc-trk-edit-box');
+    const legsEl = document.getElementById('sc-trk-edit-legs');
+    if (!trade || !box || !legsEl) return;
+    document.getElementById('sc-trk-close-box')?.classList.add('hidden');
+    const wasHidden = box.classList.contains('hidden');
+    box.classList.toggle('hidden', !wasHidden);
+    if (!wasHidden) return;
+
+    const legs = trade.legs || [];
+    legsEl.innerHTML = legs.map((l) => {
+      const roleLbl = `${l.side < 0 ? 'SHORT' : 'LONG'} ${l.strike}${l.right}`;
+      return `<div>
+        <label class="block text-[10px] uppercase text-slate-400 mb-0.5">${_escHtml(roleLbl)} (${_escHtml(l.iso_date.slice(5))})</label>
+        <input data-sc-edit-leg="${_escHtml(l.id)}" data-sc-side="${l.side}" data-sc-ratio="${Number(l.ratio || 1)}" type="number" step="0.05" min="0" value="${Number(l.entry_price || 0).toFixed(2)}" class="sc-edit-leg-px w-full bg-[#131a2a] border border-slate-700 rounded px-2 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
+      </div>`;
+    }).join('');
+    _setVal('sc-trk-edit-debit', Number(trade.entry_debit_pts || 0).toFixed(2));
+    _setVal('sc-trk-edit-notes', trade.notes || '');
+
+    legsEl.querySelectorAll('.sc-edit-leg-px').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        let sum = 0;
+        legsEl.querySelectorAll('.sc-edit-leg-px').forEach((el) => {
+          const v = parseFloat(el.value);
+          const s = (parseInt(el.dataset.scSide, 10) || 1) * Math.max(1, parseInt(el.dataset.scRatio, 10) || 1);
+          if (!isNaN(v)) sum += s * v;
+        });
+        _setVal('sc-trk-edit-debit', sum.toFixed(2));
+      });
+    });
+  }
+
+  async function saveEntryFillEdits() {
+    const trade = sc.activeTrade;
+    if (!trade) return;
+    const legPrices = {};
+    document.querySelectorAll('#sc-trk-edit-legs .sc-edit-leg-px').forEach((el) => {
+      const val = parseFloat(el.value);
+      if (!isNaN(val) && val >= 0) legPrices[el.dataset.scEditLeg] = val;
+    });
+    const debitVal = parseFloat(document.getElementById('sc-trk-edit-debit')?.value);
+    const notesVal = document.getElementById('sc-trk-edit-notes')?.value || '';
+    const stEl = document.getElementById('sc-trk-action-status');
+    try {
+      const body = {
+        leg_entry_prices: legPrices,
+        notes: notesVal,
+      };
+      if (!isNaN(debitVal)) body.entry_debit_pts = debitVal;
+      const resp = await fetch(`/api/spread-trades/${encodeURIComponent(trade.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.status !== 'ok') throw new Error(data.detail || `HTTP ${resp.status}`);
+      sc.activeTrade = data.trade;
+      sc.lockedEntryDebitPts = Number(data.trade.entry_debit_pts);
+      _tb()?.syncTrades(data.trades, { updatedTradeId: data.trade?.id });
+      document.getElementById('sc-trk-edit-box')?.classList.add('hidden');
+      if (stEl) {
+        stEl.textContent = 'Entry fill updated';
+        stEl.className = 'text-[10px] sc-mono-num text-emerald-300 mr-1';
+        stEl.classList.remove('hidden');
+      }
+      recalculateAll();
+    } catch (err) {
+      if (stEl) {
+        stEl.textContent = err.message || 'Update failed';
+        stEl.className = 'text-[10px] sc-mono-num text-rose-300 mr-1';
+        stEl.classList.remove('hidden');
+      }
+    }
+  }
+
+  function handleCloseOrReopenClick() {
+    const trade = sc.activeTrade;
+    if (!trade) return;
+    if (trade.status === 'closed') {
+      reopenTrade(trade.id);
+      return;
+    }
+    const box = document.getElementById('sc-trk-close-box');
+    if (!box) return;
+    document.getElementById('sc-trk-edit-box')?.classList.add('hidden');
+    const wasHidden = box.classList.contains('hidden');
+    box.classList.toggle('hidden', !wasHidden);
+    if (!wasHidden) return;
+    const estVal = sc.liveMarkState ? sc.liveMarkState.liveSpreadValPts : trade.entry_debit_pts;
+    _setVal('sc-trk-close-val', Number(estVal || 0).toFixed(2));
+    const updatePreview = () => {
+      const ev = parseFloat(document.getElementById('sc-trk-close-val')?.value);
+      if (isNaN(ev)) return;
+      const pnlUsd = (ev - Number(trade.entry_debit_pts || 0)) * MULTIPLIER * Math.max(1, Number(trade.qty || 1));
+      _setText('sc-trk-close-preview', `Realized P&L: ${fmtDollar(pnlUsd)}`);
+    };
+    updatePreview();
+    document.getElementById('sc-trk-close-val').oninput = updatePreview;
+  }
+
+  async function confirmCloseTrade() {
+    const trade = sc.activeTrade;
+    if (!trade) return;
+    const exitVal = parseFloat(document.getElementById('sc-trk-close-val')?.value);
+    if (isNaN(exitVal)) return;
+    const stEl = document.getElementById('sc-trk-action-status');
+    try {
+      const resp = await fetch(`/api/spread-trades/${encodeURIComponent(trade.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'closed', close_spread_val_pts: exitVal }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.status !== 'ok') throw new Error(data.detail || `HTTP ${resp.status}`);
+      sc.activeTrade = data.trade;
+      _tb()?.syncTrades(data.trades, { updatedTradeId: data.trade?.id });
+      document.getElementById('sc-trk-close-box')?.classList.add('hidden');
+      if (stEl) {
+        stEl.textContent = 'Trade closed';
+        stEl.className = 'text-[10px] sc-mono-num text-amber-300 mr-1';
+        stEl.classList.remove('hidden');
+      }
+      recalculateAll();
+    } catch (err) {
+      if (stEl) {
+        stEl.textContent = err.message || 'Close failed';
+        stEl.className = 'text-[10px] sc-mono-num text-rose-300 mr-1';
+        stEl.classList.remove('hidden');
+      }
+    }
+  }
+
+  async function reopenTrade(tradeId) {
+    const stEl = document.getElementById('sc-trk-action-status');
+    try {
+      const resp = await fetch(`/api/spread-trades/${encodeURIComponent(tradeId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'open' }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.status !== 'ok') throw new Error(data.detail || `HTTP ${resp.status}`);
+      sc.activeTrade = data.trade;
+      _tb()?.syncTrades(data.trades, { updatedTradeId: data.trade?.id });
+      if (stEl) {
+        stEl.textContent = 'Trade reopened';
+        stEl.className = 'text-[10px] sc-mono-num text-emerald-300 mr-1';
+        stEl.classList.remove('hidden');
+      }
+      recalculateAll();
+    } catch (err) {
+      if (stEl) {
+        stEl.textContent = err.message || 'Reopen failed';
+        stEl.className = 'text-[10px] sc-mono-num text-rose-300 mr-1';
+        stEl.classList.remove('hidden');
+      }
+    }
   }
 
   async function fetchLiveMids() {
@@ -1013,11 +1722,16 @@
     document.getElementById('modal-spread-calc')?.classList.add('hidden');
   }
 
-  function open(ctx) {
+  function setContextProvider(fn) {
+    sc.contextProvider = typeof fn === 'function' ? fn : null;
+  }
+
+  function _seedContext(ctx) {
     const optData = ctx && ctx.optTsData ? ctx.optTsData : null;
     const snap = optData && optData.snapshot ? optData.snapshot : null;
     const ptsRaw = (snap && Array.isArray(snap.points)) ? snap.points : [];
     const selSlots = Array.isArray(ctx && ctx.selectedSlots) ? ctx.selectedSlots : [];
+    sc.launchSource = (ctx && ctx.source) || 'Term Structure';
 
     // Collect cached 25d smile data from inspected slots
     sc.skewByKey = {};
@@ -1052,19 +1766,24 @@
       });
 
     if (!sc.expirations.length) {
-      // Fallback placeholder if snapshot hasn't arrived yet
-      const fallbackSpot = Number((ctx && ctx.liveSpot) || 7200);
+      const fallbackSpot = Number((ctx && ctx.liveSpot) || (_tb() ? _tb().getLiveSpot() : 7200) || 7200);
       sc.expirations = [
         { key: 'FRONT_SPXW', exp: '', iso_date: 'Front 1D', dte_days: 1, dteFrac: 1.4, trading_class: 'SPXW', settlement: 'PM', atm_iv: 22.0, atm_iv_var: 22.0, base_iv_var: 19.0, fiv_var: 22.0, atm_strike: Math.round(fallbackSpot / 5) * 5, mid: null, catalyst: '' },
         { key: 'BACK_SPXW',  exp: '', iso_date: 'Back 14D', dte_days: 14, dteFrac: 14.0, trading_class: 'SPXW', settlement: 'PM', atm_iv: 18.5, atm_iv_var: 18.5, base_iv_var: 18.0, fiv_var: 18.0, atm_strike: Math.round(fallbackSpot / 5) * 5, mid: null, catalyst: '' },
       ];
     }
 
-    const spotVal = Number((ctx && ctx.liveSpot) || (snap && snap.spot) || 7200);
+    const spotVal = Number((ctx && ctx.liveSpot) || (snap && snap.spot) || (_tb() ? _tb().getLiveSpot() : 7200) || 7200);
     sc.spot = +(spotVal.toFixed(2));
     if (ctx && typeof ctx.spotVolBeta === 'number' && isFinite(ctx.spotVolBeta) && Math.abs(ctx.spotVolBeta) > 0.1) {
       sc.spotVolBeta = Math.min(3.0, Math.max(0.4, +Math.abs(ctx.spotVolBeta).toFixed(2)));
     }
+    return { snap, selSlots };
+  }
+
+  function open(ctx) {
+    const effectiveCtx = ctx || (typeof sc.contextProvider === 'function' ? sc.contextProvider() : {});
+    const { snap, selSlots } = _seedContext(effectiveCtx);
 
     _populateExpiryDropdowns();
 
@@ -1101,6 +1820,8 @@
     sc.spotMovePct = 0.0;
     sc.evalTimePct = 55;
     document.getElementById('sc-fetch-status')?.classList.add('hidden');
+    document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    exitTrackingMode(true);
 
     applyPreset(sc.activePreset || 'atm_call_cal');
     syncInputsFromState();
@@ -1108,6 +1829,15 @@
 
     sc.isOpen = true;
     document.getElementById('modal-spread-calc')?.classList.remove('hidden');
+    requestAnimationFrame(() => resizeCanvas());
+  }
+
+  function openSavedTrade(tradeOrId, ctx) {
+    const effectiveCtx = ctx || (typeof sc.contextProvider === 'function' ? sc.contextProvider() : {});
+    _seedContext(effectiveCtx);
+    sc.isOpen = true;
+    document.getElementById('modal-spread-calc')?.classList.remove('hidden');
+    loadTradeIntoTracker(tradeOrId);
     requestAnimationFrame(() => resizeCanvas());
   }
 
@@ -1127,6 +1857,7 @@
 
     document.querySelectorAll('.sc-preset-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (sc.activeTrade) exitTrackingMode(true);
         applyPreset(btn.dataset.scPreset);
         syncInputsFromState();
         recalculateAll();
@@ -1134,6 +1865,7 @@
     });
 
     const onExpChange = () => {
+      if (sc.activeTrade) exitTrackingMode(true);
       sc.frontKey = document.getElementById('sc-select-front-exp')?.value || sc.frontKey;
       sc.backKey = document.getElementById('sc-select-back-exp')?.value || sc.backKey;
       const fExp = _getExpByKey(sc.frontKey);
@@ -1201,7 +1933,7 @@
       ['sc-input-qty', 'qty', 1],
       ['sc-short-strike', 'shortStrike', 100],
       ['sc-short-iv', 'shortIV', 1],
-      ['sc-short-dte', 'shortDTE', 0.01],
+      ['sc-short-dte', 'shortDTE', 0],
       ['sc-long-strike', 'longStrike', 100],
       ['sc-long-iv', 'longIV', 1],
       ['sc-long-dte', 'longDTE', 0.1],
@@ -1267,6 +1999,43 @@
     });
 
     document.getElementById('sc-btn-fetch-mids')?.addEventListener('click', fetchLiveMids);
+    document.getElementById('sc-btn-save-trade')?.addEventListener('click', openSaveDrawer);
+    document.getElementById('sc-btn-cancel-save')?.addEventListener('click', () => {
+      document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    });
+    document.getElementById('sc-btn-confirm-save')?.addEventListener('click', confirmSaveTrade);
+
+    document.getElementById('sc-btn-trk-mark')?.addEventListener('click', () => refreshTradeMark(sc.activeTradeId));
+    document.getElementById('sc-btn-trk-edit')?.addEventListener('click', openEditEntryBox);
+    document.getElementById('sc-btn-trk-cancel-edit')?.addEventListener('click', () => {
+      document.getElementById('sc-trk-edit-box')?.classList.add('hidden');
+    });
+    document.getElementById('sc-btn-trk-save-edit')?.addEventListener('click', saveEntryFillEdits);
+    document.getElementById('sc-btn-trk-close')?.addEventListener('click', handleCloseOrReopenClick);
+    document.getElementById('sc-btn-trk-cancel-close')?.addEventListener('click', () => {
+      document.getElementById('sc-trk-close-box')?.classList.add('hidden');
+    });
+    document.getElementById('sc-btn-trk-confirm-close')?.addEventListener('click', confirmCloseTrade);
+    document.getElementById('sc-btn-trk-history')?.addEventListener('click', () => {
+      document.getElementById('sc-trk-history-box')?.classList.toggle('hidden');
+    });
+    document.getElementById('sc-btn-trk-exit')?.addEventListener('click', () => exitTrackingMode(false));
+
+    if (_tb()) {
+      _tb().registerCalculator('calendar_diagonal', (trade) => openSavedTrade(trade));
+    }
+    window.addEventListener('overvix:trades-changed', (ev) => {
+      if (!sc.activeTradeId) return;
+      const list = (ev.detail && ev.detail.trades) || [];
+      const found = list.find((t) => t.id === sc.activeTradeId);
+      if (!found) {
+        exitTrackingMode(!sc.isOpen);
+      } else {
+        sc.activeTrade = found;
+        sc.lockedEntryDebitPts = Number(found.entry_debit_pts);
+        if (sc.isOpen) _refreshTrackerBanner();
+      }
+    });
 
     const canvas = document.getElementById('sc-payoff-canvas');
     if (canvas) {
@@ -1289,5 +2058,5 @@
     });
   }
 
-  window.OvervixSpreadCalc = { init, open, close };
+  window.OvervixSpreadCalc = { init, open, close, openSavedTrade, setContextProvider };
 })();

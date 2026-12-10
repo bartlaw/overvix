@@ -8384,6 +8384,7 @@ function setupSwingDivControls() {
       e.stopPropagation();
       const vpPop = document.getElementById('popover-vol-playbook');
       if (vpPop) vpPop.classList.add('hidden');
+      document.getElementById('popover-trade-book')?.classList.add('hidden');
       popover.classList.toggle('hidden');
     });
     popover.addEventListener('click', (e) => e.stopPropagation());
@@ -8569,6 +8570,7 @@ function setupVolPlaybookControls() {
     e.stopPropagation();
     const sdPop = document.getElementById('popover-swing-div');
     if (sdPop) sdPop.classList.add('hidden');
+    document.getElementById('popover-trade-book')?.classList.add('hidden');
     pop.classList.toggle('hidden');
     if (!pop.classList.contains('hidden') && typeof loadTacticalSignal === 'function') {
       loadTacticalSignal();
@@ -9182,6 +9184,13 @@ function updateUI(data) {
       lastOvervixSignal = ov.is_overvixed;
       lastInversionSignal = ts.is_inverted;
     }
+  }
+
+  // Update global Trade Book pill live SPX spot
+  const useGthBook = (!data.is_historical && isGthEnabled && data.gth && (data.session_status === 'GTH_ACTIVE' || data.session_status === 'OVERNIGHT_ES_ONLY'));
+  const liveSpxBook = useGthBook ? data.gth?.synthetic_spx : mkt?.spx?.current;
+  if (window.OvervixTradeBook && typeof liveSpxBook === 'number' && liveSpxBook > 0) {
+    window.OvervixTradeBook.setLiveSpot(liveSpxBook);
   }
 
   // 4. KPI Cards
@@ -13178,25 +13187,28 @@ function setupOptTermStructureControls() {
 
   const btnCalc = document.getElementById('btn-optts-calc');
   const btnSkewCalc = document.getElementById('btn-optts-skew-calc');
-  const openCalcWithContext = () => {
-    if (!window.OvervixSpreadCalc) return;
+  const getSpreadCalcContext = (source = 'Term Structure') => {
     const hudSpot = parseFloat(document.getElementById('optts-hud-spot')?.textContent);
     const liveSpot = (optTsData && optTsData.snapshot && typeof optTsData.snapshot.spot === 'number')
       ? optTsData.snapshot.spot
       : (Number.isFinite(hudSpot) ? hudSpot : 7200);
     const slopeVal = parseFloat(document.getElementById('param-slope')?.textContent);
-    window.OvervixSpreadCalc.open({
+    return {
       optTsData,
       selectedSlots: optTsSelectedSlots,
       liveSpot,
       spotVolBeta: Number.isFinite(slopeVal) ? slopeVal : undefined,
-    });
+      source,
+    };
   };
+  if (window.OvervixSpreadCalc && typeof window.OvervixSpreadCalc.setContextProvider === 'function') {
+    window.OvervixSpreadCalc.setContextProvider(() => getSpreadCalcContext('Trade Book'));
+  }
   if (btnCalc) {
-    btnCalc.addEventListener('click', openCalcWithContext);
+    btnCalc.addEventListener('click', () => window.OvervixSpreadCalc?.open(getSpreadCalcContext('Term Structure')));
   }
   if (btnSkewCalc) {
-    btnSkewCalc.addEventListener('click', openCalcWithContext);
+    btnSkewCalc.addEventListener('click', () => window.OvervixSpreadCalc?.open(getSpreadCalcContext('Skew Inspector')));
   }
   if (btnSkewClear) {
     btnSkewClear.addEventListener('click', () => {
@@ -13534,6 +13546,7 @@ window.addEventListener('DOMContentLoaded', () => {
   setupSwingDivControls();
   setupVolPlaybookControls();
   setupOptTermStructureControls();
+  if (window.OvervixTradeBook) window.OvervixTradeBook.init();
   if (window.OvervixSpreadCalc) window.OvervixSpreadCalc.init();
   setupTacticalSignalControls();
   setupChartFullscreenButtons();

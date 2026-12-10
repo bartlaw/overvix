@@ -26,7 +26,9 @@ import argparse
 import asyncio
 import warnings
 import webbrowser
-from datetime import datetime, timedelta, time as dtime
+import uuid
+import threading
+from datetime import date, datetime, timedelta, time as dtime, timezone
 from typing import List, Dict, Any, Optional
 from contextlib import asynccontextmanager
 import pickle
@@ -116,6 +118,7 @@ from term_structure_engine import (
     DEFAULT_DIV_YIELD,
     DEFAULT_RF_RATE,
     select_term_structure_expirations,
+    is_term_structure_expiry_eligible,
     select_atm_strike,
     select_bracketing_strikes,
     interpolate_at_forward,
@@ -150,6 +153,8 @@ DEFAULT_FAIR_VIX_BLEND = "r2_weighted"
 COMMON_IBKR_PORTS = [7496, 7497, 4001, 4002]
 CACHE_PATH = os.path.join(os.path.dirname(__file__), 'data', 'history_cache.pkl')
 USER_CONFIG_PATH = os.path.join(os.path.dirname(__file__), 'data', 'user_config.json')
+SAVED_TRADES_PATH = os.path.join(os.path.dirname(__file__), 'data', 'saved_trades.json')
+_saved_trades_lock = threading.Lock()
 ET_TZ = pytz.timezone('US/Eastern')
 
 
@@ -7215,6 +7220,129 @@ class CustomQuotesRequest(BaseModel):
     legs: List[CustomLegQuoteSpec]
 
 
+class SpreadTradeLegSpec(BaseModel):
+    id: str
+    side: int
+    ratio: int = 1
+    bucket: str = "front"
+    right: str
+    exp: str = ""
+    iso_date: str
+    trading_class: str = "SPXW"
+    settlement: str = "PM"
+    strike: float
+    entry_iv: float
+    entry_dte: float
+    entry_price: float
+    entry_price_source: str = "theo"
+    settled_price: Optional[float] = None
+
+
+class SpreadTradeCreateRequest(BaseModel):
+    name: str
+    notes: Optional[str] = ""
+    strategy: str = "Calendar"
+    source: str = "Term Structure"
+    calculator_type: str = "calendar_diagonal"
+    underlying: str = "SPX"
+    mode: str = "single"
+    type: str = "call"
+    qty: int = 1
+    entry_spot: float
+    entry_debit_pts: float
+    entry_greeks: Optional[Dict[str, float]] = None
+    legs: List[SpreadTradeLegSpec]
+
+
+class SpreadTradeUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    notes: Optional[str] = None
+    status: Optional[str] = None
+    entry_debit_pts: Optional[float] = None
+    leg_entry_prices: Optional[Dict[str, float]] = None
+    leg_settled_prices: Optional[Dict[str, Optional[float]]] = None
+    close_spread_val_pts: Optional[float] = None
+    append_snapshot: Optional[Dict[str, Any]] = None
+
+
+def _load_saved_trades() -> List[Dict[str, Any]]:
+    with _saved_trades_lock:
+        if not os.path.exists(SAVED_TRADES_PATH):
+            return []
+        try:
+            with open(SAVED_TRADES_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except Exception as e:
+            print(f" [Saved Trades] Load error: {e}")
+            return []
+
+
+def _save_saved_trades(trades: List[Dict[str, Any]]) -> None:
+    os.makedirs(os.path.dirname(SAVED_TRADES_PATH), exist_ok=True)
+    tmp_path = f"{SAVED_TRADES_PATH}.tmp"
+    with _saved_trades_lock:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(trades, f, indent=2)
+        os.replace(tmp_path, SAVED_TRADES_PATH)
+
+
+def _calc_leg_rem_dte_et(exp_or_iso: str, trading_class: str, now_et: datetime) -> float:
+    clean = str(exp_or_iso or "").replace("-", "").strip()[:8]
+    if len(clean) != 8 or not clean.isdigit():
+        return 0.0
+    try:
+        exp_d = datetime.strptime(clean, "%Y%m%d").date()
+        close_t = dtime(9, 30) if str(trading_class or "").upper() == "SPX" else dtime(16, 0)
+        exp_dt_et = ET_TZ.localize(datetime.combine(exp_d, close_t))
+        return max(0.0, (exp_dt_et - now_et).total_seconds() / 86400.0)
+    except Exception:
+        return 0.0
+
+
+def _recompute_trade_pnls(trade: Dict[str, Any]) -> None:
+    qty = max(1, int(trade.get("qty") or 1))
+    entry_debit_pts = float(trade.get("entry_debit_pts") or 0.0)
+    trade["entry_debit_pts"] = round(entry_debit_pts, 4)
+    trade["entry_debit_usd"] = round(entry_debit_pts * 100.0 * qty, 2)
+    cost_base = max(1.0, abs(entry_debit_pts))
+
+    for snap in (trade.get("snapshots") or []):
+        if not isinstance(snap, dict):
+            continue
+        s_val = float(snap.get("spread_val_pts") or 0.0)
+        pnl_pts = s_val - entry_debit_pts
+        snap["spread_val_pts"] = round(s_val, 4)
+        snap["pnl_pts"] = round(pnl_pts, 4)
+        snap["pnl_usd"] = round(pnl_pts * 100.0 * qty, 2)
+        snap["roi_pct"] = round((pnl_pts / cost_base) * 100.0, 2)
+
+    if trade.get("status") == "closed" and trade.get("close_spread_val_pts") is not None:
+        c_val = float(trade["close_spread_val_pts"])
+        r_pts = c_val - entry_debit_pts
+        trade["close_spread_val_pts"] = round(c_val, 4)
+        trade["realized_pnl_pts"] = round(r_pts, 4)
+        trade["realized_pnl_usd"] = round(r_pts * 100.0 * qty, 2)
+        trade["realized_roi_pct"] = round((r_pts / cost_base) * 100.0, 2)
+    elif trade.get("status") != "closed":
+        trade.pop("closed_at_et", None)
+        trade.pop("close_spread_val_pts", None)
+        trade.pop("realized_pnl_pts", None)
+        trade.pop("realized_pnl_usd", None)
+        trade.pop("realized_roi_pct", None)
+
+
+def _sort_saved_trades(trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted(
+        trades,
+        key=lambda t: (0 if t.get("status") == "open" else 1, -(datetime.fromisoformat(t["created_at_utc"]).timestamp() if t.get("created_at_utc") else 0.0)),
+    )
+
+
+def _count_open_trades(trades: List[Dict[str, Any]]) -> int:
+    return sum(1 for t in trades if t.get("status") == "open")
+
+
 def _build_opt_ts_api_response(include_opex: bool = True) -> Dict[str, Any]:
     """Build enriched /api/term-structure/options response with live-merged macro & custom events."""
     now_et = datetime.now(ET_TZ)
@@ -7247,6 +7375,17 @@ def _build_opt_ts_api_response(include_opex: bool = True) -> Dict[str, Any]:
 
     cur_sess = (snap.get("session_date") if isinstance(snap, dict) else None) or state.active_session_date or now_et.strftime("%Y-%m-%d")
     prev_close = get_prev_close_snapshot(cur_sess)
+    if isinstance(prev_close, dict) and isinstance(prev_close.get("points"), list):
+        filtered_prev_pts = []
+        for p_pc in prev_close["points"]:
+            try:
+                pc_d = date.fromisoformat(str(p_pc["iso_date"])[:10])
+                pc_dte = int(p_pc.get("dte_days") or 0)
+                if is_term_structure_expiry_eligible(pc_d, pc_dte, str(p_pc.get("settlement") or "PM")):
+                    filtered_prev_pts.append(p_pc)
+            except Exception:
+                filtered_prev_pts.append(p_pc)
+        prev_close = {**prev_close, "points": filtered_prev_pts}
 
     nyse_holidays_in_range: List[str] = []
     try:
@@ -7324,6 +7463,360 @@ async def post_option_term_structure_quotes(req: CustomQuotesRequest):
             code = int(res.get("http_status") or 503)
             return JSONResponse(status_code=code, content={"status": "error", "detail": res.get("detail") or "Unable to fetch custom quotes."})
         return _sanitize_json_floats(res)
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.get("/api/spread-trades")
+async def list_spread_trades():
+    trades = _sort_saved_trades(_load_saved_trades())
+    return _sanitize_json_floats({
+        "status": "ok",
+        "trades": trades,
+        "open_count": _count_open_trades(trades),
+    })
+
+
+@app.post("/api/spread-trades")
+async def create_spread_trade(req: SpreadTradeCreateRequest):
+    try:
+        legs_raw = [leg.model_dump() for leg in (req.legs or [])]
+        if not (1 <= len(legs_raw) <= 4):
+            return JSONResponse(status_code=400, content={"status": "error", "detail": "Trade must have 1 to 4 option legs."})
+        for leg_r in legs_raw:
+            leg_r["ratio"] = max(1, int(leg_r.get("ratio") or 1))
+        qty = max(1, int(req.qty or 1))
+        name = (req.name or "").strip()[:80]
+        if not name:
+            return JSONResponse(status_code=400, content={"status": "error", "detail": "Trade name is required."})
+
+        now_utc = datetime.now(timezone.utc)
+        now_et = now_utc.astimezone(ET_TZ)
+        all_dtes = [float(l["entry_dte"]) for l in legs_raw]
+        front_dtes = [float(l["entry_dte"]) for l in legs_raw if l.get("bucket") == "front"]
+        back_dtes = [float(l["entry_dte"]) for l in legs_raw if l.get("bucket") == "back"]
+
+        entry_debit_pts = float(req.entry_debit_pts)
+        init_snap = {
+            "ts_utc": now_utc.isoformat(),
+            "as_of_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
+            "spot": round(float(req.entry_spot), 2),
+            "spread_val_pts": round(entry_debit_pts, 4),
+            "pnl_pts": 0.0,
+            "pnl_usd": 0.0,
+            "roi_pct": 0.0,
+            "front_dte_rem": round(min(front_dtes) if front_dtes else min(all_dtes), 3),
+            "back_dte_rem": round(max(back_dtes) if back_dtes else max(all_dtes), 3),
+            "source": "entry",
+            "legs": [
+                {
+                    "id": l["id"],
+                    "mid": round(float(l["entry_price"]), 4),
+                    "bid": None,
+                    "ask": None,
+                    "iv": round(float(l["entry_iv"]), 2),
+                    "delta": None,
+                    "dte_rem": round(float(l["entry_dte"]), 3),
+                    "expired": False,
+                    "source": l.get("entry_price_source") or "theo",
+                }
+                for l in legs_raw
+            ],
+        }
+
+        trade = {
+            "id": uuid.uuid4().hex[:10],
+            "name": name,
+            "notes": (req.notes or "").strip()[:500],
+            "strategy": (req.strategy or "Calendar").strip()[:40],
+            "source": (req.source or "Term Structure").strip()[:40],
+            "calculator_type": (req.calculator_type or "calendar_diagonal").strip()[:40],
+            "underlying": (req.underlying or "SPX").strip().upper()[:12],
+            "status": "open",
+            "mode": req.mode if req.mode in ("single", "double", "custom") else "single",
+            "type": req.type if req.type in ("call", "put", "mixed") else "call",
+            "qty": qty,
+            "created_at_utc": now_utc.isoformat(),
+            "created_at_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
+            "entry_spot": round(float(req.entry_spot), 2),
+            "entry_debit_pts": round(entry_debit_pts, 4),
+            "entry_debit_usd": round(entry_debit_pts * 100.0 * qty, 2),
+            "entry_greeks": req.entry_greeks or {},
+            "legs": legs_raw,
+            "snapshots": [init_snap],
+        }
+        _recompute_trade_pnls(trade)
+
+        trades = _load_saved_trades()
+        trades.append(trade)
+        _save_saved_trades(trades)
+        sorted_trades = _sort_saved_trades(trades)
+        return _sanitize_json_floats({
+            "status": "ok",
+            "trade": trade,
+            "trades": sorted_trades,
+            "open_count": _count_open_trades(sorted_trades),
+        })
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.patch("/api/spread-trades/{trade_id}")
+async def update_spread_trade(trade_id: str, req: SpreadTradeUpdateRequest):
+    try:
+        trades = _load_saved_trades()
+        trade = next((t for t in trades if t.get("id") == trade_id), None)
+        if not trade:
+            return JSONResponse(status_code=404, content={"status": "error", "detail": f"Trade '{trade_id}' not found."})
+
+        if req.name is not None and req.name.strip():
+            trade["name"] = req.name.strip()[:80]
+        if req.notes is not None:
+            trade["notes"] = req.notes.strip()[:500]
+
+        if isinstance(req.leg_entry_prices, dict):
+            for leg in (trade.get("legs") or []):
+                lid = leg.get("id")
+                if lid in req.leg_entry_prices and req.leg_entry_prices[lid] is not None:
+                    try:
+                        val = max(0.0, float(req.leg_entry_prices[lid]))
+                        leg["entry_price"] = round(val, 4)
+                        leg["entry_price_source"] = "manual"
+                    except (TypeError, ValueError):
+                        pass
+            computed_deb = sum(int(l.get("side") or 0) * max(1, int(l.get("ratio") or 1)) * float(l.get("entry_price") or 0.0) for l in (trade.get("legs") or []))
+            trade["entry_debit_pts"] = round(computed_deb, 4)
+
+            snaps = trade.get("snapshots") or []
+            if snaps and isinstance(snaps[0], dict) and snaps[0].get("source") == "entry":
+                snaps[0]["spread_val_pts"] = round(computed_deb, 4)
+                leg_px_map = {l["id"]: float(l.get("entry_price") or 0.0) for l in (trade.get("legs") or [])}
+                for sl in (snaps[0].get("legs") or []):
+                    if sl.get("id") in leg_px_map:
+                        sl["mid"] = round(leg_px_map[sl["id"]], 4)
+                        sl["source"] = "manual"
+
+        if req.entry_debit_pts is not None:
+            trade["entry_debit_pts"] = round(float(req.entry_debit_pts), 4)
+            snaps = trade.get("snapshots") or []
+            if snaps and isinstance(snaps[0], dict) and snaps[0].get("source") == "entry" and not req.leg_entry_prices:
+                snaps[0]["spread_val_pts"] = round(float(req.entry_debit_pts), 4)
+
+        if isinstance(req.leg_settled_prices, dict):
+            for leg in (trade.get("legs") or []):
+                lid = leg.get("id")
+                if lid in req.leg_settled_prices:
+                    sv = req.leg_settled_prices[lid]
+                    leg["settled_price"] = round(max(0.0, float(sv)), 4) if sv is not None else None
+
+        if req.status is not None:
+            st = req.status.strip().lower()
+            if st == "closed":
+                now_et = datetime.now(ET_TZ)
+                trade["status"] = "closed"
+                trade["closed_at_et"] = now_et.strftime("%Y-%m-%d %H:%M ET")
+                if req.close_spread_val_pts is not None:
+                    trade["close_spread_val_pts"] = round(float(req.close_spread_val_pts), 4)
+                elif trade.get("snapshots"):
+                    trade["close_spread_val_pts"] = float(trade["snapshots"][-1].get("spread_val_pts") or 0.0)
+                else:
+                    trade["close_spread_val_pts"] = float(trade.get("entry_debit_pts") or 0.0)
+            elif st == "open":
+                trade["status"] = "open"
+
+        if isinstance(req.append_snapshot, dict):
+            snaps = trade.setdefault("snapshots", [])
+            snaps.append(dict(req.append_snapshot))
+            if len(snaps) > 200:
+                trade["snapshots"] = [snaps[0]] + snaps[-199:]
+
+        _recompute_trade_pnls(trade)
+        _save_saved_trades(trades)
+        sorted_trades = _sort_saved_trades(trades)
+        return _sanitize_json_floats({
+            "status": "ok",
+            "trade": trade,
+            "trades": sorted_trades,
+            "open_count": _count_open_trades(sorted_trades),
+        })
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.post("/api/spread-trades/{trade_id}/mark")
+async def mark_spread_trade(trade_id: str):
+    try:
+        trades = _load_saved_trades()
+        trade = next((t for t in trades if t.get("id") == trade_id), None)
+        if not trade:
+            return JSONResponse(status_code=404, content={"status": "error", "detail": f"Trade '{trade_id}' not found."})
+
+        now_utc = datetime.now(timezone.utc)
+        now_et = now_utc.astimezone(ET_TZ)
+        legs = trade.get("legs") or []
+        prev_snaps = trade.get("snapshots") or []
+        prev_leg_map = {}
+        if prev_snaps and isinstance(prev_snaps[-1], dict):
+            for pl in (prev_snaps[-1].get("legs") or []):
+                if isinstance(pl, dict) and pl.get("id"):
+                    prev_leg_map[pl["id"]] = pl
+
+        rem_dtes: Dict[str, float] = {}
+        live_req_legs: List[Dict[str, Any]] = []
+        for leg in legs:
+            lid = leg.get("id")
+            exp_s = str(leg.get("exp") or leg.get("iso_date") or "").replace("-", "").strip()[:8]
+            tc = str(leg.get("trading_class") or "SPXW").upper()
+            rem = _calc_leg_rem_dte_et(exp_s, tc, now_et)
+            rem_dtes[lid] = rem
+            if rem > 0 and len(exp_s) == 8 and exp_s.isdigit():
+                live_req_legs.append({
+                    "id": lid,
+                    "exp": exp_s,
+                    "trading_class": tc,
+                    "strike": float(leg.get("strike") or 0.0),
+                    "right": str(leg.get("right") or "C").upper()[:1],
+                })
+
+        quotes_map: Dict[str, Dict[str, Any]] = {}
+        spot_ref: Optional[float] = None
+        if live_req_legs:
+            q_res = await fetch_custom_option_quotes(state.ib, live_req_legs)
+            if q_res.get("status") != "ok":
+                code = int(q_res.get("http_status") or 503)
+                return JSONResponse(status_code=code, content={"status": "error", "detail": q_res.get("detail") or "Unable to fetch live IBKR marks."})
+            quotes_map = q_res.get("quotes") or {}
+            spot_ref = q_res.get("spot_ref")
+
+        if not spot_ref or spot_ref <= 0:
+            spot_ref, _ = _resolve_live_spx_ref_spot()
+        if not spot_ref or spot_ref <= 0:
+            return JSONResponse(status_code=503, content={"status": "error", "detail": "Live SPX spot unavailable to mark trade."})
+
+        warnings_list: List[str] = []
+        snap_legs: List[Dict[str, Any]] = []
+        spread_val_pts = 0.0
+        any_expired = False
+        live_priced_count = 0
+
+        for leg in legs:
+            lid = leg.get("id")
+            rem = rem_dtes.get(lid, 0.0)
+            strike = float(leg.get("strike") or 0.0)
+            right = str(leg.get("right") or "C").upper()[:1]
+            side = int(leg.get("side") or 1) * max(1, int(leg.get("ratio") or 1))
+            prev_l = prev_leg_map.get(lid, {})
+
+            if rem <= 0:
+                any_expired = True
+                if leg.get("settled_price") is not None:
+                    px = float(leg["settled_price"])
+                    src = "settled"
+                else:
+                    px = max(0.0, float(spot_ref) - strike) if right == "C" else max(0.0, strike - float(spot_ref))
+                    src = "intrinsic"
+                snap_legs.append({
+                    "id": lid,
+                    "mid": round(px, 4),
+                    "bid": None,
+                    "ask": None,
+                    "iv": 0.0,
+                    "delta": (1.0 if float(spot_ref) > strike else 0.0) if right == "C" else (-1.0 if float(spot_ref) < strike else 0.0),
+                    "dte_rem": 0.0,
+                    "expired": True,
+                    "source": src,
+                })
+                spread_val_pts += side * px
+            else:
+                q = quotes_map.get(lid) or {}
+                q_mid = q.get("mid")
+                if not q.get("error") and isinstance(q_mid, (int, float)) and q_mid >= 0:
+                    px = float(q_mid)
+                    live_priced_count += 1
+                    snap_legs.append({
+                        "id": lid,
+                        "mid": round(px, 4),
+                        "bid": round(float(q["bid"]), 4) if isinstance(q.get("bid"), (int, float)) else None,
+                        "ask": round(float(q["ask"]), 4) if isinstance(q.get("ask"), (int, float)) else None,
+                        "iv": round(float(q["iv"]), 2) if isinstance(q.get("iv"), (int, float)) else float(leg.get("entry_iv") or 18.0),
+                        "delta": round(float(q["delta"]), 3) if isinstance(q.get("delta"), (int, float)) else None,
+                        "dte_rem": round(rem, 3),
+                        "expired": False,
+                        "source": "ibkr",
+                    })
+                    spread_val_pts += side * px
+                else:
+                    err_msg = q.get("error") or f"No live mid for {int(round(strike))}{right}"
+                    warnings_list.append(err_msg)
+                    fallback_px = float(prev_l.get("mid") if isinstance(prev_l.get("mid"), (int, float)) else leg.get("entry_price") or 0.0)
+                    snap_legs.append({
+                        "id": lid,
+                        "mid": round(fallback_px, 4),
+                        "bid": None,
+                        "ask": None,
+                        "iv": prev_l.get("iv") or leg.get("entry_iv"),
+                        "delta": prev_l.get("delta"),
+                        "dte_rem": round(rem, 3),
+                        "expired": False,
+                        "source": "carried",
+                    })
+                    spread_val_pts += side * fallback_px
+
+        if live_req_legs and live_priced_count == 0 and not any_expired:
+            detail_msg = warnings_list[0] if warnings_list else "IBKR returned no live option mids for this trade."
+            return JSONResponse(status_code=502, content={"status": "error", "detail": detail_msg})
+
+        all_rems = [rem_dtes[l["id"]] for l in legs if l.get("id") in rem_dtes]
+        front_rems = [rem_dtes[l["id"]] for l in legs if l.get("bucket") == "front"]
+        back_rems = [rem_dtes[l["id"]] for l in legs if l.get("bucket") == "back"]
+        snap = {
+            "ts_utc": now_utc.isoformat(),
+            "as_of_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
+            "spot": round(float(spot_ref), 2),
+            "spread_val_pts": round(spread_val_pts, 4),
+            "pnl_pts": 0.0,
+            "pnl_usd": 0.0,
+            "roi_pct": 0.0,
+            "front_dte_rem": round(min(front_rems) if front_rems else (min(all_rems) if all_rems else 0.0), 3),
+            "back_dte_rem": round(max(back_rems) if back_rems else (max(all_rems) if all_rems else 0.0), 3),
+            "source": "ibkr_partial" if (any_expired or warnings_list) else "ibkr",
+            "legs": snap_legs,
+        }
+        snaps = trade.setdefault("snapshots", [])
+        snaps.append(snap)
+        if len(snaps) > 200:
+            trade["snapshots"] = [snaps[0]] + snaps[-199:]
+
+        _recompute_trade_pnls(trade)
+        _save_saved_trades(trades)
+        sorted_trades = _sort_saved_trades(trades)
+        return _sanitize_json_floats({
+            "status": "ok",
+            "trade": trade,
+            "snapshot": snaps[-1],
+            "warnings": warnings_list,
+            "trades": sorted_trades,
+            "open_count": _count_open_trades(sorted_trades),
+        })
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.delete("/api/spread-trades/{trade_id}")
+async def delete_spread_trade(trade_id: str):
+    try:
+        trades = _load_saved_trades()
+        new_trades = [t for t in trades if t.get("id") != trade_id]
+        if len(new_trades) == len(trades):
+            return JSONResponse(status_code=404, content={"status": "error", "detail": f"Trade '{trade_id}' not found."})
+        _save_saved_trades(new_trades)
+        sorted_trades = _sort_saved_trades(new_trades)
+        return _sanitize_json_floats({
+            "status": "ok",
+            "deleted_id": trade_id,
+            "trades": sorted_trades,
+            "open_count": _count_open_trades(sorted_trades),
+        })
     except Exception as ex:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
 
