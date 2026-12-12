@@ -7923,6 +7923,7 @@ function updateOvervixArtifactUI(activeOv, vixPtChg) {
     amber: 'bg-amber-950/90 text-amber-300 border border-amber-700 font-bold',
     purple: 'bg-purple-950/90 text-purple-300 border border-purple-700 font-bold',
     emerald: 'bg-emerald-950/90 text-emerald-300 border border-emerald-700 font-bold',
+    cyan: 'bg-cyan-950/90 text-cyan-300 border border-cyan-700 font-bold',
     slate: 'bg-slate-800 text-slate-300 border border-slate-700 font-semibold',
   };
   const badgeStyle = toneBadgeMap[conf.tone] || toneBadgeMap.slate;
@@ -7952,7 +7953,7 @@ function updateOvervixArtifactUI(activeOv, vixPtChg) {
       futPart = `3M ${fmtPts(conf.conf_pt_change)}`;
     }
     subEl.textContent = `${calPart} · ${futPart}`;
-    subEl.className = `text-[9px] font-mono mt-0.5 truncate ${conf.tone === 'amber' ? 'text-amber-300 font-semibold' : (conf.tone === 'purple' ? 'text-purple-300 font-semibold' : (calMode === 'calendar_clean' ? 'text-emerald-300' : 'text-slate-400'))}`;
+    subEl.className = `text-[9px] font-mono mt-0.5 truncate ${conf.tone === 'amber' ? 'text-amber-300 font-semibold' : (conf.tone === 'purple' ? 'text-purple-300 font-semibold' : (conf.tone === 'cyan' ? 'text-cyan-300 font-semibold' : (calMode === 'calendar_clean' ? 'text-emerald-300' : 'text-slate-400')))}`;
   }
 
   if (popSessTag) {

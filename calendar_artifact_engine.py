@@ -585,6 +585,24 @@ def evaluate_overvix_confirmation(
             f"Genuine vol repricing: Spot ({raw_res:+.2f}) is confirmed by {source} "
             f"({conf_pt_change:+.2f} pts, {source}-implied residual {fut_residual_pts:+.2f})."
         )
+    elif divergence_pts <= -0.75:
+        status = "SPOT_CRUSH"
+        badge = "SPOT CRUSH"
+        short_badge = "CRUSH"
+        tone = "cyan"
+        desc = (
+            f"Spot VIX ({raw_res:+.2f}) trails {source}-implied residual ({fut_residual_pts:+.2f}) "
+            f"by {divergence_pts:+.2f} pts (spot vol crush / lag; calendar {cal_pts:+.2f} pts)."
+        )
+    elif divergence_pts >= 0.75:
+        status = "SPOT_RICH"
+        badge = "SPOT RICH"
+        short_badge = "SPOT+"
+        tone = "amber"
+        desc = (
+            f"Spot VIX ({raw_res:+.2f}) is firmer than {source}-implied residual ({fut_residual_pts:+.2f}) "
+            f"by {divergence_pts:+.2f} pts (calendar {cal_pts:+.2f} pts)."
+        )
     else:
         status = "ALIGNED"
         badge = "ALIGNED"
