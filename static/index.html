@@ -2119,7 +2119,7 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">Payoff Profile vs. SPX Price</h3>
-                <p class="text-[11px] text-slate-400">Hover or drag across curve to inspect scenario P&amp;L and effective front/back IV</p>
+                <p class="text-[11px] text-slate-400">Hover curve to inspect P&amp;L &amp; IV &middot; Scroll wheel to zoom &middot; Double-click to reset</p>
               </div>
               <div class="flex flex-wrap items-center gap-3 text-[11px] sc-mono-num">
                 <span class="flex items-center gap-1.5 text-cyan-300"><span class="w-3 h-0.5 bg-cyan-400 rounded-full inline-block"></span> Scenario Eval</span>
@@ -2144,6 +2144,24 @@
                     <div class="flex justify-between gap-3"><span id="sc-tt-back-lbl" class="text-slate-400">Eff. Back IV:</span><span id="sc-tt-back-iv" class="text-amber-300">--%</span></div>
                   </div>
                 </div>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-2.5 pt-0.5 text-[11px] sc-mono-num">
+              <div class="flex items-center gap-2 flex-1 min-w-[220px]">
+                <span class="text-[10px] font-sans uppercase tracking-wider font-semibold text-slate-400 whitespace-nowrap">Spot Range</span>
+                <span class="text-[10px] text-slate-500 whitespace-nowrap">&plusmn;1%</span>
+                <input id="sc-slider-range" type="range" min="1.0" max="15.0" step="0.5" value="3.5" class="flex-1 min-w-[90px]" aria-label="Payoff chart spot range zoom" />
+                <span class="text-[10px] text-slate-500 whitespace-nowrap">&plusmn;15%</span>
+                <span id="sc-val-range" class="text-cyan-300 font-semibold whitespace-nowrap text-right">&plusmn;3.5%</span>
+              </div>
+              <div class="flex items-center gap-1 flex-wrap">
+                <button data-sc-range="1.5" type="button" class="sc-range-btn px-1.5 py-0.5 rounded text-[10px] border transition-all cursor-pointer">&plusmn;1.5%</button>
+                <button data-sc-range="3.5" type="button" class="sc-range-btn px-1.5 py-0.5 rounded text-[10px] border transition-all cursor-pointer">&plusmn;3.5%</button>
+                <button data-sc-range="6" type="button" class="sc-range-btn px-1.5 py-0.5 rounded text-[10px] border transition-all cursor-pointer">&plusmn;6%</button>
+                <button data-sc-range="10" type="button" class="sc-range-btn px-1.5 py-0.5 rounded text-[10px] border transition-all cursor-pointer">&plusmn;10%</button>
+                <button data-sc-range="15" type="button" class="sc-range-btn px-1.5 py-0.5 rounded text-[10px] border transition-all cursor-pointer">&plusmn;15%</button>
+                <button id="sc-btn-range-fit" type="button" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#0b0f19] text-amber-300 border border-amber-500/40 hover:border-amber-400 hover:bg-amber-500/15 transition-all cursor-pointer" title="Auto-fit range to active strikes, breakevens &amp; scenario spot">Fit</button>
               </div>
             </div>
           </section>
@@ -2175,8 +2193,8 @@
 
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + DASHBOARD SCRIPT -->
   <script src="/static/trade_book.js?v=1.0"></script>
-  <script src="/static/spread_calc.js?v=2.2"></script>
-  <script src="/static/dashboard.js?v=11.08"></script>
+  <script src="/static/spread_calc.js?v=2.3"></script>
+  <script src="/static/dashboard.js?v=11.10"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

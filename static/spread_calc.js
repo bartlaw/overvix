@@ -15,6 +15,9 @@
   const HM_SPOT_MOVES = [-2.5, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.5];
   const HM_IV_SHIFTS = [-5.0, -3.0, -1.5, 0.0, 2.0, 4.0, 8.0];
   const HM_FRONT_IV_SHIFTS = [-15.0, -10.0, -6.0, -3.0, 0.0, 4.0, 8.0];
+  const CHART_RANGE_MIN = 1.0;
+  const CHART_RANGE_MAX = 15.0;
+  const CHART_RANGE_DEFAULT = 3.5;
 
   const sc = {
     initialized: false,
@@ -57,6 +60,7 @@
     spotVolBetaEnabled: true,
     spotVolBeta: 1.5,
     heatmapMode: 'back', // 'back' | 'front' | 'front_back'
+    chartRangePct: CHART_RANGE_DEFAULT,
     // Saved Trade Tracker State (Trade Book list owned by window.OvervixTradeBook)
     launchSource: 'Term Structure',
     contextProvider: null,
@@ -348,6 +352,74 @@
     }
   }
 
+  function clampChartRange(val) {
+    if (typeof val !== 'number' || isNaN(val)) return CHART_RANGE_DEFAULT;
+    const snapped = Math.round(val * 2) / 2;
+    return Math.max(CHART_RANGE_MIN, Math.min(CHART_RANGE_MAX, snapped));
+  }
+
+  function getHeatmapSpotMoves(rangePct) {
+    const r = clampChartRange(rangePct);
+    if (Math.abs(r - CHART_RANGE_DEFAULT) < 0.05) return HM_SPOT_MOVES;
+    const stepUnit = r <= 2.5 ? 0.1 : 0.5;
+    const pos = [];
+    let prev = 0;
+    [0.15, 0.35, 0.60, 0.85].forEach((f) => {
+      let v = +(Math.round((f * r) / stepUnit) * stepUnit).toFixed(1);
+      if (v <= prev) v = +(prev + stepUnit).toFixed(1);
+      if (v < r) {
+        pos.push(v);
+        prev = v;
+      }
+    });
+    const neg = pos.slice().reverse().map((v) => +(v === 0 ? 0 : -v).toFixed(1));
+    return [...neg, 0.0, ...pos];
+  }
+
+  function computeFitRangePct() {
+    if (!sc.spot || sc.spot <= 0) return CHART_RANGE_DEFAULT;
+    let maxDist = Math.abs(sc.spotMovePct || 0);
+    getActiveLegs().forEach((leg) => {
+      if (leg && leg.strike > 0) {
+        maxDist = Math.max(maxDist, Math.abs(((leg.strike - sc.spot) / sc.spot) * 100));
+      }
+    });
+    if (chartData && Array.isArray(chartData.kpiCrossings)) {
+      chartData.kpiCrossings.forEach((c) => {
+        if (isFinite(c)) {
+          const beDist = Math.min(14.0, Math.abs(((c - sc.spot) / sc.spot) * 100));
+          maxDist = Math.max(maxDist, beDist);
+        }
+      });
+    }
+    if (chartData && chartData.isTracking && typeof chartData.entrySpotPin === 'number' && isFinite(chartData.entrySpotPin)) {
+      maxDist = Math.max(maxDist, Math.abs(((chartData.entrySpotPin - sc.spot) / sc.spot) * 100));
+    }
+    const target = Math.max(1.5, Math.ceil((Math.max(1.2, maxDist) * 1.25) * 2) / 2);
+    return clampChartRange(target);
+  }
+
+  function ensureStrikesVisibleRange() {
+    if (!sc.spot || sc.spot <= 0) {
+      sc.chartRangePct = CHART_RANGE_DEFAULT;
+      return;
+    }
+    let maxDist = 0;
+    getActiveLegs().forEach((leg) => {
+      if (leg && leg.strike > 0) {
+        maxDist = Math.max(maxDist, Math.abs(((leg.strike - sc.spot) / sc.spot) * 100));
+      }
+    });
+    if (sc.activeTrade && sc.activeTrade.entry_spot > 0) {
+      maxDist = Math.max(maxDist, Math.abs(((Number(sc.activeTrade.entry_spot) - sc.spot) / sc.spot) * 100));
+    }
+    if (maxDist > 3.0) {
+      sc.chartRangePct = clampChartRange(Math.max(CHART_RANGE_DEFAULT, Math.ceil((maxDist * 1.25) * 2) / 2));
+    } else {
+      sc.chartRangePct = CHART_RANGE_DEFAULT;
+    }
+  }
+
   function getActiveLegs() {
     if (sc.mode === 'double') {
       return [
@@ -450,7 +522,14 @@
         : 'sc-preset-btn px-2 py-1 rounded-lg text-[11px] font-medium bg-[#0b0f19] text-slate-300 border border-slate-700/80 hover:border-slate-500 transition-all cursor-pointer';
     });
 
-    _setVal('sc-slider-spot-move', sc.spotMovePct);
+    const spotSlider = document.getElementById('sc-slider-spot-move');
+    if (spotSlider) {
+      const spotBound = Math.max(CHART_RANGE_DEFAULT, clampChartRange(sc.chartRangePct), Math.ceil(Math.abs(sc.spotMovePct) * 2) / 2);
+      spotSlider.min = (-spotBound).toFixed(1);
+      spotSlider.max = spotBound.toFixed(1);
+      spotSlider.value = sc.spotMovePct;
+    }
+    _setVal('sc-slider-range', clampChartRange(sc.chartRangePct));
     _setVal('sc-slider-eval-time', sc.evalTimePct);
     _setVal('sc-slider-front-iv', sc.frontIvShift);
     _setVal('sc-slider-back-iv', sc.ivShift);
@@ -523,10 +602,12 @@
     }
 
     // Build payoff curves
+    const rangePct = clampChartRange(sc.chartRangePct);
+    sc.chartRangePct = rangePct;
     const elapsedDays = (sc.evalTimePct / 100) * sc.shortDTE;
-    const steps = 140;
-    const minPct = -3.5;
-    const maxPct = 3.5;
+    const steps = 160;
+    const minPct = -rangePct;
+    const maxPct = rangePct;
     const spots = [];
     const pcts = [];
     const evalCurve = [];
@@ -534,9 +615,6 @@
     const nowCurve = [];
     const effFrontIVs = [];
     const effBackIVs = [];
-
-    let maxProfitDollar = -Infinity;
-    let maxProfitPts = -Infinity;
 
     for (let i = 0; i <= steps; i++) {
       const pct = minPct + (i / steps) * (maxPct - minPct);
@@ -552,19 +630,47 @@
       nowCurve.push(nw.pnlDollar);
       effFrontIVs.push(ev.effFrontIVPct);
       effBackIVs.push(ev.effBackIVPct);
-      if (ev.pnlDollar > maxProfitDollar) {
-        maxProfitDollar = ev.pnlDollar;
-        maxProfitPts = ev.pnlPts;
+    }
+
+    // Compute KPI Max Profit & Breakevens over a wide evaluation domain so zoom never clips KPIs
+    const maxStrikeDistPct = legs.reduce((m, l) => (l && l.strike > 0 && sc.spot > 0 ? Math.max(m, Math.abs(((l.strike - sc.spot) / sc.spot) * 100)) : m), 0);
+    const kpiRangePct = Math.min(25.0, Math.max(rangePct, 10.0, maxStrikeDistPct + 3.0));
+    let kpiSpots = spots;
+    let kpiEvalCurve = evalCurve;
+    let maxProfitDollar = -Infinity;
+    let maxProfitPts = -Infinity;
+
+    if (Math.abs(kpiRangePct - rangePct) < 1e-6) {
+      for (let i = 0; i < evalCurve.length; i++) {
+        if (evalCurve[i] > maxProfitDollar) {
+          maxProfitDollar = evalCurve[i];
+          maxProfitPts = evalCurve[i] / (MULTIPLIER * sc.qty);
+        }
+      }
+    } else {
+      const kpiSteps = Math.max(200, Math.round(kpiRangePct * 20));
+      kpiSpots = [];
+      kpiEvalCurve = [];
+      for (let i = 0; i <= kpiSteps; i++) {
+        const pct = -kpiRangePct + (i / kpiSteps) * (2 * kpiRangePct);
+        const s = sc.spot * (1 + pct / 100);
+        const ev = evaluateSpreadPnL(s, elapsedDays, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts);
+        kpiSpots.push(s);
+        kpiEvalCurve.push(ev.pnlDollar);
+        if (ev.pnlDollar > maxProfitDollar) {
+          maxProfitDollar = ev.pnlDollar;
+          maxProfitPts = ev.pnlPts;
+        }
       }
     }
 
     const crossings = [];
-    for (let i = 1; i < spots.length; i++) {
-      const y0 = evalCurve[i - 1];
-      const y1 = evalCurve[i];
+    for (let i = 1; i < kpiSpots.length; i++) {
+      const y0 = kpiEvalCurve[i - 1];
+      const y1 = kpiEvalCurve[i];
       if ((y0 < 0 && y1 >= 0) || (y0 >= 0 && y1 < 0)) {
         const frac = Math.abs(y0) / (Math.abs(y0) + Math.abs(y1) || 1);
-        crossings.push(spots[i - 1] + frac * (spots[i] - spots[i - 1]));
+        crossings.push(kpiSpots[i - 1] + frac * (kpiSpots[i] - kpiSpots[i - 1]));
       }
     }
 
@@ -580,7 +686,7 @@
       const c = crossings[0];
       const cPct = ((c - sc.spot) / sc.spot) * 100;
       const lbl = `${c.toFixed(0)} (${cPct >= 0 ? '+' : ''}${cPct.toFixed(1)}%)`;
-      if (evalCurve[0] < 0) lowerBE = lbl;
+      if (kpiEvalCurve[0] < 0) lowerBE = lbl;
       else upperBE = lbl;
     }
 
@@ -636,6 +742,25 @@
     _setText('sc-metric-vanna', `${netVanna >= 0 ? '+' : ''}${netVanna.toFixed(4)}`);
 
     _setText('sc-val-spot-move', `${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% (${scenarioSpot.toFixed(2)})`);
+    const spotSliderEl = document.getElementById('sc-slider-spot-move');
+    if (spotSliderEl) {
+      const spotBound = Math.max(CHART_RANGE_DEFAULT, rangePct, Math.ceil(Math.abs(sc.spotMovePct) * 2) / 2);
+      spotSliderEl.min = (-spotBound).toFixed(1);
+      spotSliderEl.max = spotBound.toFixed(1);
+      spotSliderEl.value = sc.spotMovePct;
+    }
+    _setVal('sc-slider-range', rangePct);
+    const minSpotDisp = sc.spot * (1 - rangePct / 100);
+    const maxSpotDisp = sc.spot * (1 + rangePct / 100);
+    const rangePctTxt = Number.isInteger(rangePct) ? `${rangePct}` : rangePct.toFixed(1);
+    _setText('sc-val-range', `±${rangePctTxt}% (${minSpotDisp.toFixed(0)}–${maxSpotDisp.toFixed(0)})`);
+    document.querySelectorAll('.sc-range-btn').forEach((btn) => {
+      const targetR = parseFloat(btn.dataset.scRange);
+      const isAct = Math.abs(targetR - rangePct) < 0.05;
+      btn.className = isAct
+        ? 'sc-range-btn px-1.5 py-0.5 rounded text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-400/50 transition-all cursor-pointer'
+        : 'sc-range-btn px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#0b0f19] text-slate-400 hover:text-white border border-slate-700/80 hover:border-slate-500 transition-all cursor-pointer';
+    });
     if (sc.evalTimePct === 0) _setText('sc-val-eval-time', 'T+0 (Now)');
     else if (sc.evalTimePct === 100) _setText('sc-val-eval-time', 'At Front Expiry (100%)');
     else _setText('sc-val-eval-time', `${sc.evalTimePct}% (${Math.max(0, sc.shortDTE - elapsedDays).toFixed(2)}d left)`);
@@ -701,6 +826,8 @@
       entrySpotPin: isTracking ? Number(sc.activeTrade.entry_spot) : null,
       liveNowPnL: isTracking ? (netDebitDollar - entryBaselineDollar) : liveNowRes.pnlDollar,
       isTracking,
+      rangePct,
+      kpiCrossings: crossings,
     };
     renderPayoffChart();
     renderHeatmap(elapsedDays, entryBaselinePts);
@@ -772,9 +899,19 @@
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    [-3, -2, -1, 0, 1, 2, 3].forEach((pct) => {
+    const rangePct = chartData.rangePct || CHART_RANGE_DEFAULT;
+    let tickStep = 1.0;
+    if (rangePct <= 1.5) tickStep = 0.5;
+    else if (rangePct <= 4.0) tickStep = 1.0;
+    else if (rangePct <= 8.0) tickStep = 2.0;
+    else if (rangePct <= 12.0) tickStep = 3.0;
+    else tickStep = 5.0;
+    const maxTickIdx = Math.floor((rangePct + 1e-9) / tickStep);
+    for (let m = -maxTickIdx; m <= maxTickIdx; m++) {
+      const pct = +(m * tickStep).toFixed(2);
       const s = sc.spot * (1 + pct / 100);
       const x = xOf(s);
+      if (x < pad.left - 1 || x > W - pad.right + 1) continue;
       ctx.strokeStyle = pct === 0 ? 'rgba(148, 163, 184, 0.3)' : 'rgba(51, 65, 85, 0.28)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -785,9 +922,10 @@
       ctx.fillText(`${s.toFixed(0)}`, x, H - pad.bottom + 5);
       ctx.fillStyle = '#64748b';
       ctx.font = '9px monospace';
-      ctx.fillText(`${pct > 0 ? '+' : ''}${pct}%`, x, H - pad.bottom + 17);
+      const pctLbl = Number.isInteger(pct) ? `${pct}` : pct.toFixed(1);
+      ctx.fillText(`${pct > 0 ? '+' : ''}${pctLbl}%`, x, H - pad.bottom + 17);
       ctx.font = '10px monospace';
-    });
+    }
 
     if (zeroY >= pad.top && zeroY <= H - pad.bottom) {
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.65)';
@@ -1007,9 +1145,10 @@
     const scenarioSpot = sc.spot * (1 + sc.spotMovePct / 100);
 
     let cornerLbl = 'Spot \\ &Delta;Back IV';
-    let rows = HM_SPOT_MOVES;
+    let rows = getHeatmapSpotMoves(sc.chartRangePct);
     let cols = HM_IV_SHIFTS;
-    let isActiveRow = (pct) => Math.abs(sc.spotMovePct - pct) < 0.15;
+    const spotTol = Math.max(0.15, clampChartRange(sc.chartRangePct) * 0.045);
+    let isActiveRow = (pct) => Math.abs(sc.spotMovePct - pct) < spotTol;
     let isActiveCol = (ivSh) => Math.abs(sc.ivShift - ivSh) < 0.25;
     let fmtRowLbl = (pct) => {
       const s = sc.spot * (1 + pct / 100);
@@ -1353,6 +1492,7 @@
     document.getElementById('sc-save-drawer')?.classList.add('hidden');
     document.getElementById('sc-trk-action-status')?.classList.add('hidden');
 
+    ensureStrikesVisibleRange();
     syncInputsFromState();
     recalculateAll();
   }
@@ -1892,6 +2032,7 @@
     exitTrackingMode(true);
 
     applyPreset(sc.activePreset || 'atm_call_cal');
+    ensureStrikesVisibleRange();
     syncInputsFromState();
     recalculateAll();
 
@@ -2066,6 +2207,23 @@
       recalculateAll();
     });
 
+    document.getElementById('sc-slider-range')?.addEventListener('input', (e) => {
+      sc.chartRangePct = clampChartRange(parseFloat(e.target.value));
+      recalculateAll();
+    });
+    document.querySelectorAll('.sc-range-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sc.chartRangePct = clampChartRange(parseFloat(btn.dataset.scRange));
+        syncInputsFromState();
+        recalculateAll();
+      });
+    });
+    document.getElementById('sc-btn-range-fit')?.addEventListener('click', () => {
+      sc.chartRangePct = computeFitRangePct();
+      syncInputsFromState();
+      recalculateAll();
+    });
+
     document.querySelectorAll('.sc-hm-mode-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         sc.heatmapMode = btn.dataset.scHmMode || 'back';
@@ -2119,6 +2277,24 @@
       canvas.addEventListener('touchstart', (e) => { if (e.touches.length > 0) handleCanvasPointer(e.touches[0].clientX); }, { passive: true });
       canvas.addEventListener('touchmove', (e) => { if (e.touches.length > 0) handleCanvasPointer(e.touches[0].clientX); }, { passive: true });
       canvas.addEventListener('touchend', hideTooltip);
+      canvas.addEventListener('wheel', (e) => {
+        if (!sc.isOpen) return;
+        e.preventDefault();
+        const delta = e.deltaY > 0 ? 0.5 : -0.5;
+        const next = clampChartRange(sc.chartRangePct + delta);
+        if (next !== sc.chartRangePct) {
+          sc.chartRangePct = next;
+          syncInputsFromState();
+          recalculateAll();
+          handleCanvasPointer(e.clientX);
+        }
+      }, { passive: false });
+      canvas.addEventListener('dblclick', () => {
+        if (!sc.isOpen) return;
+        sc.chartRangePct = CHART_RANGE_DEFAULT;
+        syncInputsFromState();
+        recalculateAll();
+      });
     }
 
     const container = document.getElementById('sc-chart-container');

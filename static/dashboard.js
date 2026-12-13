@@ -40,6 +40,20 @@ let optTsSkewSeqCounter = 0;
 
 // Fullscreen-only bottom zoom rangeslider helpers for time-based charts
 const FS_RANGESLIDER_CHARTS = new Set(['term-structure-chart', 'correlation-chart', 'fair-vix-chart']);
+const chartFsZoomEpoch = {};
+const chartLastUiRevDomain = {};
+
+function getChartUiRevision(chartId, domainKey = 'default') {
+  chartLastUiRevDomain[chartId] = domainKey;
+  const epoch = chartFsZoomEpoch[chartId] || 0;
+  return `${chartId}:${domainKey}:${epoch}`;
+}
+
+function bumpChartFsZoomEpoch(chartId) {
+  chartFsZoomEpoch[chartId] = (chartFsZoomEpoch[chartId] || 0) + 1;
+  const dom = chartLastUiRevDomain[chartId] || 'default';
+  return `${chartId}:${dom}:${chartFsZoomEpoch[chartId]}`;
+}
 
 function isChartInFullscreen(chartId) {
   const el = document.getElementById(chartId);
@@ -2244,8 +2258,11 @@ function renderOvervixChart(bootstrap) {
     showlegend: true
   };
 
+  layout.uirevision = getChartUiRevision('overvix-chart', `linear:${currentAssetPair}`);
+  const ovElLin = document.getElementById('overvix-chart');
+  if (ovElLin) ovElLin._defaultZoomReset = null;
   lastOvervixRestyleSig = '';
-  Plotly.newPlot('overvix-chart', traces, layout, { responsive: true, displayModeBar: false }).then(attachOvervixChartClickListener);
+  Plotly.react('overvix-chart', traces, layout, { responsive: true, displayModeBar: false }).then(attachOvervixChartClickListener);
 }
 
 let lastOvervixClickTimestamp = 0;
@@ -2687,7 +2704,10 @@ function renderTechVolChart(tf = currentTimeframe) {
     showlegend: true
   };
 
-  Plotly.newPlot('term-structure-chart', [traceVXN, traceVIX, traceSpread, traceEquilibrium, tracePanic], layout, {
+  const tsElTech = document.getElementById('term-structure-chart');
+  if (tsElTech) tsElTech._defaultZoomReset = null;
+  layout.uirevision = getChartUiRevision('term-structure-chart', `tech:${tf}`);
+  Plotly.react('term-structure-chart', [traceVXN, traceVIX, traceSpread, traceEquilibrium, tracePanic], layout, {
     responsive: true,
     displayModeBar: false
   }).then(() => {
@@ -2856,7 +2876,10 @@ function renderTermStructureChart(tf = '1D') {
       showlegend: true
     };
 
-    Plotly.newPlot('term-structure-chart', [traceVVIX, traceVixOverlay, traceVvixRatio, traceElevated, traceExtreme, traceCalm], vvLayout, {
+    const tsElVv = document.getElementById('term-structure-chart');
+    if (tsElVv) tsElVv._defaultZoomReset = null;
+    vvLayout.uirevision = getChartUiRevision('term-structure-chart', `vvix:${tf}`);
+    Plotly.react('term-structure-chart', [traceVVIX, traceVixOverlay, traceVvixRatio, traceElevated, traceExtreme, traceCalm], vvLayout, {
       responsive: true,
       displayModeBar: false
     }).then(() => {
@@ -3030,7 +3053,10 @@ function renderTermStructureChart(tf = '1D') {
     showlegend: true
   };
 
-  Plotly.newPlot('term-structure-chart', traces, layout, {
+  const tsElMain = document.getElementById('term-structure-chart');
+  if (tsElMain) tsElMain._defaultZoomReset = null;
+  layout.uirevision = getChartUiRevision('term-structure-chart', `ts:${tf}`);
+  Plotly.react('term-structure-chart', traces, layout, {
     responsive: true,
     displayModeBar: false
   }).then(() => {
@@ -5010,6 +5036,9 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
       showlegend: true
     };
 
+    const corrElLong = document.getElementById('correlation-chart');
+    if (corrElLong) corrElLong._defaultZoomReset = null;
+    longLayout.uirevision = getChartUiRevision('correlation-chart', `${currentAssetPair}:${targetTf}`);
     Plotly.react('correlation-chart', longTraces, longLayout, {
       responsive: true,
       displayModeBar: false
@@ -5962,6 +5991,9 @@ function renderCorrelationChart(modeOrTf = 'dual', tf = null) {
     };
 
   lastCorrLiveAt = Date.now();
+  const corrElIntra = document.getElementById('correlation-chart');
+  if (corrElIntra) corrElIntra._defaultZoomReset = null;
+  layout.uirevision = getChartUiRevision('correlation-chart', `${currentAssetPair}:${targetTf}`);
   Plotly.react('correlation-chart', plotTraces, layout, {
     responsive: true,
     displayModeBar: false
@@ -6663,8 +6695,11 @@ function renderFairVixScatterChart(bootstrap) {
     showlegend: true
   };
 
+  layout.uirevision = getChartUiRevision('overvix-chart', `fair:${currentAssetPair}`);
+  const ovElFair = document.getElementById('overvix-chart');
+  if (ovElFair) ovElFair._defaultZoomReset = null;
   lastOvervixRestyleSig = '';
-  Plotly.newPlot('overvix-chart', traces, layout, { responsive: true, displayModeBar: false }).then(attachOvervixChartClickListener);
+  Plotly.react('overvix-chart', traces, layout, { responsive: true, displayModeBar: false }).then(attachOvervixChartClickListener);
 }
 
 function setupOvervixModeTabs() {
@@ -7680,6 +7715,8 @@ function renderFairVixMonitorChart(tf = currentFvTf) {
   }
 
   lastFvLiveAt = Date.now();
+  chartEl._defaultZoomReset = null;
+  layout.uirevision = getChartUiRevision('fair-vix-chart', `${currentAssetPair}:${currentFvTf}`);
   Plotly.react(chartEl, traces, layout, { displayModeBar: false, responsive: true }).then(() => {
     attachDualPaneCrosshair('fair-vix-chart', 'rgba(245, 158, 11, 0.35)');
   });
@@ -7802,6 +7839,7 @@ function renderVixFuturesCurveChart(vf, spotVix) {
   });
 
   const layout = {
+    uirevision: 'pop-futures-curve',
     height: 140,
     margin: { l: 30, r: 16, t: 18, b: 24 },
     paper_bgcolor: 'rgba(0,0,0,0)',
@@ -11911,7 +11949,7 @@ function setupChartFullscreenButtons() {
   const backdrop = document.getElementById('chart-fullscreen-backdrop');
   let activeFs = null;
 
-  const resizeChartSafe = (chartId, fsTransition = null) => {
+  const resizeChartSafe = (chartId, fsTransition = null, nextUiRev = null) => {
     const el = document.getElementById(chartId);
     if (!el || typeof Plotly === 'undefined') return;
     if (el._crosshairV) el._crosshairV.style.display = 'none';
@@ -11941,23 +11979,41 @@ function setupChartFullscreenButtons() {
           const xProps = getFullscreenRangesliderXAxisProps(chartId);
           updateObj['xaxis.fixedrange'] = xProps.fixedrange;
           updateObj['xaxis.rangeslider'] = xProps.rangeslider;
-          if (fsTransition === 'exit') {
-            if (el._preFsXAutorange) {
-              updateObj['xaxis.autorange'] = true;
-            } else if (Array.isArray(el._preFsXRange) && el._preFsXRange.length === 2) {
-              updateObj['xaxis.range'] = [...el._preFsXRange];
-              updateObj['xaxis.autorange'] = false;
-            }
-            el._preFsXRange = null;
-            el._preFsXAutorange = false;
+        }
+
+        if (fsTransition === 'enter' || fsTransition === 'exit') {
+          if (nextUiRev) {
+            updateObj.uirevision = nextUiRev;
+          }
+          const defReset = el._defaultZoomReset;
+          if (defReset && Array.isArray(defReset.xRange) && defReset.xRange.length === 2) {
+            updateObj['xaxis.range'] = [...defReset.xRange];
+            updateObj['xaxis.autorange'] = false;
+          } else {
+            updateObj['xaxis.autorange'] = true;
+          }
+          if (defReset && Array.isArray(defReset.yRange) && defReset.yRange.length === 2) {
+            updateObj['yaxis.range'] = [...defReset.yRange];
+            updateObj['yaxis.autorange'] = false;
+          } else {
+            const fl = el._fullLayout || {};
+            ['yaxis', 'yaxis2', 'yaxis3'].forEach((ax) => {
+              if (fl[ax] && !fl[ax].fixedrange) {
+                updateObj[`${ax}.autorange`] = true;
+              }
+            });
           }
         }
 
+        const finishResize = () => {
+          if (chartId !== 'correlation-chart' && chartId !== 'fair-vix-chart') {
+            try { Plotly.Plots.resize(el); } catch (e) {}
+          }
+        };
         if (Object.keys(updateObj).length > 0) {
-          Plotly.relayout(el, updateObj);
-        }
-        if (chartId !== 'correlation-chart' && chartId !== 'fair-vix-chart') {
-          Plotly.Plots.resize(el);
+          Promise.resolve(Plotly.relayout(el, updateObj)).then(finishResize).catch(finishResize);
+        } else {
+          finishResize();
         }
       } catch (err) {
         console.warn('[Fullscreen] Plotly resize warning:', err);
@@ -11993,7 +12049,8 @@ function setupChartFullscreenButtons() {
       btnEl.title = 'Fullscreen';
       btnEl.classList.remove('text-cyan-300', 'bg-slate-800/80', 'border-slate-700/80');
     }
-    resizeChartSafe(chartId, 'exit');
+    const nextUiRev = bumpChartFsZoomEpoch(chartId);
+    resizeChartSafe(chartId, 'exit', nextUiRev);
   };
 
   const enterChartFullscreen = (cardEl, chartId, btnEl) => {
@@ -12005,12 +12062,6 @@ function setupChartFullscreenButtons() {
       }
       exitChartFullscreen();
     }
-    const chartEl = document.getElementById(chartId);
-    if (chartEl && FS_RANGESLIDER_CHARTS.has(chartId)) {
-      const flX = chartEl._fullLayout && chartEl._fullLayout.xaxis;
-      chartEl._preFsXAutorange = Boolean(flX && flX.autorange);
-      chartEl._preFsXRange = (flX && Array.isArray(flX.range)) ? [...flX.range] : null;
-    }
     cardEl.classList.add('chart-card-fullscreen');
     if (backdrop) backdrop.classList.remove('hidden');
     document.body.style.overflow = 'hidden';
@@ -12020,7 +12071,8 @@ function setupChartFullscreenButtons() {
       btnEl.classList.add('text-cyan-300', 'bg-slate-800/80', 'border-slate-700/80');
     }
     activeFs = { cardEl, chartId, btnEl };
-    resizeChartSafe(chartId, 'enter');
+    const nextUiRev = bumpChartFsZoomEpoch(chartId);
+    resizeChartSafe(chartId, 'enter', nextUiRev);
   };
 
   document.querySelectorAll('.btn-chart-fs').forEach((btn) => {
@@ -12720,7 +12772,9 @@ function renderOptTermStructureChart() {
     annotations,
   };
 
-  Plotly.newPlot(chartEl, traces, layout, {
+  layout.uirevision = getChartUiRevision('opt-term-structure-chart', 'optts');
+  chartEl._defaultZoomReset = { xRange: [defaultXStart, defaultXEnd], yRange: [yMin, yMax] };
+  Plotly.react(chartEl, traces, layout, {
     responsive: true,
     displayModeBar: false,
   }).then(() => {
