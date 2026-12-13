@@ -2152,10 +2152,17 @@
           <section class="bg-[#131a2a] border border-slate-800/80 rounded-xl p-3.5 space-y-2.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">2D Scenario Matrix (Spot Move vs. Back-Month &Delta; IV)</h3>
+                <h3 id="sc-heatmap-title" class="text-xs font-bold uppercase tracking-wider text-slate-200">2D Scenario Matrix (Spot Move vs. Back-Month &Delta; IV)</h3>
                 <p id="sc-heatmap-note" class="text-[11px] sc-mono-num text-slate-400 mt-0.5">--</p>
               </div>
-              <span class="text-[11px] text-slate-400">Click any cell to load scenario</span>
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="flex items-center gap-0.5 bg-[#0b0f19] p-0.5 rounded-lg border border-slate-800">
+                  <button data-sc-hm-mode="back" type="button" class="sc-hm-mode-btn px-2 py-0.5 rounded-md text-[10px] font-semibold transition-all cursor-pointer">Spot &times; Back IV</button>
+                  <button data-sc-hm-mode="front" type="button" class="sc-hm-mode-btn px-2 py-0.5 rounded-md text-[10px] font-semibold transition-all cursor-pointer">Spot &times; Front IV</button>
+                  <button data-sc-hm-mode="front_back" type="button" class="sc-hm-mode-btn px-2 py-0.5 rounded-md text-[10px] font-semibold transition-all cursor-pointer">Front &times; Back IV</button>
+                </div>
+                <span class="text-[11px] text-slate-400 hidden sm:inline">Click cell to load</span>
+              </div>
             </div>
             <div class="overflow-x-auto">
               <table id="sc-heatmap-table" class="w-full text-center border-collapse sc-mono-num text-xs"></table>
@@ -2168,7 +2175,7 @@
 
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + DASHBOARD SCRIPT -->
   <script src="/static/trade_book.js?v=1.0"></script>
-  <script src="/static/spread_calc.js?v=2.1"></script>
+  <script src="/static/spread_calc.js?v=2.2"></script>
   <script src="/static/dashboard.js?v=11.08"></script>
 
   <!-- PWA Service Worker & Install Handler -->

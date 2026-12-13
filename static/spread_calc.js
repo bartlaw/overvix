@@ -14,6 +14,7 @@
 
   const HM_SPOT_MOVES = [-2.5, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.5];
   const HM_IV_SHIFTS = [-5.0, -3.0, -1.5, 0.0, 2.0, 4.0, 8.0];
+  const HM_FRONT_IV_SHIFTS = [-15.0, -10.0, -6.0, -3.0, 0.0, 4.0, 8.0];
 
   const sc = {
     initialized: false,
@@ -55,6 +56,7 @@
     ivShift: -1.0,
     spotVolBetaEnabled: true,
     spotVolBeta: 1.5,
+    heatmapMode: 'back', // 'back' | 'front' | 'front_back'
     // Saved Trade Tracker State (Trade Book list owned by window.OvervixTradeBook)
     launchSource: 'Term Structure',
     contextProvider: null,
@@ -649,8 +651,33 @@
     _setText('sc-val-back-iv', `${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (→ ${Math.max(1, baseBackIV + sc.ivShift).toFixed(1)}%)`);
     _setText('sc-val-beta', `+${sc.spotVolBeta.toFixed(2)}v / -1%`);
 
-    const frontNote = isShortExpired ? 'Front: Expired' : `Front ΔIV: ${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v`;
-    _setText('sc-heatmap-note', sc.spotVolBetaEnabled ? `${frontNote} · Spot-Vol Beta: ON (+${sc.spotVolBeta.toFixed(1)}v/-1%)` : `${frontNote} · Spot-Vol Beta: OFF`);
+    const hmMode = sc.heatmapMode || 'back';
+    const hmTitles = {
+      back: '2D Scenario Matrix (Spot Move vs. Back-Month Δ IV)',
+      front: '2D Scenario Matrix (Spot Move vs. Front-Month Δ IV)',
+      front_back: '2D Scenario Matrix (Front-Month Δ IV vs. Back-Month Δ IV)',
+    };
+    _setText('sc-heatmap-title', hmTitles[hmMode] || hmTitles.back);
+
+    const betaNote = sc.spotVolBetaEnabled ? `Spot-Vol Beta: ON (+${sc.spotVolBeta.toFixed(1)}v/-1%)` : 'Spot-Vol Beta: OFF';
+    const expWarn = (isShortExpired && hmMode !== 'back') ? ' · Front expired at 100% eval (lower Eval Time for Front IV sensitivity)' : '';
+    let hmNote = '';
+    if (hmMode === 'front') {
+      hmNote = `Back ΔIV: ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v · ${betaNote}${expWarn}`;
+    } else if (hmMode === 'front_back') {
+      hmNote = `Spot: ${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% (${scenarioSpot.toFixed(0)}) · Eval: ${sc.evalTimePct}% · ${betaNote}${expWarn}`;
+    } else {
+      const frontNote = isShortExpired ? 'Front: Expired' : `Front ΔIV: ${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v`;
+      hmNote = `${frontNote} · ${betaNote}`;
+    }
+    _setText('sc-heatmap-note', hmNote);
+
+    document.querySelectorAll('.sc-hm-mode-btn').forEach((btn) => {
+      const isAct = btn.dataset.scHmMode === hmMode;
+      btn.className = isAct
+        ? 'sc-hm-mode-btn px-2 py-0.5 rounded-md text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-400/50 transition-all cursor-pointer'
+        : 'sc-hm-mode-btn px-2 py-0.5 rounded-md text-[10px] font-medium text-slate-400 hover:text-white border border-transparent transition-all cursor-pointer';
+    });
 
     document.querySelectorAll('.sc-eval-btn').forEach((btn) => {
       const isAct = parseInt(btn.dataset.scEval, 10) === sc.evalTimePct;
@@ -975,40 +1002,71 @@
   function renderHeatmap(elapsedDays, entryDebitPts) {
     const table = document.getElementById('sc-heatmap-table');
     if (!table) return;
+    const hmMode = sc.heatmapMode || 'back';
+    const baseFrontIV = sc.mode === 'double' ? (sc.dblPutShortIV + sc.dblCallShortIV) / 2 : sc.shortIV;
+    const scenarioSpot = sc.spot * (1 + sc.spotMovePct / 100);
+
+    let cornerLbl = 'Spot \\ &Delta;Back IV';
+    let rows = HM_SPOT_MOVES;
+    let cols = HM_IV_SHIFTS;
+    let isActiveRow = (pct) => Math.abs(sc.spotMovePct - pct) < 0.15;
+    let isActiveCol = (ivSh) => Math.abs(sc.ivShift - ivSh) < 0.25;
+    let fmtRowLbl = (pct) => {
+      const s = sc.spot * (1 + pct / 100);
+      return `<span>${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</span> <span class="text-[10px] text-slate-500">(${s.toFixed(0)})</span>`;
+    };
+    let fmtColLbl = (ivSh) => `${ivSh > 0 ? '+' : ''}${ivSh.toFixed(1)}v`;
+    let evalCell = (pct, bSh) => evaluateSpreadPnL(sc.spot * (1 + pct / 100), elapsedDays, sc.frontIvShift, bSh, sc.spotVolBetaEnabled, entryDebitPts).pnlDollar;
+
+    if (hmMode === 'front') {
+      cornerLbl = 'Spot \\ &Delta;Front IV';
+      cols = HM_FRONT_IV_SHIFTS;
+      isActiveCol = (fSh) => Math.abs(sc.frontIvShift - fSh) < 0.35;
+      evalCell = (pct, fSh) => evaluateSpreadPnL(sc.spot * (1 + pct / 100), elapsedDays, fSh, sc.ivShift, sc.spotVolBetaEnabled, entryDebitPts).pnlDollar;
+    } else if (hmMode === 'front_back') {
+      cornerLbl = '&Delta;Front \\ &Delta;Back IV';
+      rows = HM_FRONT_IV_SHIFTS;
+      cols = HM_IV_SHIFTS;
+      isActiveRow = (fSh) => Math.abs(sc.frontIvShift - fSh) < 0.35;
+      fmtRowLbl = (fSh) => {
+        const effF = Math.max(1, baseFrontIV + fSh);
+        return `<span>${fSh > 0 ? '+' : ''}${fSh.toFixed(1)}v</span> <span class="text-[10px] text-slate-500">(${effF.toFixed(1)}%)</span>`;
+      };
+      evalCell = (fSh, bSh) => evaluateSpreadPnL(scenarioSpot, elapsedDays, fSh, bSh, sc.spotVolBetaEnabled, entryDebitPts).pnlDollar;
+    }
+
     const grid = [];
     let maxAbs = 1;
-
-    HM_SPOT_MOVES.forEach((pct) => {
-      const s = sc.spot * (1 + pct / 100);
-      const row = HM_IV_SHIFTS.map((ivSh) => {
-        const res = evaluateSpreadPnL(s, elapsedDays, sc.frontIvShift, ivSh, sc.spotVolBetaEnabled, entryDebitPts);
-        maxAbs = Math.max(maxAbs, Math.abs(res.pnlDollar));
-        return res.pnlDollar;
+    rows.forEach((rVal) => {
+      const row = cols.map((cVal) => {
+        const pnl = evalCell(rVal, cVal);
+        maxAbs = Math.max(maxAbs, Math.abs(pnl));
+        return pnl;
       });
       grid.push(row);
     });
 
     let html = '<thead><tr class="border-b border-slate-800">';
-    html += '<th class="py-1.5 px-2 text-left text-[10px] uppercase text-slate-400 bg-[#0b0f19] rounded-tl-lg">Spot \\ &Delta;Back IV</th>';
-    HM_IV_SHIFTS.forEach((ivSh) => {
-      const activeCol = Math.abs(sc.ivShift - ivSh) < 0.25;
-      html += `<th class="py-1.5 px-2 text-[11px] bg-[#0b0f19] ${activeCol ? 'text-amber-300 font-bold' : 'text-slate-400'}">${ivSh > 0 ? '+' : ''}${ivSh.toFixed(1)}v</th>`;
+    html += `<th class="py-1.5 px-2 text-left text-[10px] uppercase text-slate-400 bg-[#0b0f19] rounded-tl-lg">${cornerLbl}</th>`;
+    const activeColCls = hmMode === 'front' ? 'text-sky-300 font-bold' : 'text-amber-300 font-bold';
+    cols.forEach((cVal) => {
+      html += `<th class="py-1.5 px-2 text-[11px] bg-[#0b0f19] ${isActiveCol(cVal) ? activeColCls : 'text-slate-400'}">${fmtColLbl(cVal)}</th>`;
     });
     html += '</tr></thead><tbody>';
 
-    HM_SPOT_MOVES.forEach((pct, rIdx) => {
-      const s = sc.spot * (1 + pct / 100);
-      const activeRow = Math.abs(sc.spotMovePct - pct) < 0.15;
+    const activeRowCls = hmMode === 'front_back' ? 'text-sky-300 font-bold' : 'text-cyan-300 font-bold';
+    rows.forEach((rVal, rIdx) => {
+      const rowAct = isActiveRow(rVal);
       html += '<tr class="border-b border-slate-800/50">';
-      html += `<td class="py-1.5 px-2 text-left whitespace-nowrap bg-[#0b0f19]/60 ${activeRow ? 'text-cyan-300 font-bold' : 'text-slate-300'}"><span>${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</span> <span class="text-[10px] text-slate-500">(${s.toFixed(0)})</span></td>`;
-      HM_IV_SHIFTS.forEach((ivSh, cIdx) => {
+      html += `<td class="py-1.5 px-2 text-left whitespace-nowrap bg-[#0b0f19]/60 ${rowAct ? activeRowCls : 'text-slate-300'}">${fmtRowLbl(rVal)}</td>`;
+      cols.forEach((cVal, cIdx) => {
         const val = grid[rIdx][cIdx];
         const intensity = Math.min(0.42, (Math.abs(val) / maxAbs) * 0.42 + 0.05);
         const bg = val >= 0 ? `rgba(16, 185, 129, ${intensity.toFixed(2)})` : `rgba(244, 63, 94, ${intensity.toFixed(2)})`;
         const txtCol = val >= 0 ? 'text-emerald-200' : 'text-rose-200';
-        const isSel = activeRow && Math.abs(sc.ivShift - ivSh) < 0.25;
+        const isSel = rowAct && isActiveCol(cVal);
         const ring = isSel ? 'ring-2 ring-inset ring-cyan-400 font-bold' : '';
-        html += `<td data-sc-hm-spot="${pct}" data-sc-hm-iv="${ivSh}" style="background-color:${bg}" class="sc-hm-cell py-1.5 px-2 cursor-pointer transition-all hover:brightness-125 ${txtCol} ${ring}">${fmtDollar(val)}</td>`;
+        html += `<td data-sc-hm-r="${rVal}" data-sc-hm-c="${cVal}" style="background-color:${bg}" class="sc-hm-cell py-1.5 px-2 cursor-pointer transition-all hover:brightness-125 ${txtCol} ${ring}">${fmtDollar(val)}</td>`;
       });
       html += '</tr>';
     });
@@ -1017,8 +1075,18 @@
 
     table.querySelectorAll('.sc-hm-cell').forEach((cell) => {
       cell.addEventListener('click', () => {
-        sc.spotMovePct = parseFloat(cell.dataset.scHmSpot);
-        sc.ivShift = parseFloat(cell.dataset.scHmIv);
+        const rv = parseFloat(cell.dataset.scHmR);
+        const cv = parseFloat(cell.dataset.scHmC);
+        if (hmMode === 'front') {
+          sc.spotMovePct = rv;
+          sc.frontIvShift = cv;
+        } else if (hmMode === 'front_back') {
+          sc.frontIvShift = rv;
+          sc.ivShift = cv;
+        } else {
+          sc.spotMovePct = rv;
+          sc.ivShift = cv;
+        }
         syncInputsFromState();
         recalculateAll();
       });
@@ -1996,6 +2064,13 @@
     document.getElementById('sc-slider-beta')?.addEventListener('input', (e) => {
       sc.spotVolBeta = parseFloat(e.target.value);
       recalculateAll();
+    });
+
+    document.querySelectorAll('.sc-hm-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sc.heatmapMode = btn.dataset.scHmMode || 'back';
+        recalculateAll();
+      });
     });
 
     document.getElementById('sc-btn-fetch-mids')?.addEventListener('click', fetchLiveMids);
