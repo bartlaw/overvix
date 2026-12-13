@@ -107,6 +107,7 @@ from swing_divergence_engine import (
 )
 from vol_playbook_engine import (
     compute_forward_vol_metrics,
+    load_equal_delta_ring,
     update_equal_delta_rotation,
     evaluate_vol_playbook,
 )
@@ -404,7 +405,10 @@ class DashboardState:
         self.swing_div_max_days: int = DEFAULT_SWING_MAX_DAYS
         self.swing_div_min_vix_pts: float = DEFAULT_SWING_MIN_VIX_PTS
         self.swing_div_max_spot_dist_pct: float = DEFAULT_SWING_MAX_SPOT_DIST_PCT
-        self.eq_delta_rotation_ring: Dict[str, Any] = {}
+        try:
+            self.eq_delta_rotation_ring: Dict[str, Any] = load_equal_delta_ring()
+        except Exception:
+            self.eq_delta_rotation_ring = {}
 
         # SPX Options Term Structure & Forward IV (FIV) Snapshot State
         self.opt_ts_snapshot: Optional[Dict[str, Any]] = None

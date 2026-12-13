@@ -6,8 +6,72 @@ Unified Active Volatility Playbook Radar for Overvix (SPX / VIX / VIX9D / VIX3M 
   3. Normalized 0-100 scoring across 6 complementary volatility structures with hard veto / trap filters
 """
 
+import json
 import math
+import os
+import threading
 from typing import Any, Dict, List, Optional, Tuple
+
+
+DEFAULT_EQ_DELTA_RING_PATH = os.path.join(os.path.dirname(__file__), "data", "eq_delta_rotation.json")
+_eq_ring_lock = threading.Lock()
+
+
+def load_equal_delta_ring(path: str = DEFAULT_EQ_DELTA_RING_PATH) -> Dict[str, Any]:
+    """Load persisted Equal-Delta Term Rotation 1-minute sample ring from disk."""
+    with _eq_ring_lock:
+        if not path or not os.path.exists(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            sess_date = str(data.get("session_date") or "")[:10]
+            raw_samples = data.get("samples")
+            if not isinstance(raw_samples, list):
+                return {}
+            clean_samples: List[Dict[str, Any]] = []
+            for item in raw_samples:
+                if not isinstance(item, dict) or item.get("ts") is None:
+                    continue
+                try:
+                    ts_val = float(item["ts"])
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(ts_val):
+                    continue
+                row: Dict[str, Any] = {"ts": ts_val}
+                for k, v in item.items():
+                    if k == "ts":
+                        continue
+                    fv = _sf(v)
+                    if fv is not None:
+                        row[k] = fv
+                clean_samples.append(row)
+            clean_samples.sort(key=lambda r: float(r["ts"]))
+            if len(clean_samples) > 480:
+                clean_samples = clean_samples[-480:]
+            return {"session_date": sess_date, "samples": clean_samples}
+        except Exception as e:
+            print(f" [Eq-Delta Ring] Load warning: {e}")
+            return {}
+
+
+def save_equal_delta_ring(ring: Dict[str, Any], path: str = DEFAULT_EQ_DELTA_RING_PATH) -> None:
+    """Atomically persist Equal-Delta Term Rotation 1-minute sample ring to disk."""
+    if not path or not isinstance(ring, dict):
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    payload = {
+        "session_date": str(ring.get("session_date") or "")[:10],
+        "samples": list(ring.get("samples") or [])[-480:],
+    }
+    with _eq_ring_lock:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, path)
 
 
 def _sf(val: Any) -> Optional[float]:
@@ -94,18 +158,20 @@ def update_equal_delta_rotation(
     ts_epoch: float,
     rr_30d: Optional[Dict[str, Any]],
     rr_4m: Optional[Dict[str, Any]] = None,
+    persist_path: Optional[str] = DEFAULT_EQ_DELTA_RING_PATH,
 ) -> Dict[str, Any]:
     """
     Track 1-minute intraday samples of equal-delta 25D term slopes across the
     9D / Constant-30D / 90D surface (`9D-30D` and `30D-90D`), plus `Near-Far`
     fallback when `d9` and `d90` are unavailable.
+    Persists samples across server restarts via `persist_path` until a live tick
+    rolls over into a new session date.
     (`rr_4m` is fixed +10%/-15% moneyness, so it is intentionally excluded.)
     """
     sess_key = str(session_date or "")[:10]
     if not isinstance(ring, dict):
         ring = {}
-    if ring.get("session_date") != sess_key or not isinstance(ring.get("samples"), list):
-        ring["session_date"] = sess_key
+    if not isinstance(ring.get("samples"), list):
         ring["samples"] = []
 
     rr30 = rr_30d or {}
@@ -141,14 +207,32 @@ def update_equal_delta_rotation(
         "call_nf": _diff_opt(near_call, far_call),
     }
 
-    has_any_slope = any(v is not None for v in curr_vals.values()) or has_d9 or has_d30 or has_d90 or has_nf
+    has_live_vals = any(v is not None for v in curr_vals.values())
+    has_any_slope = has_live_vals or has_d9 or has_d30 or has_d90 or has_nf
+
+    mutated = False
+    if sess_key and ring.get("session_date") != sess_key:
+        if has_live_vals:
+            ring["session_date"] = sess_key
+            ring["samples"] = []
+            mutated = True
+        elif not ring.get("session_date"):
+            ring["session_date"] = sess_key
+
     samples: List[Dict[str, Any]] = ring["samples"]
-    if any(v is not None for v in curr_vals.values()):
+    if has_live_vals:
         last_ts = float(samples[-1]["ts"]) if samples else -1e12
         if not samples or (ts_epoch - last_ts) >= 55.0:
             samples.append({"ts": float(ts_epoch), **curr_vals})
             if len(samples) > 480:
                 del samples[:-480]
+            mutated = True
+
+    if mutated and persist_path:
+        try:
+            save_equal_delta_ring(ring, persist_path)
+        except Exception as e:
+            print(f" [Eq-Delta Ring] Save warning: {e}")
 
     metric_labels = {
         "put_9_30": "25D Put (9D-30D)",
@@ -174,7 +258,8 @@ def update_equal_delta_rotation(
     dominant_metric: Optional[str] = None
     best_move_score = -1.0
 
-    cutoff_2h = float(ts_epoch) - 7200.0
+    anchor_ts = float(ts_epoch) if (has_live_vals or not samples) else float(samples[-1]["ts"])
+    cutoff_2h = anchor_ts - 7200.0
     for k, cur in curr_vals.items():
         series = [s[k] for s in samples if s.get(k) is not None]
         open_val = series[0] if series else cur
