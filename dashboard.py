@@ -55,14 +55,19 @@ except RuntimeError:
 
 # Import IBKR library (prefer ib_async, fallback to ib_insync)
 try:
-    from ib_async import IB, Index, Future, Option, Stock, util
+    from ib_async import IB, Index, Future, Option, Stock, Contract, ComboLeg, LimitOrder, util
 except ImportError:
     try:
-        from ib_insync import IB, Index, Future, Option, Stock, util
+        from ib_insync import IB, Index, Future, Option, Stock, Contract, ComboLeg, LimitOrder, util
     except ImportError:
         IB = None
         Index = None
         Future = None
+        Option = None
+        Stock = None
+        Contract = None
+        ComboLeg = None
+        LimitOrder = None
         util = None
 
 from session_history import (
@@ -2218,6 +2223,242 @@ async def fetch_custom_option_quotes(ib_client, legs: List[Dict[str, Any]]) -> D
                         ib_client.cancelMktData(qc)
                     except Exception:
                         pass
+
+
+async def stage_tws_options_order(
+    ib_client,
+    legs: List[Dict[str, Any]],
+    qty: int = 1,
+    limit_price: float = 0.0,
+    tif: str = "DAY",
+    outside_rth: bool = False,
+    order_ref: str = "Overvix",
+) -> Dict[str, Any]:
+    """
+    Create and send an UNTRANSMITTED single-leg or BAG combo SPX options limit order to IBKR TWS.
+    `order.transmit = False` is ALWAYS hardcoded so the order is staged in TWS for manual review/transmit.
+    """
+    if not legs or len(legs) > 4:
+        return {"status": "error", "http_status": 400, "detail": "Provide 1 to 4 option legs."}
+    if Contract is None or ComboLeg is None or LimitOrder is None or Option is None:
+        return {"status": "error", "http_status": 503, "detail": "IBKR contract/order classes are unavailable."}
+    if not ib_client or not ib_client.isConnected():
+        return {"status": "error", "http_status": 503, "detail": "IBKR TWS is offline or not connected."}
+
+    try:
+        qty_i = max(1, min(500, int(qty or 1)))
+    except (TypeError, ValueError):
+        qty_i = 1
+
+    try:
+        raw_lmt = float(limit_price)
+    except (TypeError, ValueError):
+        return {"status": "error", "http_status": 400, "detail": "Invalid limit price."}
+    if not math.isfinite(raw_lmt):
+        return {"status": "error", "http_status": 400, "detail": "Limit price must be finite."}
+
+    tif_clean = str(tif or "DAY").strip().upper()
+    if tif_clean not in ("DAY", "GTC"):
+        tif_clean = "DAY"
+
+    parsed: List[Dict[str, Any]] = []
+    for raw_l in legs:
+        exp_c = str(raw_l.get("exp") or "").strip()[:8]
+        if len(exp_c) != 8 or not exp_c.isdigit():
+            return {"status": "error", "http_status": 400, "detail": f"Invalid expiration '{raw_l.get('exp')}'. Select a live calendar date."}
+        try:
+            k_val = float(raw_l.get("strike") or 0.0)
+        except (TypeError, ValueError):
+            k_val = 0.0
+        if not math.isfinite(k_val) or k_val <= 0:
+            return {"status": "error", "http_status": 400, "detail": f"Invalid strike '{raw_l.get('strike')}'."}
+        r_c = str(raw_l.get("right") or "C").strip().upper()[:1]
+        if r_c not in ("C", "P"):
+            return {"status": "error", "http_status": 400, "detail": f"Invalid option right '{raw_l.get('right')}'."}
+        tc_c = str(raw_l.get("trading_class") or "SPXW").strip().upper()
+        if tc_c not in ("SPX", "SPXW"):
+            tc_c = "SPXW"
+        try:
+            side_i = -1 if int(raw_l.get("side") or 1) < 0 else 1
+        except (TypeError, ValueError):
+            side_i = 1
+        try:
+            ratio_i = max(1, min(20, int(raw_l.get("ratio") or 1)))
+        except (TypeError, ValueError):
+            ratio_i = 1
+        parsed.append({
+            "exp": exp_c,
+            "strike": k_val,
+            "right": r_c,
+            "trading_class": tc_c,
+            "side": side_i,
+            "ratio": ratio_i,
+        })
+
+    if state.opt_ts_skew_lock is None:
+        state.opt_ts_skew_lock = asyncio.Lock()
+
+    uniq_specs: Dict[Tuple[str, float, str, str], Any] = {}
+    init_reqs = []
+    for item in parsed:
+        uk = (item["exp"], item["strike"], item["right"], item["trading_class"])
+        if uk not in uniq_specs:
+            uniq_specs[uk] = None
+            init_reqs.append(Option("SPX", item["exp"], float(item["strike"]), item["right"], "SMART", currency="USD", tradingClass=item["trading_class"]))
+
+    async with state.opt_ts_skew_lock:
+        if not ib_client.isConnected():
+            return {"status": "error", "http_status": 503, "detail": "IBKR disconnected."}
+        try:
+            q_res = await asyncio.wait_for(ib_client.qualifyContractsAsync(*init_reqs), timeout=8.0)
+        except Exception as qe:
+            return {"status": "error", "http_status": 502, "detail": f"IBKR contract qualification failed: {qe}"}
+
+    for qc in (q_res or []):
+        if qc and getattr(qc, "conId", None):
+            qk = (
+                str(getattr(qc, "lastTradeDateOrContractMonth", "") or "")[:8],
+                float(getattr(qc, "strike", 0) or 0),
+                str(getattr(qc, "right", "") or ""),
+                str(getattr(qc, "tradingClass", "") or ""),
+            )
+            uniq_specs[qk] = qc
+
+    qualified_legs: List[Tuple[Dict[str, Any], Any]] = []
+    for item in parsed:
+        uk = (item["exp"], item["strike"], item["right"], item["trading_class"])
+        qc = uniq_specs.get(uk)
+        if not qc or not getattr(qc, "conId", None):
+            return {
+                "status": "error",
+                "http_status": 400,
+                "detail": f"Contract not found in IBKR for {item['exp']} {item['strike']:g}{item['right']} ({item['trading_class']}). Verify strike & expiry.",
+            }
+        qualified_legs.append((item, qc))
+
+    if len(qualified_legs) == 1:
+        item, qc = qualified_legs[0]
+        action = "BUY" if item["side"] > 0 else "SELL"
+        total_qty = qty_i * item["ratio"]
+        raw_px = abs(raw_lmt)
+        lmt_price = round(raw_px * 20.0) / 20.0 if raw_px < 3.0 else round(raw_px * 10.0) / 10.0
+        lmt_price = round(lmt_price, 2)
+        if lmt_price < 0.05:
+            return {"status": "error", "http_status": 400, "detail": "Single-leg limit price must be at least $0.05."}
+        signed_lmt = lmt_price if action == "BUY" else -lmt_price
+        contract = qc
+        legs_summary = [{
+            "action": action,
+            "ratio": item["ratio"],
+            "exp": item["exp"],
+            "strike": item["strike"],
+            "right": item["right"],
+            "trading_class": item["trading_class"],
+            "con_id": int(qc.conId),
+        }]
+    else:
+        g = qualified_legs[0][0]["ratio"]
+        for item, _ in qualified_legs[1:]:
+            g = math.gcd(g, item["ratio"])
+        total_qty = qty_i * g
+
+        rounded_signed = round(round(raw_lmt * 20.0) / 20.0, 2)
+        if rounded_signed >= 0:
+            action = "BUY"
+            lmt_price = round(abs(rounded_signed), 2)
+        else:
+            action = "SELL"
+            lmt_price = round(abs(rounded_signed), 2)
+        signed_lmt = rounded_signed
+
+        combo_legs = []
+        legs_summary = []
+        for item, qc in qualified_legs:
+            leg_ratio = max(1, item["ratio"] // g)
+            user_action = "BUY" if item["side"] > 0 else "SELL"
+            # TWS inverts ComboLeg actions on a SELL BAG order
+            cl_action = user_action if action == "BUY" else ("SELL" if user_action == "BUY" else "BUY")
+            combo_legs.append(ComboLeg(
+                conId=int(qc.conId),
+                ratio=leg_ratio,
+                action=cl_action,
+                exchange=getattr(qc, "exchange", None) or "SMART",
+            ))
+            legs_summary.append({
+                "action": user_action,
+                "combo_action": cl_action,
+                "ratio": leg_ratio,
+                "exp": item["exp"],
+                "strike": item["strike"],
+                "right": item["right"],
+                "trading_class": item["trading_class"],
+                "con_id": int(qc.conId),
+            })
+        contract = Contract(symbol="SPX", secType="BAG", currency="USD", exchange="SMART", comboLegs=combo_legs)
+
+    order = LimitOrder(action, total_qty, lmt_price)
+    order.tif = tif_clean
+    order.outsideRth = bool(outside_rth)
+    order.transmit = False  # HARDCODED: never transmit automatically
+    order.orderRef = str(order_ref or "Overvix")[:40]
+
+    benign_codes = {399, 2104, 2106, 2107, 2108, 2109, 2158, 2161}
+    captured_errors: List[Tuple[int, int, str]] = []
+
+    def _on_ib_error(*args):
+        req_id = int(args[0]) if len(args) > 0 and args[0] is not None else -1
+        err_code = int(args[1]) if len(args) > 1 and args[1] is not None else 0
+        err_msg = str(args[2]) if len(args) > 2 and args[2] is not None else ""
+        if err_code not in benign_codes:
+            captured_errors.append((req_id, err_code, err_msg))
+
+    has_err_ev = hasattr(ib_client, "errorEvent")
+    if has_err_ev:
+        ib_client.errorEvent += _on_ib_error
+
+    try:
+        trade = ib_client.placeOrder(contract, order)
+        await asyncio.sleep(0.6)
+    except Exception as pe:
+        return {"status": "error", "http_status": 502, "detail": f"TWS placeOrder error: {pe}"}
+    finally:
+        if has_err_ev:
+            try:
+                ib_client.errorEvent -= _on_ib_error
+            except Exception:
+                pass
+
+    placed_order_id = int(getattr(getattr(trade, "order", None), "orderId", 0) or 0)
+    perm_id = int(getattr(getattr(trade, "order", None), "permId", 0) or 0)
+    order_status = str(getattr(getattr(trade, "orderStatus", None), "status", "") or "PendingSubmit")
+
+    matching_errs = [e for e in captured_errors if e[0] == placed_order_id or placed_order_id == 0]
+    if matching_errs or (order_status in ("Cancelled", "ApiCancelled", "Inactive") and captured_errors):
+        err_use = matching_errs[0] if matching_errs else captured_errors[0]
+        _, err_code, err_msg = err_use
+        hint = ""
+        if err_code == 321 or "read-only" in err_msg.lower():
+            hint = " Disable 'Read-Only API' in TWS -> File -> Global Configuration -> API -> Settings."
+        return {
+            "status": "error",
+            "http_status": 400,
+            "detail": f"IBKR Error {err_code}: {err_msg}{hint}",
+        }
+
+    return {
+        "status": "ok",
+        "order_id": placed_order_id,
+        "perm_id": perm_id,
+        "action": action,
+        "quantity": total_qty,
+        "limit_price": lmt_price,
+        "signed_limit_price": signed_lmt,
+        "tif": tif_clean,
+        "outside_rth": bool(outside_rth),
+        "transmit": False,
+        "order_status": order_status,
+        "legs_summary": legs_summary,
+    }
 
 
 async def resolve_and_subscribe_rr_contracts(ib_client):
@@ -7224,6 +7465,25 @@ class CustomQuotesRequest(BaseModel):
     legs: List[CustomLegQuoteSpec]
 
 
+class TwsStageOrderLegSpec(BaseModel):
+    id: str = ""
+    exp: str
+    strike: float
+    right: str = "C"
+    trading_class: str = "SPXW"
+    side: int
+    ratio: int = 1
+
+
+class TwsStageOrderRequest(BaseModel):
+    legs: List[TwsStageOrderLegSpec]
+    qty: int = 1
+    limit_price: float
+    tif: str = "DAY"
+    outside_rth: bool = False
+    strategy: str = "Spread"
+
+
 class SpreadTradeLegSpec(BaseModel):
     id: str
     side: int
@@ -7466,6 +7726,26 @@ async def post_option_term_structure_quotes(req: CustomQuotesRequest):
         if res.get("status") != "ok":
             code = int(res.get("http_status") or 503)
             return JSONResponse(status_code=code, content={"status": "error", "detail": res.get("detail") or "Unable to fetch custom quotes."})
+        return _sanitize_json_floats(res)
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.post("/api/tws/stage-order")
+async def post_stage_tws_order(req: TwsStageOrderRequest):
+    try:
+        res = await stage_tws_options_order(
+            state.ib,
+            legs=[leg.model_dump() for leg in (req.legs or [])],
+            qty=req.qty,
+            limit_price=req.limit_price,
+            tif=req.tif,
+            outside_rth=req.outside_rth,
+            order_ref=f"Overvix:{str(req.strategy or 'Spread')[:24]}",
+        )
+        if res.get("status") != "ok":
+            code = int(res.get("http_status") or 400)
+            return JSONResponse(status_code=code, content={"status": "error", "detail": res.get("detail") or "Unable to stage order in TWS."})
         return _sanitize_json_floats(res)
     except Exception as ex:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})

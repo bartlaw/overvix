@@ -2101,6 +2101,7 @@
     document.getElementById('sc-trk-edit-box')?.classList.add('hidden');
     document.getElementById('sc-trk-close-box')?.classList.add('hidden');
     document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    document.getElementById('sc-tws-drawer')?.classList.add('hidden');
     document.getElementById('sc-trk-action-status')?.classList.add('hidden');
     sc.playbookMeta = null;
 
@@ -2201,12 +2202,196 @@
     }
 
     const draft = _buildCurrentSpreadTradePayload(defName, '');
+    document.getElementById('sc-tws-drawer')?.classList.add('hidden');
     _setVal('sc-save-name', defName);
     _setVal('sc-save-notes', '');
     _setText('sc-save-preview', `Entry Cost: ${fmtCostDollar(draft.entry_debit_pts * MULTIPLIER * sc.qty)} (${draft.entry_debit_pts.toFixed(2)} pts × ${sc.qty}) @ SPX ${sc.spot.toFixed(2)}`);
     document.getElementById('sc-save-error')?.classList.add('hidden');
     drawer.classList.remove('hidden');
     document.getElementById('sc-save-name')?.focus();
+  }
+
+  function roundSpxTick(val, isSingleLeg) {
+    if (!isFinite(val)) return 0.05;
+    if (isSingleLeg) {
+      const a = Math.abs(val);
+      const r = a < 3.0 ? Math.round(a * 20) / 20 : Math.round(a * 10) / 10;
+      return +(Math.max(0.05, r).toFixed(2));
+    }
+    return +(Math.round(val * 20) / 20).toFixed(2);
+  }
+
+  function buildTwsOrderDraft() {
+    const frontExp = _getExpByKey(sc.frontKey);
+    const backExp = _getExpByKey(sc.backKey);
+    const activeLegs = getActiveLegs();
+    let netDebitPts = 0;
+    const twsLegs = activeLegs.map((leg) => {
+      const ratio = Math.max(1, Number(leg.ratio || 1));
+      const expObj = leg.bucket === 'front' ? frontExp : backExp;
+      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, DIV_YIELD, leg.iv / 100.0, leg.type);
+      const hasMid = leg.override !== null && !isNaN(leg.override);
+      const px = hasMid ? Number(leg.override) : +res.price.toFixed(2);
+      netDebitPts += leg.side * ratio * px;
+      return {
+        id: leg.id,
+        exp: expObj ? expObj.exp : '',
+        iso_date: expObj ? expObj.iso_date : '',
+        strike: Number(leg.strike),
+        right: leg.type === 'put' ? 'P' : 'C',
+        trading_class: expObj ? expObj.trading_class : 'SPXW',
+        side: leg.side < 0 ? -1 : 1,
+        ratio,
+      };
+    });
+    const isSingleLeg = twsLegs.length === 1;
+    const defaultLimitPrice = isSingleLeg
+      ? roundSpxTick(netDebitPts, true)
+      : roundSpxTick(netDebitPts, false);
+    const strategy = (sc.playbookMeta && sc.playbookMeta.strategyLabel)
+      || (isSingleLeg ? 'SingleLeg' : (sc.mode === 'double' ? 'DblCal' : (sc.shortStrike === sc.longStrike ? 'Calendar' : 'Diagonal')));
+    return {
+      legs: twsLegs,
+      qty: Math.max(1, parseInt(sc.qty || 1, 10) || 1),
+      defaultLimitPrice,
+      isSingleLeg,
+      strategy,
+    };
+  }
+
+  function updateTwsPriceHint() {
+    const hintEl = document.getElementById('sc-tws-price-hint');
+    if (!hintEl) return;
+    const draft = buildTwsOrderDraft();
+    const tif = (document.getElementById('sc-tws-tif')?.value || 'DAY').toUpperCase();
+    const raw = parseFloat(document.getElementById('sc-tws-limit-price')?.value);
+    if (isNaN(raw)) {
+      hintEl.textContent = `Enter limit price · ${tif} · Transmit OFF`;
+      return;
+    }
+    if (draft.isSingleLeg) {
+      const leg = draft.legs[0];
+      const act = leg.side < 0 ? 'SELL' : 'BUY';
+      const px = roundSpxTick(Math.abs(raw), true);
+      hintEl.textContent = `${act} ${draft.qty * leg.ratio}x ${leg.strike}${leg.right} @ $${px.toFixed(2)} LMT · ${tif} · Transmit OFF`;
+    } else {
+      const r = roundSpxTick(raw, false);
+      const act = r < 0 ? 'SELL' : 'BUY';
+      const kind = r < 0 ? 'Net Credit' : 'Net Debit';
+      hintEl.textContent = `${act} ${draft.qty}x BAG @ $${Math.abs(r).toFixed(2)} LMT (${kind}) · ${tif} · Transmit OFF`;
+    }
+  }
+
+  function openTwsStageDrawer() {
+    const drawer = document.getElementById('sc-tws-drawer');
+    if (!drawer) return;
+    document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    const wasHidden = drawer.classList.contains('hidden');
+    drawer.classList.toggle('hidden', !wasHidden);
+    if (!wasHidden) return;
+
+    const draft = buildTwsOrderDraft();
+    const previewEl = document.getElementById('sc-tws-legs-preview');
+    if (previewEl) {
+      previewEl.innerHTML = draft.legs.map((l) => {
+        const isBuy = l.side > 0;
+        const cls = isBuy
+          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+          : 'bg-rose-500/15 text-rose-300 border-rose-500/40';
+        const dTag = l.iso_date ? l.iso_date.slice(5) : (l.exp ? `${l.exp.slice(4, 6)}-${l.exp.slice(6, 8)}` : '--');
+        return `<span class="px-2 py-0.5 rounded border ${cls}">${isBuy ? 'BUY' : 'SELL'} ${l.ratio}x ${_escHtml(dTag)} ${l.strike}${l.right} (${_escHtml(l.trading_class)})</span>`;
+      }).join('');
+    }
+    _setVal('sc-tws-limit-price', draft.defaultLimitPrice.toFixed(2));
+    const stEl = document.getElementById('sc-tws-status');
+    if (stEl) {
+      stEl.textContent = '';
+      stEl.className = 'hidden text-[11px] sc-mono-num text-amber-300';
+    }
+    updateTwsPriceHint();
+  }
+
+  async function confirmStageTwsOrder() {
+    const stEl = document.getElementById('sc-tws-status');
+    const btn = document.getElementById('sc-btn-confirm-tws');
+    const draft = buildTwsOrderDraft();
+    const limitVal = parseFloat(document.getElementById('sc-tws-limit-price')?.value);
+    const tif = (document.getElementById('sc-tws-tif')?.value || 'DAY').toUpperCase();
+    const outsideRth = Boolean(document.getElementById('sc-tws-outside-rth')?.checked);
+
+    const showErr = (msg) => {
+      if (stEl) {
+        stEl.textContent = msg;
+        stEl.className = 'text-[11px] sc-mono-num text-rose-300';
+        stEl.classList.remove('hidden');
+      }
+    };
+
+    if (!draft.legs.length || draft.legs.some((l) => !/^\d{8}$/.test(String(l.exp || '')))) {
+      showErr('Live calendar expiration required (fallback dates cannot be staged in TWS).');
+      return;
+    }
+    if (isNaN(limitVal)) {
+      showErr('Enter a valid numeric limit price.');
+      return;
+    }
+    if (draft.isSingleLeg && roundSpxTick(Math.abs(limitVal), true) < 0.05) {
+      showErr('Single-leg limit price must be at least $0.05.');
+      return;
+    }
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Staging...';
+    }
+    if (stEl) {
+      stEl.textContent = 'Qualifying contracts & staging untransmitted order in TWS...';
+      stEl.className = 'text-[11px] sc-mono-num text-cyan-300';
+      stEl.classList.remove('hidden');
+    }
+
+    try {
+      const resp = await fetch('/api/tws/stage-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          legs: draft.legs.map((l) => ({
+            id: l.id,
+            exp: l.exp,
+            strike: l.strike,
+            right: l.right,
+            trading_class: l.trading_class,
+            side: l.side,
+            ratio: l.ratio,
+          })),
+          qty: draft.qty,
+          limit_price: draft.isSingleLeg ? Math.abs(limitVal) : limitVal,
+          tif,
+          outside_rth: outsideRth,
+          strategy: draft.strategy,
+        }),
+      });
+      if (resp.status === 404) {
+        throw new Error('Restart Overvix server to enable /api/tws/stage-order');
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.status !== 'ok') {
+        throw new Error(data.detail || `HTTP ${resp.status}`);
+      }
+      if (stEl) {
+        const ordIdTxt = data.order_id ? `Order #${data.order_id}` : 'Staged';
+        stEl.textContent = `Staged in TWS · ${ordIdTxt} · ${data.action} ${data.quantity}x @ $${Number(data.limit_price || 0).toFixed(2)} LMT (${data.tif}, No Transmit)`;
+        stEl.className = 'text-[11px] sc-mono-num text-emerald-300 font-semibold';
+        stEl.classList.remove('hidden');
+      }
+    } catch (err) {
+      showErr(err.message || 'TWS staging failed');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Stage in TWS (No Transmit)';
+      }
+    }
   }
 
   async function confirmSaveTrade() {
@@ -2676,6 +2861,7 @@
     sc.evalTimePct = 55;
     document.getElementById('sc-fetch-status')?.classList.add('hidden');
     document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    document.getElementById('sc-tws-drawer')?.classList.add('hidden');
     sc.playbookMeta = null;
     if (sc.mode === 'custom') sc.mode = 'single';
     exitTrackingMode(true);
@@ -2727,6 +2913,7 @@
 
     document.getElementById('sc-fetch-status')?.classList.add('hidden');
     document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    document.getElementById('sc-tws-drawer')?.classList.add('hidden');
     exitTrackingMode(true);
 
     if (spec.mode === 'double') {
@@ -3052,6 +3239,14 @@
       document.getElementById('sc-save-drawer')?.classList.add('hidden');
     });
     document.getElementById('sc-btn-confirm-save')?.addEventListener('click', confirmSaveTrade);
+
+    document.getElementById('sc-btn-stage-tws')?.addEventListener('click', openTwsStageDrawer);
+    document.getElementById('sc-btn-cancel-tws')?.addEventListener('click', () => {
+      document.getElementById('sc-tws-drawer')?.classList.add('hidden');
+    });
+    document.getElementById('sc-btn-confirm-tws')?.addEventListener('click', confirmStageTwsOrder);
+    document.getElementById('sc-tws-limit-price')?.addEventListener('input', updateTwsPriceHint);
+    document.getElementById('sc-tws-tif')?.addEventListener('change', updateTwsPriceHint);
 
     document.getElementById('sc-btn-trk-mark')?.addEventListener('click', () => refreshTradeMark(sc.activeTradeId));
     document.getElementById('sc-btn-trk-edit')?.addEventListener('click', openEditEntryBox);
