@@ -27,7 +27,7 @@
     frontKey: '',
     backKey: '',
     activePreset: 'atm_call_cal',
-    mode: 'single',  // 'single' | 'double'
+    mode: 'single',  // 'single' | 'double' | 'custom'
     type: 'call',    // 'call' | 'put'
     spot: 7220.0,
     qty: 1,
@@ -51,6 +51,10 @@
     dblCallLongIV: 17.5,
     dblCallShortOverride: null,
     dblCallLongOverride: null,
+    // Custom Multi-Leg Spread (1-4 legs)
+    customLegs: [],
+    // Playbook Context
+    playbookMeta: null,
     // Scenario Controls
     spotMovePct: 0.0,
     evalTimePct: 55,
@@ -89,6 +93,17 @@
     const a5 = 1.061405429;
     const erf = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * Math.exp(-absX * absX);
     return 0.5 * (1.0 + sign * erf);
+  }
+
+  function normInv(p) {
+    const prob = Math.min(1 - 1e-6, Math.max(1e-6, p));
+    let x = prob >= 0.5 ? Math.sqrt(-2 * Math.log(1 - prob)) * 0.7 : -Math.sqrt(-2 * Math.log(prob)) * 0.7;
+    for (let i = 0; i < 6; i++) {
+      const err = normCDF(x) - prob;
+      const pdf = Math.max(1e-12, normPDF(x));
+      x -= err / pdf;
+    }
+    return x;
   }
 
   function bsm(S, K, T, r, q, sigma, type) {
@@ -267,6 +282,343 @@
     return { strike: atmK, iv: +atmBaseIV.toFixed(1), mid: midEst };
   }
 
+  function _legInfoForDelta(expObj, optType, absDelta) {
+    if (!expObj) return { strike: _snapStrike(sc.spot, 5), iv: 18.0, mid: null };
+    const type = optType === 'put' ? 'put' : 'call';
+    const smile = sc.skewByKey[expObj.key];
+    const dAbs = Math.min(0.95, Math.max(0.05, Number(absDelta || 0.5)));
+
+    if (Math.abs(dAbs - 0.5) < 0.02) {
+      const atm = _legInfoForExpiry(expObj, 'atm');
+      return { strike: atm.strike, iv: atm.iv, mid: type === 'call' ? atm.mid : null };
+    }
+    if (Math.abs(dAbs - 0.25) < 0.02) {
+      return _legInfoForExpiry(expObj, type === 'put' ? 'put25' : 'call25');
+    }
+
+    const step = _strikeStep(expObj);
+    const atmBaseIV = Number(expObj.atm_iv || expObj.atm_iv_var || 18.0);
+    const tYr = Math.max(expObj.dteFrac / 365.0, 0.25 / 365.0);
+    const fwd = sc.spot * Math.exp((RISK_FREE_RATE - DIV_YIELD) * tYr);
+    const discQ = Math.exp(DIV_YIELD * tYr);
+
+    const targetN = type === 'call' ? Math.min(0.99, Math.max(0.01, dAbs * discQ)) : Math.min(0.99, Math.max(0.01, (1 - dAbs) * discQ));
+    const d1 = normInv(targetN);
+
+    let estIV = atmBaseIV;
+    if (smile && typeof smile.atm_iv === 'number') {
+      const aIv = Number(smile.atm_iv);
+      if (type === 'put' && typeof smile.put_iv === 'number') {
+        const slope = (Number(smile.put_iv) - aIv) / 0.25;
+        estIV = dAbs <= 0.5 ? aIv + (0.5 - dAbs) * slope : aIv - (dAbs - 0.5) * Math.max(3, slope * 0.4);
+      } else if (type === 'call' && typeof smile.call_iv === 'number') {
+        const slope = (Number(smile.call_iv) - aIv) / 0.25;
+        estIV = dAbs <= 0.5 ? aIv + (0.5 - dAbs) * slope : aIv - (dAbs - 0.5) * Math.min(-3, slope * 0.4);
+      }
+    } else {
+      if (type === 'put') {
+        estIV = dAbs <= 0.5 ? atmBaseIV + (0.5 - dAbs) * 12.0 : atmBaseIV - (dAbs - 0.5) * 6.0;
+      } else {
+        estIV = dAbs <= 0.5 ? atmBaseIV - (0.5 - dAbs) * 6.0 : atmBaseIV + (dAbs - 0.5) * 12.0;
+      }
+    }
+    estIV = Math.min(120, Math.max(5, +estIV.toFixed(1)));
+    const sig = estIV / 100.0;
+    const sqT = Math.sqrt(tYr);
+    const rawK = fwd * Math.exp(-d1 * sig * sqT + 0.5 * sig * sig * tYr);
+    return { strike: _snapStrike(rawK, step), iv: estIV, mid: null };
+  }
+
+  function _findClosestExpiry(targetDte, minDte, maxDte, excludeKey) {
+    const list = sc.expirations || [];
+    if (!list.length) return null;
+    const pool = list.filter((e) => e && e.key !== excludeKey);
+    const candidates = pool.length ? pool : list;
+    const inBand = candidates.filter((e) => e.dte_days >= minDte && e.dte_days <= maxDte);
+    const search = inBand.length ? inBand : candidates;
+    return search.reduce((best, cur) => (Math.abs(cur.dte_days - targetDte) < Math.abs(best.dte_days - targetDte) ? cur : best), search[0]);
+  }
+
+  function resolvePlaybookTradeSpec(setupId, structureText) {
+    const txt = String(structureText || '').trim();
+    if (!txt) return null;
+
+    if (/vx1\s*\/\s*.*vx2|futures calendar/i.test(txt)) return null;
+    if (/vix call spread/i.test(txt) && !/put diagonal/i.test(txt)) return null;
+    if (/roll long put strikes down/i.test(txt)) return null;
+
+    if (/double calendar/i.test(txt)) {
+      return {
+        mode: 'double',
+        frontDte: 9, frontMin: 5, frontMax: 14,
+        backDte: 30, backMin: 21, backMax: 45,
+        strategyLabel: 'Double Calendar',
+        spotMove: 0.0, evalTimePct: 55, ivShift: -1.0, heatmapMode: 'back',
+        hint: '25Δ Put + 25Δ Call Double Calendar (Front vs Back)',
+      };
+    }
+
+    if (/long 30d\s*\/\s*short 10-14d spx put calendar/i.test(txt)) {
+      return {
+        mode: 'single', type: 'put',
+        frontDte: 12, frontMin: 7, frontMax: 16,
+        backDte: 30, backMin: 23, backMax: 45,
+        frontDelta: 0.50, backDelta: 0.50,
+        spotMove: 0.5, evalTimePct: 55, frontIvShift: -2.5, ivShift: -1.0, heatmapMode: 'back',
+        strategyLabel: 'Put Calendar',
+        hint: 'Long 30D / Short 10-14D ATM Put Calendar',
+      };
+    }
+
+    if (/long calendar.*7-10d/i.test(txt)) {
+      return {
+        mode: 'single', type: 'call',
+        frontDte: 9, frontMin: 5, frontMax: 14,
+        backDte: 30, backMin: 21, backMax: 45,
+        frontDelta: 0.50, backDelta: 0.50,
+        spotMove: 0.0, evalTimePct: 55, ivShift: -1.0, heatmapMode: 'back',
+        strategyLabel: 'ATM Call Calendar',
+        hint: 'Short 7-10D / Long 30D ATM Call Calendar',
+      };
+    }
+
+    if (/7dte short 30.*15.*put spread/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: true,
+        frontDte: 7, frontMin: 5, frontMax: 11,
+        backDte: 21, backMin: 14, backMax: 35,
+        legsSpec: [
+          { side: -1, ratio: 1, bucket: 'front', type: 'put', delta: 0.30 },
+          { side:  1, ratio: 1, bucket: 'front', type: 'put', delta: 0.15 },
+        ],
+        spotMove: 1.0, evalTimePct: 55, frontIvShift: -2.0, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: 'Short Put Spread',
+        hint: '7DTE Short 30Δ / Long 15Δ Bull Put Credit Spread',
+      };
+    }
+
+    if (/7dte short 30.*15.*call spread/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: true,
+        frontDte: 7, frontMin: 5, frontMax: 11,
+        backDte: 21, backMin: 14, backMax: 35,
+        legsSpec: [
+          { side: -1, ratio: 1, bucket: 'front', type: 'call', delta: 0.30 },
+          { side:  1, ratio: 1, bucket: 'front', type: 'call', delta: 0.15 },
+        ],
+        spotMove: -1.0, evalTimePct: 55, frontIvShift: 0.0, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: 'Short Call Spread',
+        hint: '7DTE Short 30Δ / Long 15Δ Bear Call Credit Spread',
+      };
+    }
+
+    if (/bull risk reversal/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: true,
+        frontDte: 21, frontMin: 14, frontMax: 35,
+        backDte: 45, backMin: 30, backMax: 65,
+        legsSpec: [
+          { side: -1, ratio: 1, bucket: 'front', type: 'put',  delta: 0.25 },
+          { side:  1, ratio: 1, bucket: 'front', type: 'call', delta: 0.25 },
+        ],
+        spotMove: 1.5, evalTimePct: 55, frontIvShift: -2.0, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: 'Bull Risk Reversal',
+        hint: 'Short 25Δ Put + Long 25Δ Call (Put-Skew Financed)',
+      };
+    }
+
+    if (/otm call spread/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: true,
+        frontDte: 14, frontMin: 7, frontMax: 25,
+        backDte: 35, backMin: 25, backMax: 50,
+        legsSpec: [
+          { side:  1, ratio: 1, bucket: 'front', type: 'call', delta: 0.35 },
+          { side: -1, ratio: 1, bucket: 'front', type: 'call', delta: 0.15 },
+        ],
+        spotMove: 1.5, evalTimePct: 55, frontIvShift: -2.0, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: 'OTM Call Spread',
+        hint: 'Long 35Δ / Short 15Δ Bull Call Vertical',
+      };
+    }
+
+    if (/broken-wing call fly/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: true, brokenWingCallFly: true,
+        frontDte: 14, frontMin: 7, frontMax: 25,
+        backDte: 35, backMin: 25, backMax: 50,
+        legsSpec: [
+          { side:  1, ratio: 1, bucket: 'front', type: 'call', delta: 0.40 },
+          { side: -1, ratio: 2, bucket: 'front', type: 'call', delta: 0.25 },
+          { side:  1, ratio: 1, bucket: 'front', type: 'call', delta: 0.10 },
+        ],
+        spotMove: 1.5, evalTimePct: 55, frontIvShift: -2.0, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: 'Broken-Wing Call Fly',
+        hint: '+1 40Δ / -2 25Δ / +1 10Δ Call Broken-Wing Fly',
+      };
+    }
+
+    if (/1x2 call ratio backspread/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: true,
+        frontDte: 10, frontMin: 5, frontMax: 16,
+        backDte: 30, backMin: 21, backMax: 45,
+        legsSpec: [
+          { side: -1, ratio: 1, bucket: 'front', type: 'call', delta: 0.50 },
+          { side:  1, ratio: 2, bucket: 'front', type: 'call', delta: 0.25 },
+        ],
+        spotMove: 2.2, evalTimePct: 55, frontIvShift: -2.0, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: '1x2 Call Backspread',
+        hint: 'Short 1x ATM Call / Long 2x 25Δ Call (Gap Convexity)',
+      };
+    }
+
+    if (/long 21d 60.*short 7d 30.*put diagonal/i.test(txt)) {
+      return {
+        mode: 'single', type: 'put',
+        frontDte: 7, frontMin: 5, frontMax: 11,
+        backDte: 21, backMin: 16, backMax: 30,
+        frontDelta: 0.30, backDelta: 0.60,
+        spotMove: -1.2, evalTimePct: 55, frontIvShift: 1.0, ivShift: 1.5, heatmapMode: 'back',
+        strategyLabel: 'Put Diagonal',
+        hint: 'Short 7D 30Δ Put / Long 21D 60Δ ITM Put Diagonal',
+      };
+    }
+
+    if (/short calendar/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: false,
+        frontDte: 10, frontMin: 7, frontMax: 15,
+        backDte: 45, backMin: 30, backMax: 65,
+        legsSpec: [
+          { side:  1, ratio: 1, bucket: 'front', type: 'put', delta: 0.50 },
+          { side: -1, ratio: 1, bucket: 'back',  type: 'put', delta: 0.50 },
+        ],
+        spotMove: -1.5, evalTimePct: 45, frontIvShift: 3.0, ivShift: 1.0, heatmapMode: 'front',
+        strategyLabel: 'Short Calendar',
+        hint: 'Long 7-14D Gamma / Short 30-60D Vega (Reverse Calendar)',
+      };
+    }
+
+    if (/put diagonal \(30-60d otm/i.test(txt)) {
+      return {
+        mode: 'single', type: 'put',
+        frontDte: 7, frontMin: 5, frontMax: 11,
+        backDte: 45, backMin: 30, backMax: 65,
+        frontDelta: 0.25, backDelta: 0.35,
+        spotMove: -1.5, evalTimePct: 55, frontIvShift: 1.5, ivShift: 2.0, heatmapMode: 'back',
+        strategyLabel: 'Put Diagonal',
+        hint: 'Short 5-10D 25Δ Put / Long 30-60D 35Δ OTM Put Diagonal',
+      };
+    }
+
+    if (/1x2 put ratio backspread|put backspread/i.test(txt)) {
+      const isTakeProfit = /take profit/i.test(txt);
+      return {
+        mode: 'custom', singleExp: true,
+        frontDte: 30, frontMin: 21, frontMax: 45,
+        backDte: 60, backMin: 45, backMax: 90,
+        legsSpec: [
+          { side: -1, ratio: 1, bucket: 'front', type: 'put', delta: 0.50 },
+          { side:  1, ratio: 2, bucket: 'front', type: 'put', delta: 0.25 },
+        ],
+        spotMove: isTakeProfit ? 1.2 : -2.5,
+        evalTimePct: isTakeProfit ? 30 : 45,
+        frontIvShift: isTakeProfit ? -3.0 : 3.0,
+        ivShift: 0.0,
+        heatmapMode: 'front',
+        strategyLabel: '1x2 Put Backspread',
+        hint: isTakeProfit ? 'Existing -1/+2 Put Backspread (Monetize / Vol Crush Risk)' : 'Short 1x ATM Put / Long 2x 25Δ Put Backspread',
+      };
+    }
+
+    if (/hold \/ add 21-60d put spreads/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: true,
+        frontDte: 35, frontMin: 21, frontMax: 60,
+        backDte: 60, backMin: 45, backMax: 90,
+        legsSpec: [
+          { side:  1, ratio: 1, bucket: 'front', type: 'put', delta: 0.40 },
+          { side: -1, ratio: 1, bucket: 'front', type: 'put', delta: 0.20 },
+        ],
+        spotMove: -2.0, evalTimePct: 45, frontIvShift: 2.5, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: 'Bear Put Spread',
+        hint: '21-60D Long 40Δ / Short 20Δ Put Vertical',
+      };
+    }
+
+    if (/put spread \/ diagonal|vix call spreads \/ put diagonals/i.test(txt)) {
+      return {
+        mode: 'single', type: 'put',
+        frontDte: 10, frontMin: 5, frontMax: 15,
+        backDte: 35, backMin: 21, backMax: 60,
+        frontDelta: 0.25, backDelta: 0.40,
+        spotMove: -1.5, evalTimePct: 50, frontIvShift: 2.0, ivShift: 2.5, heatmapMode: 'back',
+        strategyLabel: 'Put Diagonal',
+        hint: 'Short 7-14D 25Δ Put / Long 21-60D 40Δ Put Diagonal',
+      };
+    }
+
+    if (/scale out 21-60d long puts/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: true,
+        frontDte: 35, frontMin: 21, frontMax: 60,
+        backDte: 60, backMin: 45, backMax: 90,
+        legsSpec: [
+          { side: 1, ratio: 1, bucket: 'front', type: 'put', delta: 0.30 },
+        ],
+        spotMove: 1.2, evalTimePct: 30, frontIvShift: -3.0, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: 'Long Put',
+        hint: '21-60D Long 30Δ Put (Evaluate Rebound / Vol-Crush Exit)',
+      };
+    }
+
+    if (/30d 25d put rich vs 90d/i.test(txt)) {
+      return {
+        mode: 'single', type: 'put',
+        frontDte: 30, frontMin: 21, frontMax: 42,
+        backDte: 90, backMin: 70, backMax: 120,
+        frontDelta: 0.25, backDelta: 0.25,
+        spotMove: 0.0, evalTimePct: 45, frontIvShift: -1.5, ivShift: -0.5, heatmapMode: 'back',
+        strategyLabel: '30D/90D Put Cal',
+        hint: 'Sell 30D 25Δ Put / Buy 90D 25Δ Put',
+      };
+    }
+
+    if (/25d call crushed|buy short-dated otm call|buy 9d 25d call/i.test(txt)) {
+      return {
+        mode: 'custom', singleExp: false,
+        frontDte: 9, frontMin: 5, frontMax: 15,
+        backDte: 30, backMin: 21, backMax: 45,
+        legsSpec: [
+          { side:  1, ratio: 1, bucket: 'front', type: 'call', delta: 0.25 },
+          { side: -1, ratio: 1, bucket: 'back',  type: 'call', delta: 0.25 },
+        ],
+        spotMove: 1.0, evalTimePct: 50, frontIvShift: 1.5, ivShift: 0.0, heatmapMode: 'front',
+        strategyLabel: 'Reverse Call Cal',
+        hint: 'Long Near 25Δ Call / Short 30D 25Δ Call (Equal-Delta Skew)',
+      };
+    }
+
+    if (/put rich|equal-delta|eq-delta/i.test(txt)) {
+      return {
+        mode: 'single', type: 'put',
+        frontDte: 9, frontMin: 5, frontMax: 15,
+        backDte: 30, backMin: 21, backMax: 45,
+        frontDelta: 0.25, backDelta: 0.25,
+        spotMove: 0.0, evalTimePct: 50, frontIvShift: -1.5, ivShift: -0.5, heatmapMode: 'back',
+        strategyLabel: 'Eq-Delta Put Diag',
+        hint: 'Sell Near 25Δ Put / Buy 30D 25Δ Put (Equal-Delta Surface)',
+      };
+    }
+
+    return null;
+  }
+
+  function canOpenPlaybookTrade(setupId, structureText) {
+    return Boolean(resolvePlaybookTradeSpec(setupId, structureText));
+  }
+
   function _estimateDefaultFrontCrush(frontExp, backExp) {
     if (!frontExp) return -3.0;
     const fiv = Number(frontExp.fiv_var || frontExp.atm_iv_var || frontExp.atm_iv || 18);
@@ -423,15 +775,36 @@
   function getActiveLegs() {
     if (sc.mode === 'double') {
       return [
-        { id: 'putShort',  side: -1, bucket: 'front', type: 'put',  strike: sc.dblPutStrike,  iv: sc.dblPutShortIV,  dte: sc.shortDTE, override: sc.dblPutShortOverride },
-        { id: 'putLong',   side:  1, bucket: 'back',  type: 'put',  strike: sc.dblPutStrike,  iv: sc.dblPutLongIV,   dte: sc.longDTE,  override: sc.dblPutLongOverride },
-        { id: 'callShort', side: -1, bucket: 'front', type: 'call', strike: sc.dblCallStrike, iv: sc.dblCallShortIV, dte: sc.shortDTE, override: sc.dblCallShortOverride },
-        { id: 'callLong',  side:  1, bucket: 'back',  type: 'call', strike: sc.dblCallStrike, iv: sc.dblCallLongIV,  dte: sc.longDTE,  override: sc.dblCallLongOverride },
+        { id: 'putShort',  side: -1, ratio: 1, bucket: 'front', type: 'put',  strike: sc.dblPutStrike,  iv: sc.dblPutShortIV,  dte: sc.shortDTE, override: sc.dblPutShortOverride },
+        { id: 'putLong',   side:  1, ratio: 1, bucket: 'back',  type: 'put',  strike: sc.dblPutStrike,  iv: sc.dblPutLongIV,   dte: sc.longDTE,  override: sc.dblPutLongOverride },
+        { id: 'callShort', side: -1, ratio: 1, bucket: 'front', type: 'call', strike: sc.dblCallStrike, iv: sc.dblCallShortIV, dte: sc.shortDTE, override: sc.dblCallShortOverride },
+        { id: 'callLong',  side:  1, ratio: 1, bucket: 'back',  type: 'call', strike: sc.dblCallStrike, iv: sc.dblCallLongIV,  dte: sc.longDTE,  override: sc.dblCallLongOverride },
       ];
     }
+    if (sc.mode === 'custom') {
+      if (!sc.customLegs || !sc.customLegs.length) {
+        const step = 5;
+        const baseK = _snapStrike(sc.spot, step);
+        sc.customLegs = [
+          { id: 'c1', side:  1, ratio: 1, bucket: 'front', type: 'call', strike: baseK,          iv: Number(sc.shortIV || 20), override: null },
+          { id: 'c2', side: -1, ratio: 1, bucket: 'front', type: 'call', strike: baseK + 50,     iv: Number(Math.max(5, (sc.shortIV || 20) - 1.5).toFixed(1)), override: null },
+        ];
+      }
+      return sc.customLegs.map((cl, idx) => ({
+        id: cl.id || `c${idx + 1}`,
+        side: Number(cl.side) < 0 ? -1 : 1,
+        ratio: Math.max(1, Math.min(10, parseInt(cl.ratio || 1, 10) || 1)),
+        bucket: cl.bucket === 'back' ? 'back' : 'front',
+        type: cl.type === 'put' ? 'put' : 'call',
+        strike: Number(cl.strike || sc.spot),
+        iv: Math.max(1, Number(cl.iv || 18)),
+        dte: cl.bucket === 'back' ? sc.longDTE : sc.shortDTE,
+        override: (cl.override !== null && cl.override !== undefined && !isNaN(cl.override)) ? Number(cl.override) : null,
+      }));
+    }
     return [
-      { id: 'shortA', side: -1, bucket: 'front', type: sc.type, strike: sc.shortStrike, iv: sc.shortIV, dte: sc.shortDTE, override: sc.shortOverride },
-      { id: 'longB',  side:  1, bucket: 'back',  type: sc.type, strike: sc.longStrike,  iv: sc.longIV,  dte: sc.longDTE,  override: sc.longOverride },
+      { id: 'shortA', side: -1, ratio: 1, bucket: 'front', type: sc.type, strike: sc.shortStrike, iv: sc.shortIV, dte: sc.shortDTE, override: sc.shortOverride },
+      { id: 'longB',  side:  1, ratio: 1, bucket: 'back',  type: sc.type, strike: sc.longStrike,  iv: sc.longIV,  dte: sc.longDTE,  override: sc.longOverride },
     ];
   }
 
@@ -448,13 +821,15 @@
 
     for (let i = 0; i < legs.length; i++) {
       const leg = legs[i];
+      const mult = leg.side * Math.max(1, Number(leg.ratio || 1));
       const remDTE = Math.max(0, leg.dte - elapsedDays);
       const shift = leg.bucket === 'front' ? frontIvShiftPts : backIvShiftPts;
       const effIVPct = Math.max(1.0, leg.iv + shift + betaAdj);
       const res = bsm(evalSpot, leg.strike, remDTE / 365.0, RISK_FREE_RATE, DIV_YIELD, effIVPct / 100.0, leg.type);
-      spreadValPts += leg.side * res.price;
-      if (leg.bucket === 'front') { frontIvSum += effIVPct; frontCount++; }
-      else { backIvSum += effIVPct; backCount++; }
+      spreadValPts += mult * res.price;
+      const absRatio = Math.max(1, Number(leg.ratio || 1));
+      if (leg.bucket === 'front') { frontIvSum += effIVPct * absRatio; frontCount += absRatio; }
+      else { backIvSum += effIVPct * absRatio; backCount += absRatio; }
     }
 
     const pnlPts = spreadValPts - entryDebitPts;
@@ -505,16 +880,20 @@
     _setVal('sc-dbl-call-lmid', sc.dblCallLongOverride !== null ? sc.dblCallLongOverride : '');
 
     const isDouble = sc.mode === 'double';
-    document.getElementById('sc-single-legs-wrap')?.classList.toggle('hidden', isDouble);
+    const isCustom = sc.mode === 'custom';
+    document.getElementById('sc-single-legs-wrap')?.classList.toggle('hidden', isDouble || isCustom);
     document.getElementById('sc-double-legs-wrap')?.classList.toggle('hidden', !isDouble);
+    document.getElementById('sc-custom-legs-wrap')?.classList.toggle('hidden', !isCustom);
 
     const btnC = document.getElementById('sc-btn-type-call');
     const btnP = document.getElementById('sc-btn-type-put');
     const btnD = document.getElementById('sc-btn-type-double');
+    const btnM = document.getElementById('sc-btn-type-custom');
     const baseBtn = 'px-2 py-0.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer';
-    if (btnC) btnC.className = (!isDouble && sc.type === 'call') ? `${baseBtn} bg-emerald-500/20 text-emerald-300 border border-emerald-500/40` : `${baseBtn} text-slate-400 hover:text-white border border-transparent`;
-    if (btnP) btnP.className = (!isDouble && sc.type === 'put') ? `${baseBtn} bg-rose-500/20 text-rose-300 border border-rose-500/40` : `${baseBtn} text-slate-400 hover:text-white border border-transparent`;
+    if (btnC) btnC.className = (!isDouble && !isCustom && sc.type === 'call') ? `${baseBtn} bg-emerald-500/20 text-emerald-300 border border-emerald-500/40` : `${baseBtn} text-slate-400 hover:text-white border border-transparent`;
+    if (btnP) btnP.className = (!isDouble && !isCustom && sc.type === 'put') ? `${baseBtn} bg-rose-500/20 text-rose-300 border border-rose-500/40` : `${baseBtn} text-slate-400 hover:text-white border border-transparent`;
     if (btnD) btnD.className = isDouble ? `${baseBtn} bg-cyan-500/20 text-cyan-300 border border-cyan-500/40` : `${baseBtn} text-slate-400 hover:text-white border border-transparent`;
+    if (btnM) btnM.className = isCustom ? `${baseBtn} bg-violet-500/20 text-violet-300 border border-violet-500/40` : `${baseBtn} text-slate-400 hover:text-white border border-transparent`;
 
     document.querySelectorAll('.sc-preset-btn').forEach((btn) => {
       btn.className = (btn.dataset.scPreset === sc.activePreset)
@@ -540,6 +919,160 @@
     if (betaWrap) betaWrap.style.opacity = sc.spotVolBetaEnabled ? '1' : '0.4';
   }
 
+  function syncPlaybookBanner() {
+    const banner = document.getElementById('sc-playbook-banner');
+    if (!banner) return;
+    const pb = sc.playbookMeta;
+    if (!pb || sc.activeTrade) {
+      banner.classList.add('hidden');
+      return;
+    }
+    banner.classList.remove('hidden');
+    _setText('sc-pb-setup-title', `${pb.setupTitle || 'Vol Playbook'}${pb.score != null ? ` (${pb.score})` : ''}`);
+    const stBadge = document.getElementById('sc-pb-status-badge');
+    if (stBadge) {
+      const st = String(pb.status || 'INFO').toUpperCase();
+      stBadge.textContent = st;
+      stBadge.className = st === 'ACTIVE'
+        ? 'px-1.5 py-0.2 rounded text-[9px] sc-mono-num font-bold bg-emerald-950 text-emerald-300 border border-emerald-600'
+        : st === 'FORMING'
+          ? 'px-1.5 py-0.2 rounded text-[9px] sc-mono-num font-bold bg-amber-950 text-amber-300 border border-amber-700'
+          : st === 'VETOED'
+            ? 'px-1.5 py-0.2 rounded text-[9px] sc-mono-num font-bold bg-rose-950 text-rose-300 border border-rose-700'
+            : 'px-1.5 py-0.2 rounded text-[9px] sc-mono-num font-bold bg-slate-800 text-slate-300 border border-slate-700';
+    }
+    _setText('sc-pb-struct-name', pb.structureText || pb.strategyLabel || '--');
+    _setText('sc-pb-hint', pb.hint || '--');
+  }
+
+  function renderCustomLegsUI() {
+    const listEl = document.getElementById('sc-custom-legs-list');
+    if (!listEl) return;
+    const legs = sc.customLegs || [];
+    const frontExp = _getExpByKey(sc.frontKey);
+    const backExp = _getExpByKey(sc.backKey);
+    const fLbl = frontExp ? `${frontExp.dte_days}D ${frontExp.iso_date.slice(5)}` : `${Math.round(sc.shortDTE)}D`;
+    const bLbl = backExp ? `${backExp.dte_days}D ${backExp.iso_date.slice(5)}` : `${Math.round(sc.longDTE)}D`;
+
+    listEl.innerHTML = legs.map((leg, idx) => {
+      const isLong = Number(leg.side) >= 0;
+      const isBack = leg.bucket === 'back';
+      const isPut = leg.type === 'put';
+      const ratio = Math.max(1, Math.min(10, parseInt(leg.ratio || 1, 10) || 1));
+      const borderCls = isLong ? 'border-emerald-500/35' : 'border-rose-500/35';
+      const sideBtnCls = isLong
+        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+        : 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+      const typeBtnCls = isPut
+        ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+        : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
+      const bktBtnCls = isBack
+        ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+        : 'bg-sky-500/15 text-sky-300 border-sky-500/40';
+      const rmBtn = legs.length > 1
+        ? `<button data-sc-cleg-remove="${idx}" type="button" class="text-slate-500 hover:text-rose-400 text-xs px-1 cursor-pointer" title="Remove leg">&times;</button>`
+        : '';
+
+      return `
+        <div class="bg-[#0b0f19]/80 border ${borderCls} rounded-xl p-2 space-y-1.5">
+          <div class="flex items-center justify-between gap-1.5 flex-wrap">
+            <div class="flex items-center gap-1 flex-wrap">
+              <button data-sc-cleg-toggle-side="${idx}" type="button" class="px-1.5 py-0.5 rounded text-[10px] font-bold border ${sideBtnCls} cursor-pointer" title="Toggle Long / Short">${isLong ? 'LONG' : 'SHORT'}</button>
+              <button data-sc-cleg-cycle-ratio="${idx}" type="button" class="px-1.5 py-0.5 rounded text-[10px] sc-mono-num font-bold bg-slate-800 text-slate-200 border border-slate-700 hover:border-cyan-400 cursor-pointer" title="Click to cycle ratio (1x / 2x / 3x)">${ratio}x</button>
+              <button data-sc-cleg-toggle-type="${idx}" type="button" class="px-1.5 py-0.5 rounded text-[10px] font-bold border ${typeBtnCls} cursor-pointer" title="Toggle Call / Put">${isPut ? 'PUT' : 'CALL'}</button>
+              <button data-sc-cleg-toggle-bucket="${idx}" type="button" class="px-1.5 py-0.5 rounded text-[10px] sc-mono-num font-semibold border ${bktBtnCls} cursor-pointer" title="Toggle Expiry A / Expiry B">${isBack ? `B · ${_escHtml(bLbl)}` : `A · ${_escHtml(fLbl)}`}</button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span data-sc-cleg-theo="${idx}" class="text-[10px] sc-mono-num text-cyan-300">Theo: $0.00</span>
+              ${rmBtn}
+            </div>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5">
+            <div>
+              <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Strike</label>
+              <input data-sc-cleg-field="strike" data-sc-cleg-idx="${idx}" type="number" step="5" value="${Number(leg.strike || sc.spot)}" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
+            </div>
+            <div>
+              <label class="block text-[9px] uppercase text-slate-400 mb-0.5">IV (%)</label>
+              <input data-sc-cleg-field="iv" data-sc-cleg-idx="${idx}" type="number" step="0.1" min="1" value="${Number(leg.iv || 18)}" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
+            </div>
+            <div>
+              <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Mid $</label>
+              <input data-sc-cleg-field="override" data-sc-cleg-idx="${idx}" type="number" step="0.05" value="${(leg.override !== null && leg.override !== undefined && !isNaN(leg.override)) ? Number(leg.override) : ''}" placeholder="Auto" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-amber-300 placeholder-slate-500 focus:border-amber-400 focus:outline-none" />
+            </div>
+          </div>
+        </div>`;
+    }).join('');
+
+    listEl.querySelectorAll('[data-sc-cleg-toggle-side]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.scClegToggleSide, 10);
+        if (!sc.customLegs[idx]) return;
+        sc.customLegs[idx].side = sc.customLegs[idx].side < 0 ? 1 : -1;
+        renderCustomLegsUI();
+        recalculateAll();
+      });
+    });
+    listEl.querySelectorAll('[data-sc-cleg-cycle-ratio]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.scClegCycleRatio, 10);
+        if (!sc.customLegs[idx]) return;
+        const cur = parseInt(sc.customLegs[idx].ratio || 1, 10) || 1;
+        sc.customLegs[idx].ratio = cur >= 3 ? 1 : cur + 1;
+        renderCustomLegsUI();
+        recalculateAll();
+      });
+    });
+    listEl.querySelectorAll('[data-sc-cleg-toggle-type]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.scClegToggleType, 10);
+        if (!sc.customLegs[idx]) return;
+        sc.customLegs[idx].type = sc.customLegs[idx].type === 'put' ? 'call' : 'put';
+        sc.customLegs[idx].override = null;
+        renderCustomLegsUI();
+        recalculateAll();
+      });
+    });
+    listEl.querySelectorAll('[data-sc-cleg-toggle-bucket]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.scClegToggleBucket, 10);
+        if (!sc.customLegs[idx]) return;
+        sc.customLegs[idx].bucket = sc.customLegs[idx].bucket === 'back' ? 'front' : 'back';
+        sc.customLegs[idx].override = null;
+        renderCustomLegsUI();
+        recalculateAll();
+      });
+    });
+    listEl.querySelectorAll('[data-sc-cleg-remove]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.scClegRemove, 10);
+        if (sc.customLegs.length <= 1) return;
+        sc.customLegs.splice(idx, 1);
+        renderCustomLegsUI();
+        recalculateAll();
+      });
+    });
+    listEl.querySelectorAll('input[data-sc-cleg-field]').forEach((inp) => {
+      inp.addEventListener('input', (e) => {
+        const idx = parseInt(inp.dataset.scClegIdx, 10);
+        const field = inp.dataset.scClegField;
+        const leg = sc.customLegs[idx];
+        if (!leg) return;
+        if (field === 'override') {
+          const raw = e.target.value.trim();
+          leg.override = raw === '' ? null : Math.max(0, parseFloat(raw));
+          recalculateAll();
+        } else {
+          const v = parseFloat(e.target.value);
+          if (!isNaN(v) && ((field === 'strike' && v >= 100) || (field === 'iv' && v >= 1))) {
+            leg[field] = v;
+            recalculateAll();
+          }
+        }
+      });
+    });
+  }
+
   function recalculateAll() {
     if (!sc.expirations.length && sc.spot <= 0) return;
     const legs = getActiveLegs();
@@ -553,23 +1086,36 @@
     let netVegaDollar = 0;
     let netVanna = 0;
 
-    legs.forEach((leg) => {
+    legs.forEach((leg, idx) => {
+      const mult = leg.side * Math.max(1, Number(leg.ratio || 1));
       const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, DIV_YIELD, leg.iv / 100.0, leg.type);
       bsmById[leg.id] = res;
       const entryPx = (leg.override !== null && !isNaN(leg.override)) ? leg.override : res.price;
       entryPriceById[leg.id] = entryPx;
-      netDebitPts += leg.side * entryPx;
-      netDelta += leg.side * res.delta * sc.qty;
-      netGamma += leg.side * res.gamma * sc.qty;
-      netThetaDollar += leg.side * res.theta * MULTIPLIER * sc.qty;
-      netVegaDollar += leg.side * res.vega * MULTIPLIER * sc.qty;
-      netVanna += leg.side * res.vanna * sc.qty;
+      netDebitPts += mult * entryPx;
+      netDelta += mult * res.delta * sc.qty;
+      netGamma += mult * res.gamma * sc.qty;
+      netThetaDollar += mult * res.theta * MULTIPLIER * sc.qty;
+      netVegaDollar += mult * res.vega * MULTIPLIER * sc.qty;
+      netVanna += mult * res.vanna * sc.qty;
+      if (sc.mode === 'custom') {
+        const thEl = document.querySelector(`[data-sc-cleg-theo="${idx}"]`);
+        if (thEl) thEl.textContent = `Theo: $${res.price.toFixed(2)}`;
+      }
     });
 
     const netDebitDollar = netDebitPts * MULTIPLIER * sc.qty;
     const isTracking = !!(sc.activeTrade && sc.lockedEntryDebitPts !== null && isFinite(sc.lockedEntryDebitPts));
     const entryBaselinePts = isTracking ? sc.lockedEntryDebitPts : netDebitPts;
     const entryBaselineDollar = entryBaselinePts * MULTIPLIER * sc.qty;
+
+    const frontLegs = legs.filter((l) => l.bucket === 'front');
+    const backLegs = legs.filter((l) => l.bucket === 'back');
+    const hasFrontLegs = frontLegs.length > 0;
+    const hasBackLegs = backLegs.length > 0;
+    const isSingleFront = hasFrontLegs && !hasBackLegs;
+    const isSingleBack = !hasFrontLegs && hasBackLegs;
+    const isSingleExpiry = isSingleFront || isSingleBack || (sc.frontKey === sc.backKey);
 
     const frontExp = _getExpByKey(sc.frontKey);
     const backExp = _getExpByKey(sc.backKey);
@@ -578,13 +1124,27 @@
     const catTag = (frontExp && frontExp.catalyst) ? `${frontExp.catalyst} ` : '';
 
     _setText('sc-header-spot', sc.spot.toFixed(2));
-    _setText('sc-header-expiry-badge', `${catTag}${frontLbl} vs ${backLbl}`);
+    _setText('sc-header-expiry-badge', isSingleFront ? `${catTag}${frontLbl}` : (isSingleBack ? backLbl : `${catTag}${frontLbl} vs ${backLbl}`));
+    _setText('sc-lbl-front-exp', isSingleFront ? 'Expiry A' : 'Short Expiry A');
+    _setText('sc-lbl-back-exp', isSingleFront ? 'Expiry B (Unused)' : 'Long Expiry B');
+    const backExpWrap = document.getElementById('sc-back-exp-wrap');
+    if (backExpWrap) backExpWrap.style.opacity = isSingleFront ? '0.45' : '1';
     _setText('sc-leg-a-title', frontExp ? `${frontExp.iso_date} (${frontExp.dte_days}D ${frontExp.trading_class}${frontExp.catalyst ? ' · ' + frontExp.catalyst : ''})` : `${Math.round(sc.shortDTE)}D`);
     _setText('sc-leg-b-title', backExp ? `${backExp.iso_date} (${backExp.dte_days}D ${backExp.trading_class}${backExp.catalyst ? ' · ' + backExp.catalyst : ''})` : `${Math.round(sc.longDTE)}D`);
     _setText('sc-dbl-put-title', `${frontLbl} / ${backLbl}`);
     _setText('sc-dbl-call-title', `${frontLbl} / ${backLbl}`);
-    _setText('sc-scenario-title', catTag ? `Post-${catTag.trim()} Scenario Engine` : 'Scenario Engine');
-    _setText('sc-back-iv-lbl', `Back ${Math.round(sc.longDTE)}DTE IV Shift (Δ IV)`);
+    _setText('sc-scenario-title', catTag && !isSingleFront ? `Post-${catTag.trim()} Scenario Engine` : 'Scenario Engine');
+
+    const frontLblSpan = document.querySelector('#sc-front-iv-lbl > span:first-child');
+    if (frontLblSpan) {
+      frontLblSpan.textContent = isSingleFront
+        ? `Expiry ${Math.round(sc.shortDTE)}D IV Shift (Δ IV)`
+        : 'Front IV Crush (Δ IV)';
+    }
+    const backLblSpan = document.querySelector('#sc-back-iv-lbl > span:first-child');
+    if (backLblSpan) {
+      backLblSpan.textContent = `Back ${Math.round(sc.longDTE)}DTE IV Shift (Δ IV)`;
+    }
     _setText('sc-tt-back-lbl', sc.mode === 'double' ? `Avg Back ${Math.round(sc.longDTE)}D IV:` : `Eff. Back ${Math.round(sc.longDTE)}D IV:`);
 
     if (sc.mode === 'double') {
@@ -593,6 +1153,10 @@
       const callDeb = entryPriceById.callLong - entryPriceById.callShort;
       _setText('sc-dbl-put-theo', `Debit: $${putDeb.toFixed(2)}`);
       _setText('sc-dbl-call-theo', `Debit: $${callDeb.toFixed(2)}`);
+    } else if (sc.mode === 'custom') {
+      const legTags = legs.map((l) => `${l.side < 0 ? '-' : '+'}${l.ratio > 1 ? l.ratio + 'x' : ''}${l.strike}${l.type === 'put' ? 'P' : 'C'}`);
+      const stratTag = (sc.playbookMeta && sc.playbookMeta.strategyLabel) ? `${sc.playbookMeta.strategyLabel}: ` : 'Multi: ';
+      _setText('sc-header-summary', `${stratTag}${legTags.join(' / ')}`);
     } else {
       const sfx = sc.type === 'call' ? 'C' : 'P';
       const kind = sc.shortStrike === sc.longStrike ? 'Calendar' : 'Diagonal';
@@ -604,7 +1168,8 @@
     // Build payoff curves
     const rangePct = clampChartRange(sc.chartRangePct);
     sc.chartRangePct = rangePct;
-    const elapsedDays = (sc.evalTimePct / 100) * sc.shortDTE;
+    const evalBaseDte = hasFrontLegs ? sc.shortDTE : sc.longDTE;
+    const elapsedDays = (sc.evalTimePct / 100) * evalBaseDte;
     const steps = 160;
     const minPct = -rangePct;
     const maxPct = rangePct;
@@ -714,8 +1279,13 @@
       scenEl.textContent = fmtDollar(scenRes.pnlDollar);
       scenEl.className = `text-lg font-bold sc-mono-num mt-0.5 ${scenRes.pnlDollar >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
     }
-    const frontTag = sc.evalTimePct >= 100 ? 'A Exp' : `${Math.round(sc.shortDTE)}D ${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v`;
-    _setText('sc-metric-scen-sub', `${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% · ${frontTag} / ${Math.round(sc.longDTE)}D ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (${scenRoi >= 0 ? '+' : ''}${scenRoi.toFixed(0)}%)`);
+    const frontTag = (sc.evalTimePct >= 100 && hasFrontLegs)
+      ? 'A Exp'
+      : `${Math.round(evalBaseDte)}D ${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v`;
+    const subTxt = isSingleFront
+      ? `${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% · ${frontTag} (${scenRoi >= 0 ? '+' : ''}${scenRoi.toFixed(0)}%)`
+      : `${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% · ${frontTag} / ${Math.round(sc.longDTE)}D ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (${scenRoi >= 0 ? '+' : ''}${scenRoi.toFixed(0)}%)`;
+    _setText('sc-metric-scen-sub', subTxt);
     _setText('sc-metric-lower-be', lowerBE);
     _setText('sc-metric-upper-be', upperBE);
 
@@ -762,24 +1332,37 @@
         : 'sc-range-btn px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#0b0f19] text-slate-400 hover:text-white border border-slate-700/80 hover:border-slate-500 transition-all cursor-pointer';
     });
     if (sc.evalTimePct === 0) _setText('sc-val-eval-time', 'T+0 (Now)');
-    else if (sc.evalTimePct === 100) _setText('sc-val-eval-time', 'At Front Expiry (100%)');
-    else _setText('sc-val-eval-time', `${sc.evalTimePct}% (${Math.max(0, sc.shortDTE - elapsedDays).toFixed(2)}d left)`);
+    else if (sc.evalTimePct === 100) _setText('sc-val-eval-time', isSingleFront ? 'At Expiry (100%)' : 'At Front Expiry (100%)');
+    else _setText('sc-val-eval-time', `${sc.evalTimePct}% (${Math.max(0, evalBaseDte - elapsedDays).toFixed(2)}d left)`);
 
     const isShortExpired = sc.evalTimePct >= 100;
-    const baseFrontIV = sc.mode === 'double' ? (sc.dblPutShortIV + sc.dblCallShortIV) / 2 : sc.shortIV;
-    const baseBackIV = sc.mode === 'double' ? (sc.dblPutLongIV + sc.dblCallLongIV) / 2 : sc.longIV;
+    const avgBucketIv = (arr, fallback) => {
+      if (!arr.length) return fallback;
+      let sum = 0; let w = 0;
+      arr.forEach((l) => { const r = Math.max(1, Number(l.ratio || 1)); sum += l.iv * r; w += r; });
+      return w > 0 ? sum / w : fallback;
+    };
+    const baseFrontIV = sc.mode === 'double'
+      ? (sc.dblPutShortIV + sc.dblCallShortIV) / 2
+      : (sc.mode === 'custom' ? avgBucketIv(frontLegs, sc.shortIV) : sc.shortIV);
+    const baseBackIV = sc.mode === 'double'
+      ? (sc.dblPutLongIV + sc.dblCallLongIV) / 2
+      : (sc.mode === 'custom' ? avgBucketIv(backLegs, sc.longIV) : sc.longIV);
     _setText('sc-val-front-iv', isShortExpired ? 'Settled' : `${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v (→ ${Math.max(1, baseFrontIV + sc.frontIvShift).toFixed(1)}%)`);
     const frontWrap = document.getElementById('sc-front-iv-wrap');
     if (frontWrap) frontWrap.style.opacity = isShortExpired ? '0.45' : '1';
     document.getElementById('sc-front-expired-badge')?.classList.toggle('hidden', !isShortExpired);
 
-    _setText('sc-val-back-iv', `${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (→ ${Math.max(1, baseBackIV + sc.ivShift).toFixed(1)}%)`);
+    _setText('sc-val-back-iv', isSingleFront ? 'N/A' : `${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (→ ${Math.max(1, baseBackIV + sc.ivShift).toFixed(1)}%)`);
+    const backWrap = document.getElementById('sc-back-iv-wrap');
+    if (backWrap) backWrap.style.opacity = isSingleFront ? '0.4' : '1';
+    document.getElementById('sc-back-unused-badge')?.classList.toggle('hidden', !isSingleFront);
     _setText('sc-val-beta', `+${sc.spotVolBeta.toFixed(2)}v / -1%`);
 
     const hmMode = sc.heatmapMode || 'back';
     const hmTitles = {
       back: '2D Scenario Matrix (Spot Move vs. Back-Month Δ IV)',
-      front: '2D Scenario Matrix (Spot Move vs. Front-Month Δ IV)',
+      front: isSingleFront ? '2D Scenario Matrix (Spot Move vs. Expiry Δ IV)' : '2D Scenario Matrix (Spot Move vs. Front-Month Δ IV)',
       front_back: '2D Scenario Matrix (Front-Month Δ IV vs. Back-Month Δ IV)',
     };
     _setText('sc-heatmap-title', hmTitles[hmMode] || hmTitles.back);
@@ -788,7 +1371,7 @@
     const expWarn = (isShortExpired && hmMode !== 'back') ? ' · Front expired at 100% eval (lower Eval Time for Front IV sensitivity)' : '';
     let hmNote = '';
     if (hmMode === 'front') {
-      hmNote = `Back ΔIV: ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v · ${betaNote}${expWarn}`;
+      hmNote = isSingleFront ? `Single Expiry (${Math.round(evalBaseDte)}D) · ${betaNote}${expWarn}` : `Back ΔIV: ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v · ${betaNote}${expWarn}`;
     } else if (hmMode === 'front_back') {
       hmNote = `Spot: ${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% (${scenarioSpot.toFixed(0)}) · Eval: ${sc.evalTimePct}% · ${betaNote}${expWarn}`;
     } else {
@@ -831,6 +1414,7 @@
     };
     renderPayoffChart();
     renderHeatmap(elapsedDays, entryBaselinePts);
+    syncPlaybookBanner();
     if (isTracking) _refreshTrackerBanner();
   }
 
@@ -957,6 +1541,19 @@
     if (sc.mode === 'double') {
       drawStrike(sc.dblPutStrike, `P ${sc.dblPutStrike}`, 'rgba(244, 63, 94, 0.85)');
       drawStrike(sc.dblCallStrike, `C ${sc.dblCallStrike}`, 'rgba(16, 185, 129, 0.85)');
+    } else if (sc.mode === 'custom') {
+      const byStrike = {};
+      getActiveLegs().forEach((leg) => {
+        const k = Number(leg.strike);
+        if (!byStrike[k]) byStrike[k] = { strike: k, netQty: 0, tags: [] };
+        const signedQty = leg.side * Math.max(1, Number(leg.ratio || 1));
+        byStrike[k].netQty += signedQty;
+        byStrike[k].tags.push(`${signedQty > 0 ? '+' : ''}${signedQty} ${leg.type === 'put' ? 'P' : 'C'}`);
+      });
+      Object.values(byStrike).forEach((g) => {
+        const col = g.netQty > 0 ? 'rgba(16, 185, 129, 0.85)' : (g.netQty < 0 ? 'rgba(244, 63, 94, 0.85)' : 'rgba(56, 189, 248, 0.85)');
+        drawStrike(g.strike, `${g.tags.join('/')} ${g.strike}`, col);
+      });
     } else {
       const same = sc.shortStrike === sc.longStrike;
       drawStrike(sc.shortStrike, same ? `K ${sc.shortStrike}` : `A ${sc.shortStrike}`, 'rgba(56, 189, 248, 0.85)');
@@ -1439,6 +2036,7 @@
 
     const lastSnap = (trade.snapshots && trade.snapshots.length) ? trade.snapshots[trade.snapshots.length - 1] : null;
     const hasFreshIbkr = !!(lastSnap && lastSnap.source && lastSnap.source !== 'entry');
+    const isCustomTrade = trade.mode === 'custom' || (sc.mode !== 'double' && (legs.length !== 2 || legs.some((l) => (l.ratio || 1) > 1)));
 
     if (sc.mode === 'double') {
       const ps = legs.find((l) => l.id === 'putShort');
@@ -1463,6 +2061,19 @@
         sc.dblCallLongIV = +(markById.callLong?.curIv || cl.entry_iv).toFixed(2);
         sc.dblCallLongOverride = hasFreshIbkr ? +(markById.callLong?.markPx || 0).toFixed(2) : null;
       }
+    } else if (isCustomTrade) {
+      sc.mode = 'custom';
+      sc.customLegs = legs.map((l, idx) => ({
+        id: l.id || `c${idx + 1}`,
+        side: Number(l.side) < 0 ? -1 : 1,
+        ratio: Math.max(1, Number(l.ratio || 1)),
+        bucket: l.bucket === 'back' ? 'back' : 'front',
+        type: l.right === 'P' ? 'put' : 'call',
+        strike: Number(l.strike),
+        iv: +(markById[l.id]?.curIv || l.entry_iv).toFixed(2),
+        override: hasFreshIbkr ? +(markById[l.id]?.markPx || 0).toFixed(2) : null,
+      }));
+      renderCustomLegsUI();
     } else {
       const sA = legs.find((l) => l.id === 'shortA') || frontLeg;
       const lB = legs.find((l) => l.id === 'longB') || backLeg;
@@ -1491,6 +2102,7 @@
     document.getElementById('sc-trk-close-box')?.classList.add('hidden');
     document.getElementById('sc-save-drawer')?.classList.add('hidden');
     document.getElementById('sc-trk-action-status')?.classList.add('hidden');
+    sc.playbookMeta = null;
 
     ensureStrikesVisibleRange();
     syncInputsFromState();
@@ -1505,20 +2117,22 @@
     let netDelta = 0, netGamma = 0, netTheta = 0, netVega = 0, netVanna = 0;
 
     const legsPayload = activeLegs.map((leg) => {
+      const ratio = Math.max(1, Number(leg.ratio || 1));
+      const mult = leg.side * ratio;
       const expObj = leg.bucket === 'front' ? frontExp : backExp;
       const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, DIV_YIELD, leg.iv / 100.0, leg.type);
       const hasMid = leg.override !== null && !isNaN(leg.override);
       const px = hasMid ? Number(leg.override) : +res.price.toFixed(2);
-      entryDebitPts += leg.side * px;
-      netDelta += leg.side * res.delta * sc.qty;
-      netGamma += leg.side * res.gamma * sc.qty;
-      netTheta += leg.side * res.theta * MULTIPLIER * sc.qty;
-      netVega += leg.side * res.vega * MULTIPLIER * sc.qty;
-      netVanna += leg.side * res.vanna * sc.qty;
+      entryDebitPts += mult * px;
+      netDelta += mult * res.delta * sc.qty;
+      netGamma += mult * res.gamma * sc.qty;
+      netTheta += mult * res.theta * MULTIPLIER * sc.qty;
+      netVega += mult * res.vega * MULTIPLIER * sc.qty;
+      netVanna += mult * res.vanna * sc.qty;
       return {
         id: leg.id,
         side: leg.side,
-        ratio: 1,
+        ratio,
         bucket: leg.bucket,
         right: leg.type === 'put' ? 'P' : 'C',
         exp: expObj ? expObj.exp : '',
@@ -1533,9 +2147,14 @@
       };
     });
 
-    const strategyLbl = sc.mode === 'double'
+    let strategyLbl = sc.mode === 'double'
       ? 'Double Calendar'
       : (sc.shortStrike === sc.longStrike ? 'Calendar' : 'Diagonal');
+    if (sc.mode === 'custom') {
+      strategyLbl = (sc.playbookMeta && sc.playbookMeta.strategyLabel)
+        ? sc.playbookMeta.strategyLabel
+        : (legsPayload.length === 1 ? 'Single Leg' : (legsPayload.some((l) => l.ratio > 1) ? 'Ratio / Fly' : 'Custom Spread'));
+    }
 
     return {
       name,
@@ -1567,9 +2186,19 @@
     const backExp = _getExpByKey(sc.backKey);
     const fTag = frontExp ? frontExp.iso_date.slice(5) : `${Math.round(sc.shortDTE)}D`;
     const bTag = backExp ? backExp.iso_date.slice(5) : `${Math.round(sc.longDTE)}D`;
-    const defName = sc.mode === 'double'
-      ? `${fTag}/${bTag} ${sc.dblPutStrike}P+${sc.dblCallStrike}C 2x Cal`
-      : `${fTag}/${bTag} ${sc.shortStrike}${sc.type === 'put' ? 'P' : 'C'}${sc.longStrike !== sc.shortStrike ? '/' + sc.longStrike : ''} ${sc.shortStrike === sc.longStrike ? 'Cal' : 'Diag'}`;
+    let defName;
+    if (sc.mode === 'double') {
+      defName = `${fTag}/${bTag} ${sc.dblPutStrike}P+${sc.dblCallStrike}C 2x Cal`;
+    } else if (sc.mode === 'custom') {
+      const legs = getActiveLegs();
+      const singleFront = legs.every((l) => l.bucket === 'front');
+      const expTag = singleFront ? fTag : `${fTag}/${bTag}`;
+      const legTags = legs.map((l) => `${l.side < 0 ? '-' : '+'}${l.ratio > 1 ? l.ratio + 'x' : ''}${l.strike}${l.type === 'put' ? 'P' : 'C'}`);
+      const lbl = (sc.playbookMeta && sc.playbookMeta.strategyLabel) ? ` ${sc.playbookMeta.strategyLabel}` : ' Spread';
+      defName = `${expTag} ${legTags.join('/')}${lbl}`;
+    } else {
+      defName = `${fTag}/${bTag} ${sc.shortStrike}${sc.type === 'put' ? 'P' : 'C'}${sc.longStrike !== sc.shortStrike ? '/' + sc.longStrike : ''} ${sc.shortStrike === sc.longStrike ? 'Cal' : 'Diag'}`;
+    }
 
     const draft = _buildCurrentSpreadTradePayload(defName, '');
     _setVal('sc-save-name', defName);
@@ -1846,10 +2475,15 @@
           { id: 'callShort', exp: frontExp.exp, trading_class: frontExp.trading_class, strike: sc.dblCallStrike, right: 'C' },
           { id: 'callLong',  exp: backExp.exp,  trading_class: backExp.trading_class,  strike: sc.dblCallStrike, right: 'C' },
         ]
-      : [
-          { id: 'shortA', exp: frontExp.exp, trading_class: frontExp.trading_class, strike: sc.shortStrike, right: sc.type === 'put' ? 'P' : 'C' },
-          { id: 'longB',  exp: backExp.exp,  trading_class: backExp.trading_class,  strike: sc.longStrike,  right: sc.type === 'put' ? 'P' : 'C' },
-        ];
+      : (sc.mode === 'custom')
+        ? getActiveLegs().slice(0, 4).map((l) => {
+            const legExp = l.bucket === 'back' ? backExp : frontExp;
+            return { id: l.id, exp: legExp.exp, trading_class: legExp.trading_class, strike: l.strike, right: l.type === 'put' ? 'P' : 'C' };
+          })
+        : [
+            { id: 'shortA', exp: frontExp.exp, trading_class: frontExp.trading_class, strike: sc.shortStrike, right: sc.type === 'put' ? 'P' : 'C' },
+            { id: 'longB',  exp: backExp.exp,  trading_class: backExp.trading_class,  strike: sc.longStrike,  right: sc.type === 'put' ? 'P' : 'C' },
+          ];
 
     if (btn) btn.disabled = true;
     if (icon) icon.classList.add('animate-spin');
@@ -1894,6 +2528,19 @@
           if (typeof q.callLong.iv === 'number') sc.dblCallLongIV = q.callLong.iv;
           if (typeof q.callLong.mid === 'number') sc.dblCallLongOverride = q.callLong.mid;
         }
+      } else if (sc.mode === 'custom') {
+        sc.customLegs.forEach((leg, idx) => {
+          const lid = leg.id || `c${idx + 1}`;
+          const ql = q[lid];
+          if (ql && !ql.error) {
+            if (ql.strike) leg.strike = ql.strike;
+            if (typeof ql.iv === 'number') leg.iv = ql.iv;
+            if (typeof ql.mid === 'number') leg.override = ql.mid;
+          } else if (ql && ql.error) {
+            errs.push(ql.error);
+          }
+        });
+        renderCustomLegsUI();
       } else {
         if (q.shortA && !q.shortA.error) {
           if (q.shortA.strike) sc.shortStrike = q.shortA.strike;
@@ -2029,9 +2676,116 @@
     sc.evalTimePct = 55;
     document.getElementById('sc-fetch-status')?.classList.add('hidden');
     document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    sc.playbookMeta = null;
+    if (sc.mode === 'custom') sc.mode = 'single';
     exitTrackingMode(true);
 
     applyPreset(sc.activePreset || 'atm_call_cal');
+    ensureStrikesVisibleRange();
+    syncInputsFromState();
+    recalculateAll();
+
+    sc.isOpen = true;
+    document.getElementById('modal-spread-calc')?.classList.remove('hidden');
+    requestAnimationFrame(() => resizeCanvas());
+  }
+
+  function openPlaybookTrade(setup, structureText, ctx) {
+    const spec = resolvePlaybookTradeSpec(setup && setup.id, structureText);
+    if (!spec) {
+      open(ctx);
+      return;
+    }
+    const effectiveCtx = ctx || (typeof sc.contextProvider === 'function' ? sc.contextProvider() : {});
+    _seedContext(effectiveCtx);
+    _populateExpiryDropdowns();
+
+    const frontExp = _findClosestExpiry(spec.frontDte, spec.frontMin, spec.frontMax, null) || sc.expirations[0];
+    sc.frontKey = frontExp ? frontExp.key : sc.frontKey;
+    let backExp = _findClosestExpiry(spec.backDte || 30, spec.backMin || 21, spec.backMax || 45, sc.frontKey);
+    if (!spec.singleExp && frontExp && backExp && backExp.dteFrac <= frontExp.dteFrac) {
+      const later = sc.expirations.filter((e) => e.dteFrac > frontExp.dteFrac);
+      if (later.length) {
+        backExp = later.reduce((best, cur) => (Math.abs(cur.dte_days - (spec.backDte || 30)) < Math.abs(best.dte_days - (spec.backDte || 30)) ? cur : best), later[0]);
+      }
+    }
+    sc.backKey = backExp ? backExp.key : sc.frontKey;
+
+    sc.shortDTE = +(frontExp ? frontExp.dteFrac : 7).toFixed(2);
+    sc.longDTE = +(backExp ? Math.max(frontExp ? frontExp.dteFrac + 0.5 : 14, backExp.dteFrac) : 30).toFixed(2);
+    sc.activePreset = '';
+    sc.launchSource = 'Vol Playbook';
+    sc.playbookMeta = {
+      setupId: setup && setup.id ? setup.id : '',
+      setupTitle: (setup && (setup.title || setup.short_title)) || 'Vol Playbook',
+      status: (setup && setup.status) || '',
+      score: setup && setup.score != null ? setup.score : null,
+      structureText: structureText || '',
+      strategyLabel: spec.strategyLabel || 'Spread',
+      hint: spec.hint || '',
+    };
+
+    document.getElementById('sc-fetch-status')?.classList.add('hidden');
+    document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    exitTrackingMode(true);
+
+    if (spec.mode === 'double') {
+      applyPreset('double_cal_25d');
+      sc.activePreset = '';
+    } else if (spec.mode === 'single') {
+      sc.mode = 'single';
+      sc.type = spec.type === 'put' ? 'put' : 'call';
+      const fLeg = _legInfoForDelta(frontExp, sc.type, spec.frontDelta || 0.50);
+      const bLeg = _legInfoForDelta(backExp, sc.type, spec.backDelta || 0.50);
+      sc.shortStrike = fLeg.strike;
+      sc.shortIV = fLeg.iv;
+      sc.shortOverride = fLeg.mid;
+      sc.longStrike = bLeg.strike;
+      sc.longIV = bLeg.iv;
+      sc.longOverride = bLeg.mid;
+    } else {
+      sc.mode = 'custom';
+      const fExpObj = _getExpByKey(sc.frontKey);
+      const bExpObj = _getExpByKey(sc.backKey);
+      sc.customLegs = (spec.legsSpec || []).map((ls, idx) => {
+        const useExp = ls.bucket === 'back' ? bExpObj : fExpObj;
+        const info = _legInfoForDelta(useExp, ls.type, ls.delta);
+        return {
+          id: `c${idx + 1}`,
+          side: ls.side < 0 ? -1 : 1,
+          ratio: Math.max(1, Number(ls.ratio || 1)),
+          bucket: ls.bucket === 'back' ? 'back' : 'front',
+          type: ls.type === 'put' ? 'put' : 'call',
+          strike: info.strike,
+          iv: info.iv,
+          override: info.mid,
+        };
+      });
+
+      const step = _strikeStep(fExpObj);
+      if (spec.brokenWingCallFly && sc.customLegs.length === 3) {
+        const [l0, l1, l2] = sc.customLegs;
+        if (l1.strike <= l0.strike) l1.strike = l0.strike + step;
+        if (l2.strike <= l1.strike) l2.strike = l1.strike + 2 * step;
+        const w1 = l1.strike - l0.strike;
+        const w2 = l2.strike - l1.strike;
+        if (w2 <= w1) l2.strike = l1.strike + w1 + Math.max(step, 10);
+      } else if (spec.singleExp && sc.customLegs.length === 2 && sc.customLegs[0].type === sc.customLegs[1].type && sc.customLegs[0].strike === sc.customLegs[1].strike) {
+        const l1 = sc.customLegs[1];
+        l1.strike = l1.type === 'put' ? Math.max(100, l1.strike - step) : l1.strike + step;
+      }
+      renderCustomLegsUI();
+    }
+
+    const fExp = _getExpByKey(sc.frontKey);
+    const bExp = _getExpByKey(sc.backKey);
+    sc.defaultFrontCrush = _estimateDefaultFrontCrush(fExp, bExp);
+    sc.frontIvShift = typeof spec.frontIvShift === 'number' ? spec.frontIvShift : sc.defaultFrontCrush;
+    sc.ivShift = typeof spec.ivShift === 'number' ? spec.ivShift : -1.0;
+    sc.spotMovePct = typeof spec.spotMove === 'number' ? spec.spotMove : 0.0;
+    sc.evalTimePct = typeof spec.evalTimePct === 'number' ? spec.evalTimePct : 55;
+    sc.heatmapMode = spec.heatmapMode || 'back';
+
     ensureStrikesVisibleRange();
     syncInputsFromState();
     recalculateAll();
@@ -2075,13 +2829,33 @@
 
     const onExpChange = () => {
       if (sc.activeTrade) exitTrackingMode(true);
+      const prevFront = sc.frontKey;
+      const prevBack = sc.backKey;
       sc.frontKey = document.getElementById('sc-select-front-exp')?.value || sc.frontKey;
       sc.backKey = document.getElementById('sc-select-back-exp')?.value || sc.backKey;
       const fExp = _getExpByKey(sc.frontKey);
       const bExp = _getExpByKey(sc.backKey);
       sc.defaultFrontCrush = _estimateDefaultFrontCrush(fExp, bExp);
       sc.frontIvShift = sc.defaultFrontCrush;
-      applyPreset(sc.activePreset || 'atm_call_cal');
+      if (sc.mode === 'custom') {
+        sc.shortDTE = +((fExp && fExp.dteFrac) || sc.shortDTE).toFixed(2);
+        sc.longDTE = +((bExp && bExp.dteFrac) || sc.longDTE).toFixed(2);
+        sc.customLegs.forEach((leg) => {
+          const expChanged = (leg.bucket === 'back' && sc.backKey !== prevBack) || (leg.bucket !== 'back' && sc.frontKey !== prevFront);
+          if (expChanged) {
+            const targetExp = leg.bucket === 'back' ? bExp : fExp;
+            if (targetExp) {
+              const atmBase = Number(targetExp.atm_iv || targetExp.atm_iv_var || leg.iv || 18);
+              const d = bsm(sc.spot, leg.strike, Math.max(0.25, targetExp.dteFrac) / 365.0, RISK_FREE_RATE, DIV_YIELD, atmBase / 100.0, leg.type).delta;
+              leg.iv = _legInfoForDelta(targetExp, leg.type, Math.abs(d)).iv;
+              leg.override = null;
+            }
+          }
+        });
+        renderCustomLegsUI();
+      } else {
+        applyPreset(sc.activePreset || 'atm_call_cal');
+      }
       syncInputsFromState();
       recalculateAll();
     };
@@ -2105,6 +2879,47 @@
     document.getElementById('sc-btn-type-double')?.addEventListener('click', () => {
       sc.mode = 'double'; sc.activePreset = '';
       syncInputsFromState(); recalculateAll();
+    });
+    document.getElementById('sc-btn-type-custom')?.addEventListener('click', () => {
+      if (sc.mode !== 'custom') {
+        sc.customLegs = getActiveLegs().map((l, idx) => ({
+          id: `c${idx + 1}`,
+          side: l.side,
+          ratio: l.ratio || 1,
+          bucket: l.bucket,
+          type: l.type,
+          strike: l.strike,
+          iv: l.iv,
+          override: l.override,
+        }));
+      }
+      sc.mode = 'custom';
+      sc.activePreset = '';
+      renderCustomLegsUI();
+      syncInputsFromState();
+      recalculateAll();
+    });
+    document.getElementById('sc-btn-add-leg')?.addEventListener('click', () => {
+      if (sc.customLegs.length >= 4) return;
+      const last = sc.customLegs[sc.customLegs.length - 1];
+      const step = _strikeStep(_getExpByKey(sc.frontKey));
+      sc.customLegs.push({
+        id: `c${Date.now().toString(36).slice(-4)}`,
+        side: last ? -last.side : 1,
+        ratio: 1,
+        bucket: last ? last.bucket : 'front',
+        type: last ? last.type : 'call',
+        strike: last ? last.strike + step : _snapStrike(sc.spot, step),
+        iv: last ? last.iv : 18.0,
+        override: null,
+      });
+      renderCustomLegsUI();
+      recalculateAll();
+    });
+    document.getElementById('sc-btn-flip-legs')?.addEventListener('click', () => {
+      sc.customLegs.forEach((l) => { l.side = l.side < 0 ? 1 : -1; });
+      renderCustomLegsUI();
+      recalculateAll();
     });
 
     document.querySelectorAll('.sc-scen-btn').forEach((btn) => {
@@ -2309,5 +3124,13 @@
     });
   }
 
-  window.OvervixSpreadCalc = { init, open, close, openSavedTrade, setContextProvider };
+  window.OvervixSpreadCalc = {
+    init,
+    open,
+    close,
+    openSavedTrade,
+    openPlaybookTrade,
+    canOpenPlaybookTrade,
+    setContextProvider,
+  };
 })();

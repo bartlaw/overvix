@@ -1665,7 +1665,7 @@
       <header class="bg-[#131a2a] border border-slate-800/80 rounded-xl p-3.5 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
         <div class="space-y-1">
           <div class="flex flex-wrap items-center gap-2">
-            <h2 class="text-base font-bold tracking-tight text-white">SPX Calendar &amp; Diagonal Scenario Calculator</h2>
+            <h2 id="sc-modal-title" class="text-base font-bold tracking-tight text-white">SPX Calendar &amp; Diagonal Scenario Calculator</h2>
             <span id="sc-header-expiry-badge" class="px-2 py-0.5 rounded-md text-[11px] sc-mono-num font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30">--</span>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs sc-mono-num text-slate-400">
@@ -1698,6 +1698,18 @@
           <button id="sc-btn-close" type="button" class="ml-1 w-7 h-7 rounded-lg flex items-center justify-center bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white text-base leading-none cursor-pointer" title="Close Calculator (Esc)">&times;</button>
         </div>
       </header>
+
+      <!-- PLAYBOOK TRADE CONTEXT BANNER -->
+      <div id="sc-playbook-banner" class="hidden bg-cyan-950/35 border border-cyan-500/40 rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <span class="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 flex-shrink-0">Playbook</span>
+          <span id="sc-pb-setup-title" class="font-bold text-white">--</span>
+          <span id="sc-pb-status-badge" class="px-1.5 py-0.2 rounded text-[9px] sc-mono-num font-bold bg-slate-800 text-slate-300 border border-slate-700">--</span>
+          <span class="text-slate-600">&middot;</span>
+          <span id="sc-pb-struct-name" class="sc-mono-num text-cyan-200 truncate">--</span>
+        </div>
+        <span id="sc-pb-hint" class="text-[10px] sc-mono-num text-slate-400">--</span>
+      </div>
 
       <!-- INLINE SAVE TRADE DRAWER -->
       <section id="sc-save-drawer" class="hidden bg-[#131a2a] border border-emerald-500/40 rounded-xl p-3 space-y-2.5">
@@ -1853,6 +1865,7 @@
                 <button id="sc-btn-type-call" type="button" class="px-2 py-0.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer">CALL</button>
                 <button id="sc-btn-type-put" type="button" class="px-2 py-0.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer">PUT</button>
                 <button id="sc-btn-type-double" type="button" class="px-2 py-0.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer">2x CAL</button>
+                <button id="sc-btn-type-custom" type="button" class="px-2 py-0.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer" title="Custom 1-4 leg spread (Vertical, Ratio, Fly, Risk Reversal, Short Cal)">MULTI</button>
               </div>
             </div>
 
@@ -1866,11 +1879,11 @@
                 <input id="sc-input-qty" type="number" min="1" max="500" step="1" value="1" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-2 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
               </div>
               <div class="col-span-6">
-                <label for="sc-select-front-exp" class="block text-[10px] uppercase tracking-wide text-sky-400 mb-1">Short Expiry A</label>
+                <label id="sc-lbl-front-exp" for="sc-select-front-exp" class="block text-[10px] uppercase tracking-wide text-sky-400 mb-1">Short Expiry A</label>
                 <select id="sc-select-front-exp" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-1.5 py-1 text-[11px] sc-mono-num text-sky-300 focus:border-sky-400 focus:outline-none cursor-pointer"></select>
               </div>
-              <div class="col-span-6">
-                <label for="sc-select-back-exp" class="block text-[10px] uppercase tracking-wide text-amber-400 mb-1">Long Expiry B</label>
+              <div id="sc-back-exp-wrap" class="col-span-6 transition-opacity">
+                <label id="sc-lbl-back-exp" for="sc-select-back-exp" class="block text-[10px] uppercase tracking-wide text-amber-400 mb-1">Long Expiry B</label>
                 <select id="sc-select-back-exp" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-1.5 py-1 text-[11px] sc-mono-num text-amber-300 focus:border-amber-400 focus:outline-none cursor-pointer"></select>
               </div>
             </div>
@@ -2000,6 +2013,15 @@
                 </div>
               </div>
             </div>
+
+            <!-- Custom Multi-Leg Spread (1-4 Legs: Verticals, Ratios, Fly, Risk Reversal, Short Cal) -->
+            <div id="sc-custom-legs-wrap" class="hidden space-y-2">
+              <div id="sc-custom-legs-list" class="space-y-2"></div>
+              <div class="flex items-center justify-between gap-2 pt-0.5">
+                <button id="sc-btn-add-leg" type="button" class="px-2 py-1 rounded-lg text-[10px] font-semibold bg-[#0b0f19] hover:bg-slate-800 border border-slate-700/80 hover:border-cyan-400/60 text-cyan-300 transition cursor-pointer">+ Add Leg</button>
+                <button id="sc-btn-flip-legs" type="button" class="px-2 py-1 rounded-lg text-[10px] font-semibold bg-[#0b0f19] hover:bg-slate-800 border border-slate-700/80 hover:border-amber-400/60 text-amber-300 transition cursor-pointer" title="Invert Long/Short on all legs">Flip Sides</button>
+              </div>
+            </div>
           </section>
 
           <!-- 2. Scenario Engine -->
@@ -2050,9 +2072,12 @@
                 <input id="sc-slider-front-iv" type="range" min="-20.0" max="15.0" step="0.5" value="-3.0" class="w-full" />
               </div>
 
-              <div>
-                <div class="flex justify-between text-xs mb-1">
-                  <span id="sc-back-iv-lbl" class="text-amber-300 font-medium">Back IV Shift (&Delta; IV)</span>
+              <div id="sc-back-iv-wrap" class="transition-opacity">
+                <div class="flex justify-between items-center text-xs mb-1">
+                  <span id="sc-back-iv-lbl" class="text-amber-300 font-medium flex items-center gap-1.5">
+                    <span>Back IV Shift (&Delta; IV)</span>
+                    <span id="sc-back-unused-badge" class="hidden px-1 py-0.2 rounded text-[9px] font-bold bg-slate-700 text-slate-300">SINGLE EXP</span>
+                  </span>
                   <span id="sc-val-back-iv" class="sc-mono-num font-semibold text-amber-300">-1.0v</span>
                 </div>
                 <input id="sc-slider-back-iv" type="range" min="-8.0" max="12.0" step="0.1" value="-1.0" class="w-full" />
@@ -2193,8 +2218,8 @@
 
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + DASHBOARD SCRIPT -->
   <script src="/static/trade_book.js?v=1.0"></script>
-  <script src="/static/spread_calc.js?v=2.3"></script>
-  <script src="/static/dashboard.js?v=11.10"></script>
+  <script src="/static/spread_calc.js?v=2.4"></script>
+  <script src="/static/dashboard.js?v=11.11"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

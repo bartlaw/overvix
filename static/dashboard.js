@@ -8592,6 +8592,25 @@ function updateSwingDivUI(data) {
   }
 }
 
+let lastVolPlaybookData = null;
+let lastVolPlaybookPayload = null;
+const vpExpandedQuietIds = new Set();
+
+function getSpreadCalcContext(source = 'Term Structure') {
+  const hudSpot = parseFloat(document.getElementById('optts-hud-spot')?.textContent);
+  const liveSpot = (optTsData && optTsData.snapshot && typeof optTsData.snapshot.spot === 'number')
+    ? optTsData.snapshot.spot
+    : (Number.isFinite(hudSpot) ? hudSpot : 7200);
+  const slopeVal = parseFloat(document.getElementById('param-slope')?.textContent);
+  return {
+    optTsData,
+    selectedSlots: optTsSelectedSlots,
+    liveSpot,
+    spotVolBeta: Number.isFinite(slopeVal) ? slopeVal : undefined,
+    source,
+  };
+}
+
 function getActiveVolPlaybookPayload(data) {
   if (!data || currentAssetPair === 'NDX') return null;
   if (!data.is_historical && isGthEnabled && data.session_status === 'GTH_ACTIVE' && data.gth && data.gth.vol_playbook) {
@@ -8615,7 +8634,31 @@ function setupVolPlaybookControls() {
       loadTacticalSignal();
     }
   });
-  pop.addEventListener('click', (e) => e.stopPropagation());
+  pop.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const chip = e.target.closest('.vp-calc-chip');
+    if (chip) {
+      const setupId = chip.getAttribute('data-vp-calc-setup');
+      const sIdx = parseInt(chip.getAttribute('data-vp-struct-idx'), 10);
+      const setups = (lastVolPlaybookPayload && Array.isArray(lastVolPlaybookPayload.setups)) ? lastVolPlaybookPayload.setups : [];
+      const setup = setups.find((x) => x.id === setupId);
+      const structText = (setup && Array.isArray(setup.structures) && !isNaN(sIdx)) ? setup.structures[sIdx] : '';
+      if (setup && structText && window.OvervixSpreadCalc && typeof window.OvervixSpreadCalc.openPlaybookTrade === 'function') {
+        pop.classList.add('hidden');
+        window.OvervixSpreadCalc.openPlaybookTrade(setup, structText, getSpreadCalcContext('Vol Playbook'));
+      }
+      return;
+    }
+    const quietToggle = e.target.closest('[data-vp-quiet-toggle]');
+    if (quietToggle) {
+      const setupId = quietToggle.getAttribute('data-vp-quiet-toggle');
+      if (setupId) {
+        if (vpExpandedQuietIds.has(setupId)) vpExpandedQuietIds.delete(setupId);
+        else vpExpandedQuietIds.add(setupId);
+        if (lastVolPlaybookData) updateVolPlaybookUI(lastVolPlaybookData);
+      }
+    }
+  });
   document.addEventListener('click', () => {
     if (!pop.classList.contains('hidden')) pop.classList.add('hidden');
   });
@@ -8645,6 +8688,21 @@ function updateVolPlaybookUI(data) {
 
   const vp = getActiveVolPlaybookPayload(data);
   if (!vp) return;
+  lastVolPlaybookData = data;
+  lastVolPlaybookPayload = vp;
+
+  const escVpHtml = (val) => String(val == null ? '' : val)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const renderPlaybookStructureChips = (setup) => {
+    const canCheck = window.OvervixSpreadCalc && typeof window.OvervixSpreadCalc.canOpenPlaybookTrade === 'function';
+    return (setup.structures || []).map((st, idx) => {
+      const linkable = canCheck && window.OvervixSpreadCalc.canOpenPlaybookTrade(setup.id, st);
+      if (linkable) {
+        return `<button type="button" data-vp-calc-setup="${escVpHtml(setup.id)}" data-vp-struct-idx="${idx}" class="vp-calc-chip inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-950/70 hover:bg-cyan-900/90 border border-cyan-700/80 hover:border-cyan-400 text-[9px] font-mono text-cyan-200 hover:text-white transition cursor-pointer" title="Open in SPX Options Calculator"><span>${escVpHtml(st)}</span><span class="text-cyan-400">&#8599;</span></button>`;
+      }
+      return `<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-900/70 border border-slate-700/70 text-[9px] font-mono text-slate-400" title="Non-SPX / roll management item">${escVpHtml(st)}</span>`;
+    }).join('');
+  };
 
   const eqTitleEl = document.getElementById('pop-rr25-eq-title');
   const eqHeadEl = document.getElementById('pop-rr25-eq-slope-head');
@@ -8866,9 +8924,7 @@ function updateVolPlaybookUI(data) {
         const warnHtml = (s.warnings || []).map(w =>
           `<div class="mt-1 text-[10px] text-amber-300/90">&#9888; ${w}</div>`
         ).join('');
-        const structHtml = (s.structures || []).map(st =>
-          `<span class="px-1.5 py-0.5 rounded bg-cyan-950/60 border border-cyan-800/70 text-[9px] font-mono text-cyan-200">${st}</span>`
-        ).join('');
+        const structHtml = renderPlaybookStructureChips(s);
         const idxTag = (s.confidence === 'INDEX_ONLY')
           ? `<span class="px-1 py-0.2 rounded bg-slate-800 text-slate-400 border border-slate-700 text-[9px] font-mono" title="Evaluated from index & term structure feeds (live smile/futures offline)">Idx</span>`
           : '';
@@ -8904,16 +8960,24 @@ function updateVolPlaybookUI(data) {
         const miss = (s.conditions || []).find(c => c.available && !c.met) || (s.conditions || [])[0];
         const missTxt = miss ? `${miss.label}: ${miss.value}` : s.summary;
         const stCls = s.status === 'STANDBY' ? 'text-slate-500' : 'text-slate-400';
+        const isOpen = vpExpandedQuietIds.has(s.id);
+        const structChips = isOpen
+          ? `<div class="flex flex-wrap gap-1 px-2 pb-2 pt-1 bg-slate-950/70 border-t border-slate-800/60">${renderPlaybookStructureChips(s)}</div>`
+          : '';
         return `
-          <div class="flex items-center justify-between gap-2 px-2 py-1.5">
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="font-semibold text-slate-200 truncate">${s.title}</span>
-              <span class="text-[9px] ${stCls}">[${s.status}]</span>
+          <div>
+            <div data-vp-quiet-toggle="${escVpHtml(s.id)}" class="flex items-center justify-between gap-2 px-2 py-1.5 hover:bg-slate-900/70 cursor-pointer transition" title="Click to expand trade structures">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-[9px] text-slate-500">${isOpen ? '&#9662;' : '&#9656;'}</span>
+                <span class="font-semibold text-slate-200 truncate">${s.title}</span>
+                <span class="text-[9px] ${stCls}">[${s.status}]</span>
+              </div>
+              <div class="flex items-center gap-2 flex-shrink-0">
+                <span class="text-[9px] text-slate-400 max-w-[230px] truncate" title="${escVpHtml(missTxt)}">${missTxt}</span>
+                <span class="font-bold text-slate-300 w-7 text-right">${s.score}</span>
+              </div>
             </div>
-            <div class="flex items-center gap-2 flex-shrink-0">
-              <span class="text-[9px] text-slate-400 max-w-[230px] truncate" title="${missTxt}">${missTxt}</span>
-              <span class="font-bold text-slate-300 w-7 text-right">${s.score}</span>
-            </div>
+            ${structChips}
           </div>
         `;
       }).join('');
@@ -13242,20 +13306,6 @@ function setupOptTermStructureControls() {
 
   const btnCalc = document.getElementById('btn-optts-calc');
   const btnSkewCalc = document.getElementById('btn-optts-skew-calc');
-  const getSpreadCalcContext = (source = 'Term Structure') => {
-    const hudSpot = parseFloat(document.getElementById('optts-hud-spot')?.textContent);
-    const liveSpot = (optTsData && optTsData.snapshot && typeof optTsData.snapshot.spot === 'number')
-      ? optTsData.snapshot.spot
-      : (Number.isFinite(hudSpot) ? hudSpot : 7200);
-    const slopeVal = parseFloat(document.getElementById('param-slope')?.textContent);
-    return {
-      optTsData,
-      selectedSlots: optTsSelectedSlots,
-      liveSpot,
-      spotVolBeta: Number.isFinite(slopeVal) ? slopeVal : undefined,
-      source,
-    };
-  };
   if (window.OvervixSpreadCalc && typeof window.OvervixSpreadCalc.setContextProvider === 'function') {
     window.OvervixSpreadCalc.setContextProvider(() => getSpreadCalcContext('Trade Book'));
   }
