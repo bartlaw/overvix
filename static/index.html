@@ -1745,18 +1745,26 @@
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2">
             <span class="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/40">TWS Staged Order &middot; No Transmit</span>
+            <div class="flex items-center gap-0.5 bg-[#0b0f19] p-0.5 rounded-lg border border-slate-700/80">
+              <button data-sc-tws-sym="SPX" type="button" class="sc-tws-sym-btn px-2 py-0.5 rounded text-[10px] sc-mono-num font-bold transition cursor-pointer">SPX</button>
+              <button data-sc-tws-sym="XSP" type="button" class="sc-tws-sym-btn px-2 py-0.5 rounded text-[10px] sc-mono-num font-bold transition cursor-pointer" title="Mini-SPX: 1/10th strikes &amp; premium, PM-settled">XSP (1/10)</button>
+            </div>
             <span class="text-[11px] text-slate-400">Places an untransmitted limit order in TWS for manual review &amp; transmit.</span>
           </div>
           <span id="sc-tws-status" class="hidden text-[11px] sc-mono-num text-amber-300"></span>
         </div>
-        <div id="sc-tws-legs-preview" class="flex flex-wrap gap-1.5 text-[11px] sc-mono-num"></div>
+        <div id="sc-tws-legs-preview" class="flex flex-wrap gap-1.5 text-[11px] sc-mono-num items-center"></div>
         <div class="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
-          <div class="md:col-span-5">
+          <div class="md:col-span-4">
             <div class="flex items-center justify-between gap-2 mb-1">
               <label for="sc-tws-limit-price" class="block text-[10px] uppercase tracking-wide text-slate-400">Limit Price (+ Debit / - Credit)</label>
               <span id="sc-tws-price-hint" class="text-[10px] sc-mono-num text-cyan-300">--</span>
             </div>
             <input id="sc-tws-limit-price" type="number" step="0.05" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs sc-mono-num text-white focus:border-amber-400 focus:outline-none" />
+          </div>
+          <div class="md:col-span-1">
+            <label for="sc-tws-qty" class="block text-[10px] uppercase tracking-wide text-slate-400 mb-1">Qty</label>
+            <input id="sc-tws-qty" type="number" min="1" max="500" step="1" value="1" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs sc-mono-num text-white focus:border-amber-400 focus:outline-none" />
           </div>
           <div class="md:col-span-2">
             <label for="sc-tws-tif" class="block text-[10px] uppercase tracking-wide text-slate-400 mb-1">TIF</label>
@@ -2260,7 +2268,7 @@
 
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + DASHBOARD SCRIPT -->
   <script src="/static/trade_book.js?v=1.0"></script>
-  <script src="/static/spread_calc.js?v=2.5"></script>
+  <script src="/static/spread_calc.js?v=2.6"></script>
   <script src="/static/dashboard.js?v=11.11"></script>
 
   <!-- PWA Service Worker & Install Handler -->

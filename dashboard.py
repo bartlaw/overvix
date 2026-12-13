@@ -2233,13 +2233,17 @@ async def stage_tws_options_order(
     tif: str = "DAY",
     outside_rth: bool = False,
     order_ref: str = "Overvix",
+    underlying: str = "SPX",
 ) -> Dict[str, Any]:
     """
-    Create and send an UNTRANSMITTED single-leg or BAG combo SPX options limit order to IBKR TWS.
+    Create and send an UNTRANSMITTED single-leg or BAG combo SPX/XSP options limit order to IBKR TWS.
     `order.transmit = False` is ALWAYS hardcoded so the order is staged in TWS for manual review/transmit.
     """
     if not legs or len(legs) > 4:
         return {"status": "error", "http_status": 400, "detail": "Provide 1 to 4 option legs."}
+    sym = str(underlying or "SPX").strip().upper()
+    if sym not in ("SPX", "XSP"):
+        return {"status": "error", "http_status": 400, "detail": "Unsupported underlying; use SPX or XSP."}
     if Contract is None or ComboLeg is None or LimitOrder is None or Option is None:
         return {"status": "error", "http_status": 503, "detail": "IBKR contract/order classes are unavailable."}
     if not ib_client or not ib_client.isConnected():
@@ -2275,9 +2279,12 @@ async def stage_tws_options_order(
         r_c = str(raw_l.get("right") or "C").strip().upper()[:1]
         if r_c not in ("C", "P"):
             return {"status": "error", "http_status": 400, "detail": f"Invalid option right '{raw_l.get('right')}'."}
-        tc_c = str(raw_l.get("trading_class") or "SPXW").strip().upper()
-        if tc_c not in ("SPX", "SPXW"):
-            tc_c = "SPXW"
+        if sym == "XSP":
+            tc_c = "XSP"
+        else:
+            tc_c = str(raw_l.get("trading_class") or "SPXW").strip().upper()
+            if tc_c not in ("SPX", "SPXW"):
+                tc_c = "SPXW"
         try:
             side_i = -1 if int(raw_l.get("side") or 1) < 0 else 1
         except (TypeError, ValueError):
@@ -2299,12 +2306,13 @@ async def stage_tws_options_order(
         state.opt_ts_skew_lock = asyncio.Lock()
 
     uniq_specs: Dict[Tuple[str, float, str, str], Any] = {}
+    uniq_xsp_base: Dict[Tuple[str, float, str], Any] = {}
     init_reqs = []
     for item in parsed:
         uk = (item["exp"], item["strike"], item["right"], item["trading_class"])
         if uk not in uniq_specs:
             uniq_specs[uk] = None
-            init_reqs.append(Option("SPX", item["exp"], float(item["strike"]), item["right"], "SMART", currency="USD", tradingClass=item["trading_class"]))
+            init_reqs.append(Option(sym, item["exp"], float(item["strike"]), item["right"], "SMART", currency="USD", tradingClass=item["trading_class"]))
 
     async with state.opt_ts_skew_lock:
         if not ib_client.isConnected():
@@ -2314,25 +2322,49 @@ async def stage_tws_options_order(
         except Exception as qe:
             return {"status": "error", "http_status": 502, "detail": f"IBKR contract qualification failed: {qe}"}
 
-    for qc in (q_res or []):
-        if qc and getattr(qc, "conId", None):
-            qk = (
-                str(getattr(qc, "lastTradeDateOrContractMonth", "") or "")[:8],
-                float(getattr(qc, "strike", 0) or 0),
-                str(getattr(qc, "right", "") or ""),
-                str(getattr(qc, "tradingClass", "") or ""),
-            )
-            uniq_specs[qk] = qc
+        for qc in (q_res or []):
+            if qc and getattr(qc, "conId", None):
+                q_exp = str(getattr(qc, "lastTradeDateOrContractMonth", "") or "")[:8]
+                q_k = float(getattr(qc, "strike", 0) or 0)
+                q_r = str(getattr(qc, "right", "") or "")
+                q_tc = str(getattr(qc, "tradingClass", "") or "")
+                uniq_specs[(q_exp, q_k, q_r, q_tc)] = qc
+                uniq_xsp_base[(q_exp, q_k, q_r)] = qc
+
+        if sym == "XSP":
+            missing_reqs = []
+            seen_miss = set()
+            for item in parsed:
+                uk = (item["exp"], item["strike"], item["right"], item["trading_class"])
+                bk = (item["exp"], item["strike"], item["right"])
+                if uniq_specs.get(uk) is None and uniq_xsp_base.get(bk) is None and bk not in seen_miss:
+                    seen_miss.add(bk)
+                    missing_reqs.append(Option("XSP", item["exp"], float(item["strike"]), item["right"], "SMART", currency="USD"))
+            if missing_reqs:
+                try:
+                    fb_res = await asyncio.wait_for(ib_client.qualifyContractsAsync(*missing_reqs), timeout=6.0)
+                except Exception:
+                    fb_res = []
+                for qc in (fb_res or []):
+                    if qc and getattr(qc, "conId", None):
+                        q_exp = str(getattr(qc, "lastTradeDateOrContractMonth", "") or "")[:8]
+                        q_k = float(getattr(qc, "strike", 0) or 0)
+                        q_r = str(getattr(qc, "right", "") or "")
+                        q_tc = str(getattr(qc, "tradingClass", "") or "XSP")
+                        uniq_specs[(q_exp, q_k, q_r, q_tc)] = qc
+                        uniq_xsp_base[(q_exp, q_k, q_r)] = qc
 
     qualified_legs: List[Tuple[Dict[str, Any], Any]] = []
     for item in parsed:
         uk = (item["exp"], item["strike"], item["right"], item["trading_class"])
         qc = uniq_specs.get(uk)
+        if (not qc or not getattr(qc, "conId", None)) and sym == "XSP":
+            qc = uniq_xsp_base.get((item["exp"], item["strike"], item["right"]))
         if not qc or not getattr(qc, "conId", None):
             return {
                 "status": "error",
                 "http_status": 400,
-                "detail": f"Contract not found in IBKR for {item['exp']} {item['strike']:g}{item['right']} ({item['trading_class']}). Verify strike & expiry.",
+                "detail": f"Contract not found in IBKR for {sym} {item['exp']} {item['strike']:g}{item['right']} ({item['trading_class']}). Verify strike & expiry.",
             }
         qualified_legs.append((item, qc))
 
@@ -2341,10 +2373,15 @@ async def stage_tws_options_order(
         action = "BUY" if item["side"] > 0 else "SELL"
         total_qty = qty_i * item["ratio"]
         raw_px = abs(raw_lmt)
-        lmt_price = round(raw_px * 20.0) / 20.0 if raw_px < 3.0 else round(raw_px * 10.0) / 10.0
+        if sym == "XSP":
+            lmt_price = round(raw_px * 100.0) / 100.0 if raw_px < 3.0 else round(raw_px * 20.0) / 20.0
+            min_px = 0.01
+        else:
+            lmt_price = round(raw_px * 20.0) / 20.0 if raw_px < 3.0 else round(raw_px * 10.0) / 10.0
+            min_px = 0.05
         lmt_price = round(lmt_price, 2)
-        if lmt_price < 0.05:
-            return {"status": "error", "http_status": 400, "detail": "Single-leg limit price must be at least $0.05."}
+        if lmt_price < min_px:
+            return {"status": "error", "http_status": 400, "detail": f"Single-leg {sym} limit price must be at least ${min_px:.2f}."}
         signed_lmt = lmt_price if action == "BUY" else -lmt_price
         contract = qc
         legs_summary = [{
@@ -2353,7 +2390,7 @@ async def stage_tws_options_order(
             "exp": item["exp"],
             "strike": item["strike"],
             "right": item["right"],
-            "trading_class": item["trading_class"],
+            "trading_class": getattr(qc, "tradingClass", None) or item["trading_class"],
             "con_id": int(qc.conId),
         }]
     else:
@@ -2362,7 +2399,8 @@ async def stage_tws_options_order(
             g = math.gcd(g, item["ratio"])
         total_qty = qty_i * g
 
-        rounded_signed = round(round(raw_lmt * 20.0) / 20.0, 2)
+        tick_mult = 100.0 if sym == "XSP" else 20.0
+        rounded_signed = round(round(raw_lmt * tick_mult) / tick_mult, 2)
         if rounded_signed >= 0:
             action = "BUY"
             lmt_price = round(abs(rounded_signed), 2)
@@ -2391,10 +2429,10 @@ async def stage_tws_options_order(
                 "exp": item["exp"],
                 "strike": item["strike"],
                 "right": item["right"],
-                "trading_class": item["trading_class"],
+                "trading_class": getattr(qc, "tradingClass", None) or item["trading_class"],
                 "con_id": int(qc.conId),
             })
-        contract = Contract(symbol="SPX", secType="BAG", currency="USD", exchange="SMART", comboLegs=combo_legs)
+        contract = Contract(symbol=sym, secType="BAG", currency="USD", exchange="SMART", comboLegs=combo_legs)
 
     order = LimitOrder(action, total_qty, lmt_price)
     order.tif = tif_clean
@@ -2447,6 +2485,7 @@ async def stage_tws_options_order(
 
     return {
         "status": "ok",
+        "underlying": sym,
         "order_id": placed_order_id,
         "perm_id": perm_id,
         "action": action,
@@ -7477,6 +7516,7 @@ class TwsStageOrderLegSpec(BaseModel):
 
 class TwsStageOrderRequest(BaseModel):
     legs: List[TwsStageOrderLegSpec]
+    underlying: str = "SPX"
     qty: int = 1
     limit_price: float
     tif: str = "DAY"
@@ -7741,7 +7781,8 @@ async def post_stage_tws_order(req: TwsStageOrderRequest):
             limit_price=req.limit_price,
             tif=req.tif,
             outside_rth=req.outside_rth,
-            order_ref=f"Overvix:{str(req.strategy or 'Spread')[:24]}",
+            order_ref=f"Overvix:{str(req.underlying or 'SPX').upper()[:4]}:{str(req.strategy or 'Spread')[:20]}",
+            underlying=req.underlying,
         )
         if res.get("status") != "ok":
             code = int(res.get("http_status") or 400)
