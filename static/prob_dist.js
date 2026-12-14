@@ -999,11 +999,12 @@
 
     const smileLayout = {
       autosize: true,
-      height: getChartH(els['prob-smile-chart'], 380),
+      height: getChartH(els['prob-smile-chart'], 450),
       paper_bgcolor: 'rgba(0,0,0,0)',
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
       margin: { t: 54, r: 12, b: 44, l: 48 },
+      dragmode: false,
       hovermode: 'x unified',
       hoverlabel: {
         bgcolor: '#131a2a',
@@ -1017,6 +1018,7 @@
           standoff: 8,
         },
         range: [xMinView, xMaxView],
+        fixedrange: true,
         ticksuffix: isPct ? '%' : '',
         gridcolor: '#162032',
         zeroline: false,
@@ -1026,6 +1028,7 @@
       yaxis: {
         title: { text: 'IV (%)', font: { size: 11, color: '#94a3b8' } },
         ticksuffix: '%',
+        fixedrange: true,
         gridcolor: '#162032',
         zeroline: false,
         linecolor: '#1e293b',
@@ -1046,6 +1049,8 @@
     Plotly.react(els['prob-smile-chart'], smileTraces, smileLayout, {
       responsive: true,
       displayModeBar: false,
+      scrollZoom: false,
+      doubleClick: false,
     });
 
     // Chart 2: Implied PDF
@@ -1221,11 +1226,12 @@
 
     const pdfLayout = {
       autosize: true,
-      height: getChartH(els['prob-pdf-chart'], 380),
+      height: getChartH(els['prob-pdf-chart'], 450),
       paper_bgcolor: 'rgba(0,0,0,0)',
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
       margin: { t: 26, r: 16, b: 44, l: 54 },
+      dragmode: false,
       hovermode: 'x unified',
       hoverlabel: {
         bgcolor: '#131a2a',
@@ -1239,6 +1245,7 @@
           standoff: 8,
         },
         range: [xMinView, xMaxView],
+        fixedrange: true,
         ticksuffix: isPct ? '%' : '',
         gridcolor: '#162032',
         zeroline: false,
@@ -1251,6 +1258,7 @@
           font: { size: 11, color: '#94a3b8' },
         },
         rangemode: 'tozero',
+        fixedrange: true,
         gridcolor: '#162032',
         zeroline: false,
         linecolor: '#1e293b',
@@ -1270,6 +1278,8 @@
     Plotly.react(els['prob-pdf-chart'], pdfTraces, pdfLayout, {
       responsive: true,
       displayModeBar: false,
+      scrollZoom: false,
+      doubleClick: false,
     });
   }
 
@@ -1965,8 +1975,8 @@
     if (typeof Plotly === 'undefined') return;
     const isFs = Boolean(els['card-panel-prob-dist'] && els['card-panel-prob-dist'].classList.contains('chart-card-fullscreen'));
     [
-      ['prob-smile-chart', 380],
-      ['prob-pdf-chart', 380],
+      ['prob-smile-chart', 450],
+      ['prob-pdf-chart', 450],
     ].forEach(([id, defH]) => {
       const el = document.getElementById(id);
       if (!el || !el.data) return;

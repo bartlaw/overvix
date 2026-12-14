@@ -624,6 +624,7 @@
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
       margin: { t: 44, r: 12, b: 44, l: 46 },
+      dragmode: false,
       hovermode: 'x unified',
       hoverlabel: {
         bgcolor: '#131a2a',
@@ -633,6 +634,7 @@
       xaxis: {
         type: 'linear',
         range: xRange,
+        fixedrange: true,
         tickvals: xVals,
         ticktext: xTickText,
         gridcolor: '#162032',
@@ -643,6 +645,7 @@
       yaxis: {
         title: { text: 'IV (%)', font: { size: 10.5, color: '#94a3b8' } },
         range: ivRange,
+        fixedrange: true,
         ticksuffix: '%',
         gridcolor: '#162032',
         zeroline: false,
@@ -662,7 +665,7 @@
     };
 
     bindContainerClick(ivEl);
-    Promise.resolve(Plotly.react(ivEl, ivTraces, ivLayout, { responsive: true, displayModeBar: false }))
+    Promise.resolve(Plotly.react(ivEl, ivTraces, ivLayout, { responsive: true, displayModeBar: false, scrollZoom: false, doubleClick: false }))
       .then(() => bindPlotClick(ivEl));
 
     if (els['eq-ribbon-iv-meta']) {
@@ -733,6 +736,7 @@
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
       margin: { t: 44, r: 12, b: 44, l: 48 },
+      dragmode: false,
       hovermode: 'x unified',
       hoverlabel: {
         bgcolor: '#131a2a',
@@ -742,6 +746,7 @@
       xaxis: {
         type: 'linear',
         range: xRange,
+        fixedrange: true,
         tickvals: xVals,
         ticktext: xTickText,
         gridcolor: '#162032',
@@ -752,6 +757,7 @@
       yaxis: {
         title: { text: isRawRr ? '25Δ RR (Skew pt)' : 'Norm RR (x)', font: { size: 10.5, color: '#94a3b8' } },
         range: rrRange,
+        fixedrange: true,
         ticksuffix: isRawRr ? '' : 'x',
         gridcolor: '#162032',
         zeroline: false,
@@ -763,7 +769,7 @@
     };
 
     bindContainerClick(rrEl);
-    Promise.resolve(Plotly.react(rrEl, rrTraces, rrLayout, { responsive: true, displayModeBar: false }))
+    Promise.resolve(Plotly.react(rrEl, rrTraces, rrLayout, { responsive: true, displayModeBar: false, scrollZoom: false, doubleClick: false }))
       .then(() => bindPlotClick(rrEl));
 
     if (els['eq-ribbon-rr-meta']) {
@@ -835,6 +841,7 @@
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
       margin: { t: 44, r: 12, b: 44, l: 50 },
+      dragmode: false,
       hovermode: 'x unified',
       hoverlabel: {
         bgcolor: '#131a2a',
@@ -844,6 +851,7 @@
       xaxis: {
         type: 'linear',
         range: xRange,
+        fixedrange: true,
         tickvals: xVals,
         ticktext: xTickText,
         gridcolor: '#162032',
@@ -854,6 +862,7 @@
       yaxis: {
         title: { text: isRawRr ? '25Δ BF (Curv pt)' : 'Norm BF (x)', font: { size: 10.5, color: '#94a3b8' } },
         range: bfRange,
+        fixedrange: true,
         ticksuffix: isRawRr ? '' : 'x',
         gridcolor: '#162032',
         zeroline: false,
@@ -865,7 +874,7 @@
     };
 
     bindContainerClick(bfEl);
-    Promise.resolve(Plotly.react(bfEl, bfTraces, bfLayout, { responsive: true, displayModeBar: false }))
+    Promise.resolve(Plotly.react(bfEl, bfTraces, bfLayout, { responsive: true, displayModeBar: false, scrollZoom: false, doubleClick: false }))
       .then(() => bindPlotClick(bfEl));
 
     if (els['eq-ribbon-bf-meta']) {
