@@ -84,8 +84,10 @@ from fair_vix_engine import (
     safe_to_ohlc_df,
 )
 from skew_engine import (
+    compute_10d_wing_strikes,
     compute_25d_smile_strikes,
     compute_tenor_smile,
+    get_latest_skew_history_record,
     interpolate_constant_30d,
     record_skew_history,
     refine_25d_strikes_from_greeks,
@@ -700,10 +702,10 @@ async def resolve_front_es_contract(ib_client) -> Optional[Any]:
 
 async def _qualify_rr_tenor_roles(
     ib_client,
-    meta_roles: List[Tuple[str, str, int, str, Tuple[float, float, float]]],
-) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str, int, str, Tuple[float, float, float]]]]:
+    meta_roles: List[Tuple[str, str, int, str, Tuple[float, ...]]],
+) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str, int, str, Tuple[float, ...]]]]:
     """
-    Qualify 3-leg (Put, ATM, Call) SPX smile tenors and subscribe via `reqMktData`
+    Qualify 3-leg (25Δ P/ATM/25Δ C) or 5-leg (+10Δ P/10Δ C) SPX smile tenors and subscribe via `reqMktData`
     (deduplicated by `conId`). Automatically retries nearest 25-pt / 50-pt strikes
     when an individual expiration lacks 5-pt or 25-pt wing strikes.
     """
@@ -726,10 +728,21 @@ async def _qualify_rr_tenor_roles(
     def _lookup(exp_s: str, strike_v: float, right: str, tc_r: str):
         return q_map.get((exp_s, float(strike_v), right, tc_r)) or q_map_fallback.get((exp_s, float(strike_v), right))
 
+    def _unpack_strike_tuple(sk_tuple: Tuple[float, ...]) -> Tuple[float, float, float, Optional[float], Optional[float]]:
+        if len(sk_tuple) >= 5:
+            return sk_tuple[0], sk_tuple[1], sk_tuple[2], sk_tuple[3], sk_tuple[4]
+        return sk_tuple[0], sk_tuple[1], sk_tuple[2], None, None
+
     opts_init = []
     seen_req = set()
-    for _, exp_s, _, tc_r, (put_k, atm_k, call_k) in meta_roles:
-        for strike_v, right in ((put_k, 'P'), (atm_k, 'C'), (call_k, 'C')):
+    for _, exp_s, _, tc_r, sk_tuple in meta_roles:
+        put_k, atm_k, call_k, put10_k, call10_k = _unpack_strike_tuple(sk_tuple)
+        leg_list = [(put_k, 'P'), (atm_k, 'C'), (call_k, 'C')]
+        if put10_k is not None and put10_k > 0:
+            leg_list.append((put10_k, 'P'))
+        if call10_k is not None and call10_k > 0:
+            leg_list.append((call10_k, 'C'))
+        for strike_v, right in leg_list:
             req_k = (exp_s, float(strike_v), right, tc_r)
             if req_k not in seen_req:
                 seen_req.add(req_k)
@@ -739,9 +752,15 @@ async def _qualify_rr_tenor_roles(
         _index_qualified(await ib_client.qualifyContractsAsync(*opts_init))
 
     retry_opts = []
-    leg_candidates: Dict[Tuple[str, str, float, str, str], List[float]] = {}
-    for _, exp_s, _, tc_r, (put_k, atm_k, call_k) in meta_roles:
-        for strike_v, right in ((put_k, 'P'), (atm_k, 'C'), (call_k, 'C')):
+    leg_candidates: Dict[Tuple[str, float, str, str], List[float]] = {}
+    for _, exp_s, _, tc_r, sk_tuple in meta_roles:
+        put_k, atm_k, call_k, put10_k, call10_k = _unpack_strike_tuple(sk_tuple)
+        leg_list = [(put_k, 'P'), (atm_k, 'C'), (call_k, 'C')]
+        if put10_k is not None and put10_k > 0:
+            leg_list.append((put10_k, 'P'))
+        if call10_k is not None and call10_k > 0:
+            leg_list.append((call10_k, 'C'))
+        for strike_v, right in leg_list:
             if _lookup(exp_s, strike_v, right, tc_r) is not None:
                 continue
             cands: List[float] = []
@@ -772,8 +791,10 @@ async def _qualify_rr_tenor_roles(
         return t_obj
 
     new_tenors: Dict[str, Dict[str, Any]] = {}
-    resolved_meta: List[Tuple[str, str, int, str, Tuple[float, float, float]]] = []
-    for role, exp_s, dte_v, tc_r, (put_k, atm_k, call_k) in meta_roles:
+    resolved_meta: List[Tuple[str, str, int, str, Tuple[float, ...]]] = []
+    for role, exp_s, dte_v, tc_r, sk_tuple in meta_roles:
+        put_k, atm_k, call_k, put10_k, call10_k = _unpack_strike_tuple(sk_tuple)
+
         def _resolve_leg(orig_k: float, right: str) -> Tuple[Optional[Any], float]:
             c_obj = _lookup(exp_s, orig_k, right, tc_r)
             if c_obj is not None:
@@ -787,19 +808,41 @@ async def _qualify_rr_tenor_roles(
         pc, eff_put_k = _resolve_leg(put_k, 'P')
         ac, eff_atm_k = _resolve_leg(atm_k, 'C')
         cc, eff_call_k = _resolve_leg(call_k, 'C')
-        resolved_meta.append((role, exp_s, dte_v, tc_r, (eff_put_k, eff_atm_k, eff_call_k)))
+
+        p10c, eff_put10_k = (None, None)
+        if put10_k is not None and put10_k > 0:
+            p10c_obj, k10p = _resolve_leg(put10_k, 'P')
+            if p10c_obj is not None and k10p < eff_put_k:
+                p10c, eff_put10_k = p10c_obj, k10p
+
+        c10c, eff_call10_k = (None, None)
+        if call10_k is not None and call10_k > 0:
+            c10c_obj, k10c = _resolve_leg(call10_k, 'C')
+            if c10c_obj is not None and k10c > eff_call_k:
+                c10c, eff_call10_k = c10c_obj, k10c
+
+        if len(sk_tuple) >= 5:
+            resolved_meta.append((role, exp_s, dte_v, tc_r, (eff_put_k, eff_atm_k, eff_call_k, eff_put10_k or put10_k, eff_call10_k or call10_k)))
+        else:
+            resolved_meta.append((role, exp_s, dte_v, tc_r, (eff_put_k, eff_atm_k, eff_call_k)))
+
         if pc and cc:
             new_tenors[role] = {
                 "exp": exp_s,
                 "dte": dte_v,
                 "trading_class": tc_r,
                 "strikes": (eff_put_k, eff_atm_k, eff_call_k),
+                "strikes_10d": (eff_put10_k, eff_call10_k),
                 "put_contract": pc,
                 "atm_contract": ac,
                 "call_contract": cc,
+                "put10_contract": p10c,
+                "call10_contract": c10c,
                 "put_ticker": _sub_opt(pc),
                 "atm_ticker": _sub_opt(ac),
                 "call_ticker": _sub_opt(cc),
+                "put10_ticker": _sub_opt(p10c),
+                "call10_ticker": _sub_opt(c10c),
             }
 
     return new_tenors, resolved_meta
@@ -846,7 +889,7 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
         spot_ref = spx_curr
 
     now_et = datetime.now(ET_TZ)
-    roles_to_update: List[Tuple[str, str, int, str, Tuple[float, float, float]]] = []
+    roles_to_update: List[Tuple[str, str, int, str, Tuple[float, ...]]] = []
     for role in ("d9", "near", "far", "d90"):
         t_info = state.spx_rr_tenors.get(role)
         if not t_info:
@@ -854,17 +897,22 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
         p_iv, p_del = _read_greeks(t_info.get("put_ticker"))
         a_iv, a_del = _read_greeks(t_info.get("atm_ticker"))
         c_iv, c_del = _read_greeks(t_info.get("call_ticker"))
+        p10_iv, p10_del = _read_greeks(t_info.get("put10_ticker"))
+        c10_iv, c10_del = _read_greeks(t_info.get("call10_ticker"))
         if p_del is None or c_del is None or p_iv is None or c_iv is None:
             continue
         put_drifted = abs(p_del + 0.25) > 0.012
         call_drifted = abs(c_del - 0.25) > 0.012
         atm_drifted = a_del is not None and abs(a_del - 0.50) > 0.015
-        if not (put_drifted or call_drifted or atm_drifted):
+        put10_drifted = p10_del is not None and abs(p10_del + 0.10) > 0.020
+        call10_drifted = c10_del is not None and abs(c10_del - 0.10) > 0.020
+        if not (put_drifted or call_drifted or atm_drifted or put10_drifted or call10_drifted):
             continue
 
         strikes = t_info.get("strikes") or (None, None, None)
         if len(strikes) != 3 or not all(strikes):
             continue
+        strikes_10d = t_info.get("strikes_10d") or (None, None)
         tc_role = t_info.get("trading_class", "SPX")
         exp_r = str(t_info.get("exp") or "")
         dte_r = int(t_info.get("dte") or 30)
@@ -908,8 +956,31 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
             wing_tol=0.012,
             atm_tol=0.015,
         )
-        if tuple(tight) != tuple(float(x) for x in strikes):
-            roles_to_update.append((role, exp_r, dte_r, tc_role, tight))
+        new_p10_k, new_c10_k = strikes_10d[0], strikes_10d[1]
+        if put10_drifted or call10_drifted or (strikes_10d[0] is None or strikes_10d[1] is None):
+            est_p10_k, est_c10_k = compute_10d_wing_strikes(
+                spot=spot_ref,
+                vol_pct=a_iv or 20.0,
+                dte=dte_r,
+                put25_strike=float(tight[0]),
+                call25_strike=float(tight[2]),
+                available_strikes=r_strikes,
+                step=r_step,
+                put25_vol_pct=p_iv,
+                call25_vol_pct=c_iv,
+                put10_vol_pct=p10_iv,
+                call10_vol_pct=c10_iv,
+                t_yr_override=t_yr_ovr,
+            )
+            if put10_drifted or new_p10_k is None:
+                new_p10_k = est_p10_k
+            if call10_drifted or new_c10_k is None:
+                new_c10_k = est_c10_k
+
+        old_5 = (float(strikes[0]), float(strikes[1]), float(strikes[2]), strikes_10d[0], strikes_10d[1])
+        new_5 = (float(tight[0]), float(tight[1]), float(tight[2]), new_p10_k, new_c10_k)
+        if new_5 != old_5:
+            roles_to_update.append((role, exp_r, dte_r, tc_role, new_5))
 
     if not roles_to_update:
         return
@@ -928,7 +999,7 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
         await asyncio.sleep(0.5)
         all_new_ready = True
         for nt in updated_tenors.values():
-            for tk in ("put_ticker", "atm_ticker", "call_ticker"):
+            for tk in ("put_ticker", "atm_ticker", "call_ticker", "put10_ticker", "call10_ticker"):
                 _, dl = _read_greeks(nt.get(tk))
                 if nt.get(tk) is not None and dl is None:
                     all_new_ready = False
@@ -945,7 +1016,7 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
         old_strikes = old_t.get("strikes") or (None, None, None)
         new_strikes = new_t.get("strikes") or (None, None, None)
         if len(old_strikes) != 3 or len(new_strikes) != 3:
-            for ck in ("put_contract", "atm_contract", "call_contract"):
+            for ck in ("put_contract", "atm_contract", "call_contract", "put10_contract", "call10_contract"):
                 if old_t.get(ck):
                     candidate_unused.append(old_t[ck])
             state.spx_rr_tenors[r] = new_t
@@ -978,26 +1049,57 @@ async def _refine_rr_tenors_from_live_greeks(ib_client, wait_sec: float = 3.5) -
         if chosen_legs["call"]["strike"] <= chosen_legs["atm"]["strike"]:
             chosen_legs["call"] = {"contract": old_t.get("call_contract"), "ticker": old_t.get("call_ticker"), "strike": float(old_strikes[2]), "discarded": new_t.get("call_contract")}
 
+        old_10 = old_t.get("strikes_10d") or (None, None)
+        new_10 = new_t.get("strikes_10d") or (None, None)
+        for idx10, (leg10, target10, cmp_bound, is_put10) in enumerate((
+            ("put10", -0.10, chosen_legs["put"]["strike"], True),
+            ("call10", 0.10, chosen_legs["call"]["strike"], False),
+        )):
+            ck, tk = f"{leg10}_contract", f"{leg10}_ticker"
+            old_k10, new_k10 = old_10[idx10], new_10[idx10]
+            old_iv10, old_del10 = _read_greeks(old_t.get(tk))
+            new_iv10, new_del10 = _read_greeks(new_t.get(tk))
+            take_new = False
+            if new_k10 is not None and (old_k10 is None or abs(float(new_k10) - float(old_k10)) < 1e-6):
+                take_new = True
+            elif new_k10 is not None and new_iv10 is not None and new_del10 is not None:
+                if old_del10 is None or abs(new_del10 - target10) <= abs(old_del10 - target10):
+                    take_new = True
+            sel_c = new_t.get(ck) if take_new else old_t.get(ck)
+            sel_t = new_t.get(tk) if take_new else old_t.get(tk)
+            sel_k = new_k10 if take_new else old_k10
+            disc_c = old_t.get(ck) if take_new else new_t.get(ck)
+            # Enforce put10 < put25 and call10 > call25
+            if sel_k is not None and ((is_put10 and float(sel_k) >= cmp_bound) or ((not is_put10) and float(sel_k) <= cmp_bound)):
+                sel_c, sel_t, sel_k = old_t.get(ck), old_t.get(tk), old_k10
+                disc_c = new_t.get(ck)
+            chosen_legs[leg10] = {"contract": sel_c, "ticker": sel_t, "strike": sel_k, "discarded": disc_c}
+
         merged_t = {
             **new_t,
             "strikes": (chosen_legs["put"]["strike"], chosen_legs["atm"]["strike"], chosen_legs["call"]["strike"]),
+            "strikes_10d": (chosen_legs["put10"]["strike"], chosen_legs["call10"]["strike"]),
             "put_contract": chosen_legs["put"]["contract"],
             "atm_contract": chosen_legs["atm"]["contract"],
             "call_contract": chosen_legs["call"]["contract"],
+            "put10_contract": chosen_legs["put10"]["contract"],
+            "call10_contract": chosen_legs["call10"]["contract"],
             "put_ticker": chosen_legs["put"]["ticker"],
             "atm_ticker": chosen_legs["atm"]["ticker"],
             "call_ticker": chosen_legs["call"]["ticker"],
+            "put10_ticker": chosen_legs["put10"]["ticker"],
+            "call10_ticker": chosen_legs["call10"]["ticker"],
         }
         state.spx_rr_tenors[r] = merged_t
         state.spx_rr_tenor_cache.pop(r, None)
         merged_roles.add(r)
-        for leg_name in ("put", "atm", "call"):
+        for leg_name in ("put", "atm", "call", "put10", "call10"):
             if chosen_legs[leg_name]["discarded"]:
                 candidate_unused.append(chosen_legs[leg_name]["discarded"])
 
     active_cids = set()
     for t_info in state.spx_rr_tenors.values():
-        for ck in ("put_contract", "atm_contract", "call_contract"):
+        for ck in ("put_contract", "atm_contract", "call_contract", "put10_contract", "call10_contract"):
             cid = getattr(t_info.get(ck), "conId", None)
             if cid:
                 active_cids.add(cid)
@@ -1027,7 +1129,13 @@ def _get_protected_option_subscriptions() -> Tuple[set, Dict[int, Any]]:
     protected_con_ids = set()
     tickers_by_conid: Dict[int, Any] = {}
     for t_info in (state.spx_rr_tenors or {}).values():
-        for ck, tk in (("put_contract", "put_ticker"), ("atm_contract", "atm_ticker"), ("call_contract", "call_ticker")):
+        for ck, tk in (
+            ("put_contract", "put_ticker"),
+            ("atm_contract", "atm_ticker"),
+            ("call_contract", "call_ticker"),
+            ("put10_contract", "put10_ticker"),
+            ("call10_contract", "call10_ticker"),
+        ):
             cid = getattr(t_info.get(ck), "conId", None)
             if cid:
                 protected_con_ids.add(cid)
@@ -1692,6 +1800,7 @@ async def fetch_expiry_25d_skew(
             t_tc = str(t_info.get("trading_class") or "SPXW").upper()
             if t_exp == exp_clean and t_tc == tc_clean:
                 strikes_t = t_info.get("strikes") or (None, None, None)
+                strikes_10t = t_info.get("strikes_10d") or (None, None)
                 if len(strikes_t) == 3 and strikes_t[0] and strikes_t[2]:
                     p_iv, _, _, p_mid, p_del, _ = _extract_opt_quote_and_iv(
                         t_info.get("put_ticker"), spot_ref, float(strikes_t[0]), t_cal, fallback_iv_source="reused_stream", right="P"
@@ -1702,6 +1811,12 @@ async def fetch_expiry_25d_skew(
                     c_iv, _, _, c_mid, c_del, _ = _extract_opt_quote_and_iv(
                         t_info.get("call_ticker"), spot_ref, float(strikes_t[2]), t_cal, fallback_iv_source="reused_stream", right="C"
                     )
+                    p10_iv, p10_bid, p10_ask, p10_mid, p10_del, _ = _extract_opt_quote_and_iv(
+                        t_info.get("put10_ticker"), spot_ref, float(strikes_10t[0]), t_cal, fallback_iv_source="reused_stream", right="P"
+                    ) if (t_info.get("put10_ticker") and strikes_10t[0]) else (None, None, None, None, None, None)
+                    c10_iv, c10_bid, c10_ask, c10_mid, c10_del, _ = _extract_opt_quote_and_iv(
+                        t_info.get("call10_ticker"), spot_ref, float(strikes_10t[1]), t_cal, fallback_iv_source="reused_stream", right="C"
+                    ) if (t_info.get("call10_ticker") and strikes_10t[1]) else (None, None, None, None, None, None)
                     cached_t = state.spx_rr_tenor_cache.get(role) or {}
                     p_iv = p_iv if p_iv is not None else cached_t.get("put_iv")
                     a_iv = a_iv if a_iv is not None else (None if cached_t.get("atm_estimated") else cached_t.get("atm_iv"))
@@ -1712,6 +1827,12 @@ async def fetch_expiry_25d_skew(
                     p_del = p_del if p_del is not None else cached_t.get("put_delta")
                     a_del = a_del if a_del is not None else cached_t.get("atm_delta")
                     c_del = c_del if c_del is not None else cached_t.get("call_delta")
+                    p10_iv = p10_iv if p10_iv is not None else cached_t.get("put10_iv")
+                    c10_iv = c10_iv if c10_iv is not None else cached_t.get("call10_iv")
+                    p10_mid = p10_mid if p10_mid is not None else cached_t.get("put10_mid")
+                    c10_mid = c10_mid if c10_mid is not None else cached_t.get("call10_mid")
+                    p10_del = p10_del if p10_del is not None else cached_t.get("put10_delta")
+                    c10_del = c10_del if c10_del is not None else cached_t.get("call10_delta")
 
                     smile_reused = compute_tenor_smile(
                         put_iv=p_iv,
@@ -1729,6 +1850,18 @@ async def fetch_expiry_25d_skew(
                         atm_delta=a_del,
                         call_delta=c_del,
                         has_tier1_event=has_tier1_ev,
+                        put10_iv=p10_iv,
+                        call10_iv=c10_iv,
+                        put10_strike=strikes_10t[0] or cached_t.get("put10_strike"),
+                        call10_strike=strikes_10t[1] or cached_t.get("call10_strike"),
+                        put10_mid=p10_mid,
+                        call10_mid=c10_mid,
+                        put10_delta=p10_del,
+                        call10_delta=c10_del,
+                        put10_bid=p10_bid,
+                        put10_ask=p10_ask,
+                        call10_bid=c10_bid,
+                        call10_ask=c10_ask,
                     )
                     if smile_reused:
                         res_reused = _build_result_payload(smile_reused, spot_ref, spot_src, "reused_stream")
@@ -1776,6 +1909,17 @@ async def fetch_expiry_25d_skew(
             spot=spot_ref,
             vol_pct=iv_hint,
             dte=dte_days,
+            available_strikes=avail_strikes,
+            step=step,
+            forward_override=fwd_ovr,
+            t_yr_override=t_yr_ovr,
+        )
+        put10_k, call10_k = compute_10d_wing_strikes(
+            spot=spot_ref,
+            vol_pct=iv_hint,
+            dte=dte_days,
+            put25_strike=put_k,
+            call25_strike=call_k,
             available_strikes=avail_strikes,
             step=step,
             forward_override=fwd_ovr,
@@ -1902,13 +2046,17 @@ async def fetch_expiry_25d_skew(
                             pass
 
         legs = await _qualify_and_stream_legs([
+            ("put10", put10_k, "P"),
             ("put", put_k, "P"),
             ("atm", atm_k, "C"),
             ("call", call_k, "C"),
+            ("call10", call10_k, "C"),
         ])
+        put10_leg = legs.get("put10") or {}
         put_leg = legs.get("put") or {}
         atm_leg = legs.get("atm") or {}
         call_leg = legs.get("call") or {}
+        call10_leg = legs.get("call10") or {}
 
         # 1-pass Greek refinement for tightest listed strike near (-0.25Δ Put / +0.50Δ ATM / +0.25Δ Call)
         if put_leg or atm_leg or call_leg:
@@ -1999,6 +2147,18 @@ async def fetch_expiry_25d_skew(
             atm_delta=atm_leg.get("delta"),
             call_delta=call_leg.get("delta"),
             has_tier1_event=has_tier1_ev,
+            put10_iv=put10_leg.get("iv"),
+            call10_iv=call10_leg.get("iv"),
+            put10_strike=put10_leg.get("strike") or put10_k,
+            call10_strike=call10_leg.get("strike") or call10_k,
+            put10_mid=put10_leg.get("mid"),
+            call10_mid=call10_leg.get("mid"),
+            put10_delta=put10_leg.get("delta"),
+            call10_delta=call10_leg.get("delta"),
+            put10_bid=put10_leg.get("bid"),
+            put10_ask=put10_leg.get("ask"),
+            call10_bid=call10_leg.get("bid"),
+            call10_ask=call10_leg.get("ask"),
         )
         if not smile:
             return {
@@ -2566,13 +2726,23 @@ async def resolve_and_subscribe_rr_contracts(ib_client):
                     existing = state.spx_rr_tenors.get(role)
                     if existing and existing.get("exp") == exp_str and existing.get("strikes"):
                         put_k, atm_k, call_k = existing["strikes"]
+                        ex_10 = existing.get("strikes_10d") or (None, None)
                         tc_role = existing.get("trading_class", tc_def)
+                        if ex_10[0] and ex_10[1]:
+                            put10_k, call10_k = ex_10[0], ex_10[1]
+                        else:
+                            put10_k, call10_k = compute_10d_wing_strikes(
+                                spx_spot, r_vol, dte_val, put_k, call_k, available_strikes=r_strikes, step=r_step
+                            )
                     else:
                         put_k, atm_k, call_k = compute_25d_smile_strikes(
                             spx_spot, r_vol, dte_val, available_strikes=r_strikes, step=r_step
                         )
+                        put10_k, call10_k = compute_10d_wing_strikes(
+                            spx_spot, r_vol, dte_val, put_k, call_k, available_strikes=r_strikes, step=r_step
+                        )
                         tc_role = tc_def
-                    meta_roles.append((role, exp_str, dte_val, tc_role, (put_k, atm_k, call_k)))
+                    meta_roles.append((role, exp_str, dte_val, tc_role, (put_k, atm_k, call_k, put10_k, call10_k)))
 
                 if meta_roles:
                     new_tenors, resolved_meta = await _qualify_rr_tenor_roles(ib_client, meta_roles)
@@ -2584,7 +2754,10 @@ async def resolve_and_subscribe_rr_contracts(ib_client):
                             state.spx_rr_ref_mode = 'session_close'
                         role_tags = {"d9": "9D", "near": "T1", "far": "T2", "d90": "90D"}
                         summary_parts = [
-                            f"{role_tags.get(r, r)} ({e_s}, {d_v}d): P{sk[0]:.0f}/A{sk[1]:.0f}/C{sk[2]:.0f}"
+                            f"{role_tags.get(r, r)} ({e_s}, {d_v}d): "
+                            f"{f'{sk[3]:.0f}/' if len(sk) >= 5 and sk[3] else ''}"
+                            f"P{sk[0]:.0f}/A{sk[1]:.0f}/C{sk[2]:.0f}"
+                            f"{f'/{sk[4]:.0f}' if len(sk) >= 5 and sk[4] else ''}"
                             for r, e_s, d_v, _, sk in resolved_meta if r in new_tenors
                         ]
                         print(f" [30D Surface] SPX {' | '.join(summary_parts)}")
@@ -4969,7 +5142,7 @@ async def recalibrate_25d_risk_reversal(asset: str = "SPX", mode: str = "spot") 
     if state.ib and state.ib.isConnected():
         cancelled_cids = set()
         for t_info in state.spx_rr_tenors.values():
-            for ck in ("put_contract", "atm_contract", "call_contract"):
+            for ck in ("put_contract", "atm_contract", "call_contract", "put10_contract", "call10_contract"):
                 c_obj = t_info.get(ck)
                 cid = getattr(c_obj, 'conId', None) if c_obj else None
                 if c_obj and cid not in cancelled_cids:
@@ -4985,16 +5158,30 @@ async def recalibrate_25d_risk_reversal(asset: str = "SPX", mode: str = "spot") 
         r_strikes = state.spx_rr_spxw_strikes if (tc_role == 'SPXW' and state.spx_rr_spxw_strikes) else state.spx_rr_chain_strikes
         r_step = 5.0 if tc_role == 'SPXW' else 25.0
         c_t = cached_ivs.get(role) or {}
+        r_vol = vol_by_role.get(role, vol_30_ref)
         put_k, atm_k, call_k = compute_25d_smile_strikes(
             ref_spot,
-            vol_by_role.get(role, vol_30_ref),
+            r_vol,
             dte_v,
             available_strikes=r_strikes,
             step=r_step,
             put_vol_pct=c_t.get("put_iv"),
             call_vol_pct=c_t.get("call_iv"),
         )
-        meta_roles.append((role, exp_s, dte_v, tc_role, (put_k, atm_k, call_k)))
+        put10_k, call10_k = compute_10d_wing_strikes(
+            ref_spot,
+            r_vol,
+            dte_v,
+            put_k,
+            call_k,
+            available_strikes=r_strikes,
+            step=r_step,
+            put25_vol_pct=c_t.get("put_iv"),
+            call25_vol_pct=c_t.get("call_iv"),
+            put10_vol_pct=c_t.get("put10_iv"),
+            call10_vol_pct=c_t.get("call10_iv"),
+        )
+        meta_roles.append((role, exp_s, dte_v, tc_role, (put_k, atm_k, call_k, put10_k, call10_k)))
 
     new_tenors: Dict[str, Dict[str, Any]] = {}
     if meta_roles and state.ib and state.ib.isConnected():
@@ -5313,18 +5500,26 @@ def compute_live_payload() -> Dict[str, Any]:
         cor1m_regime = "NORMAL"
         cor1m_badge = "NORMAL"
 
-    # Helper to extract leg price, IV, and Delta from Option ticker
+    # Helper to extract leg price, IV, Delta, Bid, and Ask from Option ticker
     def _extract_leg_info(ticker):
         mid = None
         iv = None
         delta = None
+        bid = None
+        ask = None
         if ticker:
             try:
+                b_raw = getattr(ticker, "bid", None)
+                a_raw = getattr(ticker, "ask", None)
+                if b_raw is not None and not math.isnan(b_raw) and b_raw >= 0:
+                    bid = float(b_raw)
+                if a_raw is not None and not math.isnan(a_raw) and a_raw > 0:
+                    ask = float(a_raw)
                 raw_mid = ticker.marketPrice()
                 if raw_mid is not None and not math.isnan(raw_mid) and raw_mid > 0:
                     mid = raw_mid
-                elif ticker.bid and ticker.ask and not math.isnan(ticker.bid) and not math.isnan(ticker.ask) and ticker.bid > 0:
-                    mid = (ticker.bid + ticker.ask) / 2.0
+                elif bid is not None and ask is not None and bid > 0:
+                    mid = (bid + ask) / 2.0
                 elif ticker.close and not math.isnan(ticker.close) and ticker.close > 0:
                     mid = ticker.close
             except Exception:
@@ -5338,19 +5533,22 @@ def compute_live_payload() -> Dict[str, Any]:
                         delta = mg.delta
                 except Exception:
                     pass
-        return mid, iv, delta
+        return mid, iv, delta, bid, ask
 
-    # SPX 9D / Constant-30D / 90D 25Δ Volatility Surface Evaluation
+    # SPX 9D / Constant-30D / 90D 25Δ & 10Δ Volatility Surface Evaluation
     smiles_by_role: Dict[str, Optional[Dict[str, Any]]] = {"d9": None, "near": None, "far": None, "d90": None}
     today_d = now_et.date()
     for role in ("d9", "near", "far", "d90"):
         t_info = state.spx_rr_tenors.get(role)
         if not t_info:
             continue
-        p_mid, p_iv, p_delta = _extract_leg_info(t_info.get("put_ticker"))
-        a_mid, a_iv, a_delta = _extract_leg_info(t_info.get("atm_ticker"))
-        c_mid, c_iv, c_delta = _extract_leg_info(t_info.get("call_ticker"))
+        p_mid, p_iv, p_delta, _, _ = _extract_leg_info(t_info.get("put_ticker"))
+        a_mid, a_iv, a_delta, _, _ = _extract_leg_info(t_info.get("atm_ticker"))
+        c_mid, c_iv, c_delta, _, _ = _extract_leg_info(t_info.get("call_ticker"))
+        p10_mid, p10_iv, p10_delta, p10_bid, p10_ask = _extract_leg_info(t_info.get("put10_ticker"))
+        c10_mid, c10_iv, c10_delta, c10_bid, c10_ask = _extract_leg_info(t_info.get("call10_ticker"))
         strikes = t_info.get("strikes") or (None, None, None)
+        strikes_10d = t_info.get("strikes_10d") or (None, None)
         exp_s = str(t_info.get("exp") or "")
         try:
             dte_val = max(1, (datetime.strptime(exp_s[:8], "%Y%m%d").date() - today_d).days) if len(exp_s) >= 8 else t_info.get("dte")
@@ -5368,6 +5566,12 @@ def compute_live_payload() -> Dict[str, Any]:
             p_delta = p_delta if p_delta is not None else cached_t.get("put_delta")
             a_delta = a_delta if a_delta is not None else cached_t.get("atm_delta")
             c_delta = c_delta if c_delta is not None else cached_t.get("call_delta")
+            p10_iv = p10_iv if p10_iv is not None else cached_t.get("put10_iv")
+            c10_iv = c10_iv if c10_iv is not None else cached_t.get("call10_iv")
+            p10_mid = p10_mid if p10_mid is not None else cached_t.get("put10_mid")
+            c10_mid = c10_mid if c10_mid is not None else cached_t.get("call10_mid")
+            p10_delta = p10_delta if p10_delta is not None else cached_t.get("put10_delta")
+            c10_delta = c10_delta if c10_delta is not None else cached_t.get("call10_delta")
 
         ts_pts = (state.opt_ts_snapshot.get("points") if isinstance(state.opt_ts_snapshot, dict) else None) or []
         tc_up = str(t_info.get("trading_class") or "SPXW").upper()
@@ -5392,6 +5596,18 @@ def compute_live_payload() -> Dict[str, Any]:
             atm_delta=a_delta,
             call_delta=c_delta,
             has_tier1_event=has_tier1_ev_t,
+            put10_iv=p10_iv,
+            call10_iv=c10_iv,
+            put10_strike=strikes_10d[0],
+            call10_strike=strikes_10d[1],
+            put10_mid=p10_mid,
+            call10_mid=c10_mid,
+            put10_delta=p10_delta,
+            call10_delta=c10_delta,
+            put10_bid=p10_bid,
+            put10_ask=p10_ask,
+            call10_bid=c10_bid,
+            call10_ask=c10_ask,
         )
         if smile:
             state.spx_rr_tenor_cache[role] = smile
@@ -6764,7 +6980,7 @@ async def lifespan(app: FastAPI):
             if state.es_contract: state.ib.cancelMktData(state.es_contract)
             if state.cor1m_contract: state.ib.cancelMktData(state.cor1m_contract)
             for t_info in state.spx_rr_tenors.values():
-                for ck in ("put_contract", "atm_contract", "call_contract"):
+                for ck in ("put_contract", "atm_contract", "call_contract", "put10_contract", "call10_contract"):
                     if t_info.get(ck): state.ib.cancelMktData(t_info[ck])
             if state.spx_4m_rr_call_contract: state.ib.cancelMktData(state.spx_4m_rr_call_contract)
             if state.spx_4m_rr_put_contract: state.ib.cancelMktData(state.spx_4m_rr_put_contract)
@@ -7239,6 +7455,7 @@ async def get_bootstrap():
                 state.df_daily, spot_col="spx", vol_col="vix", **state.get_swing_config()
             ),
         },
+        "skew_eod_fallback": get_latest_skew_history_record(),
     }
     return _sanitize_json_floats(bootstrap_data)
 

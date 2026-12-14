@@ -184,6 +184,88 @@ def compute_25d_smile_strikes(
     return float(put_k), float(atm_k), float(call_k)
 
 
+def _filter_sorted_strikes(available_strikes: Optional[Iterable[float]], step: float) -> Optional[List[float]]:
+    if available_strikes is None:
+        return None
+    cleaned = sorted({float(k) for k in available_strikes if k and float(k) > 0 and math.isfinite(float(k))})
+    if step and step > 0:
+        step_filtered = [k for k in cleaned if abs(k - round(k / step) * step) < 1e-6]
+        if len(step_filtered) >= 3:
+            cleaned = step_filtered
+    return cleaned if len(cleaned) >= 3 else None
+
+
+def compute_10d_wing_strikes(
+    spot: float,
+    vol_pct: float,
+    dte: int,
+    put25_strike: float,
+    call25_strike: float,
+    available_strikes: Optional[Iterable[float]] = None,
+    step: float = 25.0,
+    carry_rate: float = 0.03,
+    put25_vol_pct: Optional[float] = None,
+    call25_vol_pct: Optional[float] = None,
+    put10_vol_pct: Optional[float] = None,
+    call10_vol_pct: Optional[float] = None,
+    forward_override: Optional[float] = None,
+    t_yr_override: Optional[float] = None,
+) -> Tuple[float, float]:
+    """
+    Compute BS forward-anchored ~10Δ Put and ~10Δ Call wing strikes snapped to chain strikes (or `step`),
+    guaranteeing strict ordering put10_k < put25_strike and call10_k > call25_strike.
+    """
+    s_spot = float(spot) if spot and spot > 0 else 6000.0
+    sigma = max(0.05, min(0.90, float(vol_pct or 20.0) / 100.0))
+    if t_yr_override is not None and math.isfinite(t_yr_override) and float(t_yr_override) > 0:
+        t_yr = max(float(t_yr_override), 0.15 / 365.0)
+        dte_val = max(0, int(dte)) if dte is not None else max(0, int(round(t_yr * 365.0)))
+    else:
+        dte_val = max(int(dte), 1) if dte is not None else 30
+        t_yr = dte_val / 365.0
+    sqrt_t = math.sqrt(t_yr)
+    fwd = float(forward_override) if (forward_override is not None and forward_override > 0) else (s_spot * math.exp(float(carry_rate) * t_yr))
+
+    if put10_vol_pct is not None and math.isfinite(put10_vol_pct) and put10_vol_pct > 0:
+        sig_10p = max(0.05, min(1.20, float(put10_vol_pct) / 100.0))
+    elif put25_vol_pct is not None and math.isfinite(put25_vol_pct) and put25_vol_pct > 0:
+        sig_10p = max(0.05, min(1.20, 1.14 * float(put25_vol_pct) / 100.0))
+    else:
+        sig_10p = 1.22 * sigma
+
+    if call10_vol_pct is not None and math.isfinite(call10_vol_pct) and call10_vol_pct > 0:
+        sig_10c = max(0.05, min(1.00, float(call10_vol_pct) / 100.0))
+    elif call25_vol_pct is not None and math.isfinite(call25_vol_pct) and call25_vol_pct > 0:
+        sig_10c = max(0.05, min(1.00, 0.95 * float(call25_vol_pct) / 100.0))
+    else:
+        c_mult = 0.60 if dte_val >= 60 else (0.66 if dte_val >= 20 else 0.74)
+        sig_10c = c_mult * sigma
+
+    raw_put10 = fwd * math.exp(-1.28155 * sig_10p * sqrt_t + 0.5 * sig_10p * sig_10p * t_yr)
+    raw_call10 = fwd * math.exp(1.28155 * sig_10c * sqrt_t + 0.5 * sig_10c * sig_10c * t_yr)
+
+    sorted_strikes = _filter_sorted_strikes(available_strikes, step)
+    step_val = step if step > 0 else 25.0
+    put10_k = _snap_strike(raw_put10, sorted_strikes, step_val)
+    call10_k = _snap_strike(raw_call10, sorted_strikes, step_val)
+
+    if put10_k >= float(put25_strike):
+        if sorted_strikes:
+            below = [k for k in sorted_strikes if k < float(put25_strike)]
+            put10_k = below[-1] if below else float(put25_strike) - step_val
+        else:
+            put10_k = float(put25_strike) - step_val
+
+    if call10_k <= float(call25_strike):
+        if sorted_strikes:
+            above = [k for k in sorted_strikes if k > float(call25_strike)]
+            call10_k = above[0] if above else float(call25_strike) + step_val
+        else:
+            call10_k = float(call25_strike) + step_val
+
+    return float(put10_k), float(call10_k)
+
+
 def refine_25d_strikes_from_greeks(
     spot: float,
     dte: int,
@@ -415,6 +497,28 @@ def classify_skew_regime(
     }
 
 
+def _eval_wing_liquidity(
+    bid: Optional[float],
+    ask: Optional[float],
+    mid: Optional[float] = None,
+) -> Tuple[bool, Optional[float]]:
+    """
+    Evaluate wing quote liquidity for GTH/illiquid tail protection.
+    Returns (liquid, spread_pct). Zero-bid wings or bid/ask spreads > 60% of mid are flagged illiquid.
+    """
+    if bid is not None and math.isfinite(bid) and float(bid) <= 0:
+        return False, None
+    if (
+        bid is not None and ask is not None
+        and math.isfinite(bid) and math.isfinite(ask)
+        and float(bid) > 0 and float(ask) >= float(bid)
+    ):
+        eff_mid = float(mid) if (mid is not None and math.isfinite(mid) and float(mid) > 0) else 0.5 * (float(bid) + float(ask))
+        spread_pct = (float(ask) - float(bid)) / eff_mid if eff_mid > 0 else 1.0
+        return (spread_pct <= 0.60), round(spread_pct, 4)
+    return True, None
+
+
 def compute_tenor_smile(
     put_iv: Optional[float],
     atm_iv: Optional[float],
@@ -431,8 +535,20 @@ def compute_tenor_smile(
     atm_delta: Optional[float] = None,
     call_delta: Optional[float] = None,
     has_tier1_event: bool = False,
+    put10_iv: Optional[float] = None,
+    call10_iv: Optional[float] = None,
+    put10_strike: Optional[float] = None,
+    call10_strike: Optional[float] = None,
+    put10_mid: Optional[float] = None,
+    call10_mid: Optional[float] = None,
+    put10_delta: Optional[float] = None,
+    call10_delta: Optional[float] = None,
+    put10_bid: Optional[float] = None,
+    put10_ask: Optional[float] = None,
+    call10_bid: Optional[float] = None,
+    call10_ask: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Compute smile metrics for a single 3-leg (25Δ Put / ATM / 25Δ Call) expiration."""
+    """Compute smile metrics for a 3-leg (25Δ) or 5-leg (10Δ/25Δ/ATM) expiration."""
     if put_iv is None or call_iv is None or put_iv <= 0 or call_iv <= 0:
         return None
     if not (math.isfinite(put_iv) and math.isfinite(call_iv)):
@@ -470,6 +586,18 @@ def compute_tenor_smile(
         norm_rr, put_wing, call_wing, butterfly_norm, dte=dte, has_tier1_event=has_tier1_event
     )
 
+    p10_ok = put10_iv is not None and math.isfinite(put10_iv) and float(put10_iv) > 0
+    c10_ok = call10_iv is not None and math.isfinite(call10_iv) and float(call10_iv) > 0
+    put10_liquid, put10_spread_pct = _eval_wing_liquidity(put10_bid, put10_ask, put10_mid) if p10_ok else (False, None)
+    call10_liquid, call10_spread_pct = _eval_wing_liquidity(call10_bid, call10_ask, call10_mid) if c10_ok else (False, None)
+
+    raw_rr_10d = round(float(put10_iv) - float(call10_iv), 2) if (p10_ok and c10_ok) else None
+    norm_rr_10d = round(raw_rr_10d / atm_iv_eff, 4) if (raw_rr_10d is not None and atm_iv_eff > 0) else None
+    put10_wing = round(float(put10_iv) - atm_iv_eff, 2) if p10_ok else None
+    call10_wing = round(atm_iv_eff - float(call10_iv), 2) if c10_ok else None
+    butterfly_10d = round(0.5 * (float(put10_iv) + float(call10_iv)) - atm_iv_eff, 2) if (p10_ok and c10_ok) else None
+    butterfly_10d_norm = round(butterfly_10d / atm_iv_eff, 4) if (butterfly_10d is not None and atm_iv_eff > 0) else None
+
     return {
         "expiration": str(expiration or ""),
         "dte": int(dte) if dte is not None else None,
@@ -486,6 +614,24 @@ def compute_tenor_smile(
         "put_delta": round(float(put_delta), 3) if put_delta is not None else None,
         "atm_delta": round(float(atm_delta), 3) if atm_delta is not None else None,
         "call_delta": round(float(call_delta), 3) if call_delta is not None else None,
+        "put10_strike": float(put10_strike) if put10_strike is not None else None,
+        "call10_strike": float(call10_strike) if call10_strike is not None else None,
+        "put10_iv": round(float(put10_iv), 2) if p10_ok else None,
+        "call10_iv": round(float(call10_iv), 2) if c10_ok else None,
+        "put10_mid": round(float(put10_mid), 2) if put10_mid is not None else None,
+        "call10_mid": round(float(call10_mid), 2) if call10_mid is not None else None,
+        "put10_delta": round(float(put10_delta), 3) if put10_delta is not None else None,
+        "call10_delta": round(float(call10_delta), 3) if call10_delta is not None else None,
+        "put10_liquid": bool(put10_liquid) if p10_ok else None,
+        "call10_liquid": bool(call10_liquid) if c10_ok else None,
+        "put10_spread_pct": put10_spread_pct,
+        "call10_spread_pct": call10_spread_pct,
+        "raw_rr_10d": raw_rr_10d,
+        "norm_rr_10d": norm_rr_10d,
+        "put10_wing": put10_wing,
+        "call10_wing": call10_wing,
+        "butterfly_10d": butterfly_10d,
+        "butterfly_10d_norm": butterfly_10d_norm,
         "net_credit": round(net_credit, 2) if net_credit is not None else None,
         "raw_rr": round(raw_rr, 2),
         "norm_rr": round(norm_rr, 4),
@@ -557,6 +703,31 @@ def interpolate_constant_30d(
         atm_est = bool(near_smile.get("atm_estimated") or far_smile.get("atm_estimated"))
         cls_info = classify_skew_regime(norm_rr, put_wing, call_wing, butterfly_norm)
 
+        # Constant-30D 10Δ Wing Variance Interpolation (when available)
+        np10, fp10 = near_smile.get("put10_iv"), far_smile.get("put10_iv")
+        nc10, fc10 = near_smile.get("call10_iv"), far_smile.get("call10_iv")
+        put10_iv_30 = (
+            _var_interp_iv(float(np10), d1, float(fp10), d2, w1, w2, target_dte)
+            if (np10 and fp10 and float(np10) > 0 and float(fp10) > 0)
+            else (float(np10) if (np10 and float(np10) > 0) else (float(fp10) if (fp10 and float(fp10) > 0) else None))
+        )
+        call10_iv_30 = (
+            _var_interp_iv(float(nc10), d1, float(fc10), d2, w1, w2, target_dte)
+            if (nc10 and fc10 and float(nc10) > 0 and float(fc10) > 0)
+            else (float(nc10) if (nc10 and float(nc10) > 0) else (float(fc10) if (fc10 and float(fc10) > 0) else None))
+        )
+        raw_rr_10d = round(put10_iv_30 - call10_iv_30, 2) if (put10_iv_30 is not None and call10_iv_30 is not None) else None
+        norm_rr_10d = round(raw_rr_10d / atm_iv_30, 4) if (raw_rr_10d is not None and atm_iv_30 > 0) else None
+        put10_wing = round(put10_iv_30 - atm_iv_30, 2) if put10_iv_30 is not None else None
+        call10_wing = round(atm_iv_30 - call10_iv_30, 2) if call10_iv_30 is not None else None
+        bf_10d = round(0.5 * (put10_iv_30 + call10_iv_30) - atm_iv_30, 2) if (put10_iv_30 is not None and call10_iv_30 is not None) else None
+        bf_10d_norm = round(bf_10d / atm_iv_30, 4) if (bf_10d is not None and atm_iv_30 > 0) else None
+
+        p10_liq_n, p10_liq_f = near_smile.get("put10_liquid"), far_smile.get("put10_liquid")
+        c10_liq_n, c10_liq_f = near_smile.get("call10_liquid"), far_smile.get("call10_liquid")
+        put10_liq = (bool(p10_liq_n) and bool(p10_liq_f)) if (p10_liq_n is not None and p10_liq_f is not None) else (p10_liq_n if p10_liq_n is not None else p10_liq_f)
+        call10_liq = (bool(c10_liq_n) and bool(c10_liq_f)) if (c10_liq_n is not None and c10_liq_f is not None) else (c10_liq_n if c10_liq_n is not None else c10_liq_f)
+
         return {
             "current": round(raw_rr, 2),
             "raw_rr": round(raw_rr, 2),
@@ -584,6 +755,24 @@ def interpolate_constant_30d(
             "call_strike": near_smile.get("call_strike"),
             "atm_strike": near_smile.get("atm_strike"),
             "put_strike": near_smile.get("put_strike"),
+            "put10_strike": near_smile.get("put10_strike"),
+            "call10_strike": near_smile.get("call10_strike"),
+            "put10_iv": round(put10_iv_30, 2) if put10_iv_30 is not None else None,
+            "call10_iv": round(call10_iv_30, 2) if call10_iv_30 is not None else None,
+            "put10_mid": near_smile.get("put10_mid"),
+            "call10_mid": near_smile.get("call10_mid"),
+            "put10_delta": near_smile.get("put10_delta"),
+            "call10_delta": near_smile.get("call10_delta"),
+            "put10_liquid": put10_liq,
+            "call10_liquid": call10_liq,
+            "put10_spread_pct": near_smile.get("put10_spread_pct"),
+            "call10_spread_pct": near_smile.get("call10_spread_pct"),
+            "raw_rr_10d": raw_rr_10d,
+            "norm_rr_10d": norm_rr_10d,
+            "put10_wing": put10_wing,
+            "call10_wing": call10_wing,
+            "butterfly_10d": bf_10d,
+            "butterfly_10d_norm": bf_10d_norm,
             "expiration": near_smile.get("expiration", ""),
             "dte": int(round(target_dte)),
             "is_constant_maturity": True,
@@ -699,3 +888,15 @@ def record_skew_history(
             pass
 
     return get_skew_percentile(summary_dict.get("norm_rr"), history_path=history_path, exclude_date=date_str)
+
+
+def get_latest_skew_history_record(history_path: str = DEFAULT_SKEW_HISTORY_PATH) -> Optional[Dict[str, Any]]:
+    """Return the most recent EOD skew record from `data/skew_history.json`, or None if unavailable."""
+    hist = _load_skew_history_file(history_path)
+    if not hist:
+        return None
+    for d_str in sorted(hist.keys(), reverse=True):
+        rec = hist.get(d_str)
+        if isinstance(rec, dict) and isinstance(rec.get("norm_rr"), (int, float)) and math.isfinite(float(rec["norm_rr"])):
+            return {"date": d_str, **rec}
+    return None

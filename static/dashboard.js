@@ -92,7 +92,21 @@ let cachedHistoricalData = null;
 let cachedActiveSessionDate = null;
 let cachedIsRthActive = null;
 let cachedHistVersion = 0;
+let cachedSkewEodFallback = null;
 let activeSocket = null;
+
+function syncProbDistModule(payload) {
+  if (!window.OvervixProbDist || typeof window.OvervixProbDist.updateFromDashboard !== 'function') return;
+  const activePayload = payload || ((currentViewMode === 'historical' && cachedHistoricalData) ? cachedHistoricalData : (lastLiveUpdatePayload || cachedBootstrap));
+  window.OvervixProbDist.updateFromDashboard(activePayload, {
+    assetPair: currentAssetPair,
+    isHistorical: currentViewMode === 'historical',
+    sessionDate: selectedHistoricalDate || (activePayload && activePayload.session_date) || null,
+    optTsData,
+    skewEodFallback: cachedSkewEodFallback,
+    isGthEnabled,
+  });
+}
 
 // Multi-Timeframe Configuration Suite across 9 stepped horizons
 const TF_STEPS = ['1D', '5D', '10D', '1M', '3M', '6M', 'YTD', '1Y', 'MAX'];
@@ -1307,6 +1321,7 @@ function switchAssetPair(pair) {
     lastFvLiveSig = '';
   renderFairVixMonitorChart(currentFvTf);
     updateUI(liveOrActive);
+    syncProbDistModule(liveOrActive);
   }
 }
 
@@ -10076,6 +10091,8 @@ function updateUI(data) {
     document.getElementById('chart-ratio-tag').textContent = `Ratio: ${fmtNum(ts.ratio, 4)}`;
   }
 
+  syncProbDistModule(data);
+
   // If this is a historical replay dataset, charts were already fully plotted by render functions
   if (data.is_historical) {
     return;
@@ -10859,6 +10876,7 @@ async function bootstrapData() {
     if (!res.ok) throw new Error("Bootstrap endpoint failed");
     const data = await res.json();
     cachedBootstrap = data;
+    if (data.skew_eod_fallback) cachedSkewEodFallback = data.skew_eod_fallback;
     cachedActiveSessionDate = data.session_date;
     cachedIsRthActive = data.is_rth_active;
     cachedGthSessionDate = data.gth ? data.gth.session_date : null;
@@ -10970,6 +10988,7 @@ async function bootstrapData() {
     lastFvLiveSig = '';
   renderFairVixMonitorChart(currentFvTf);
     updateUI(data);
+    syncProbDistModule(data);
 
     connectWebSocket();
   } catch (err) {
@@ -11321,6 +11340,7 @@ async function loadHistoricalSession(dateStr) {
     renderFairVixMonitorChart('1D');
     updateGthToggleUI(data);
     updateUI(data);
+    syncProbDistModule(data);
 
   } catch (e) {
     console.error("Historical session fetch error:", e);
@@ -11399,6 +11419,7 @@ function returnToLiveMode() {
   if (lastLiveUpdatePayload) {
     updateUI(lastLiveUpdatePayload);
   }
+  syncProbDistModule(lastLiveUpdatePayload || cachedBootstrap);
 }
 
 let activeRr25Tab = 'd30';
@@ -11476,6 +11497,21 @@ function renderRr25Popover(rrData, refCloses) {
       popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-cyan-950/70 text-cyan-300 border border-cyan-800/60';
     } else {
       popBadge.className = 'text-[10px] px-1.5 py-0.5 rounded font-bold uppercase bg-slate-800 text-slate-300 border border-slate-700';
+    }
+  }
+
+  const pop10dBadge = document.getElementById('pop-rr25-10d-badge');
+  if (pop10dBadge) {
+    const rr10 = (viewObj && typeof viewObj.raw_rr_10d === 'number') ? viewObj.raw_rr_10d : null;
+    const p10 = (viewObj && typeof viewObj.put10_iv === 'number') ? viewObj.put10_iv : null;
+    const c10 = (viewObj && typeof viewObj.call10_iv === 'number') ? viewObj.call10_iv : null;
+    if (rr10 !== null && p10 !== null && c10 !== null) {
+      const sign10 = rr10 >= 0 ? '+' : '';
+      pop10dBadge.textContent = `10Δ RR: ${sign10}${fmtNum(rr10, 1)}pt`;
+      pop10dBadge.title = `10Δ Wing Risk Reversal: ${sign10}${fmtNum(rr10, 1)}pt (Put10 ${fmtNum(p10, 1)}% / Call10 ${fmtNum(c10, 1)}%)`;
+      pop10dBadge.classList.remove('hidden');
+    } else {
+      pop10dBadge.classList.add('hidden');
     }
   }
 
@@ -11561,10 +11597,28 @@ function renderRr25Popover(rrData, refCloses) {
       const fmtD = (v, fallback) => (typeof v === 'number') ? `${v >= 0 ? '+' : ''}${fmtNum(v, 3)}` : fallback;
       const fmtM = (v) => (typeof v === 'number') ? `$${fmtNum(v, 2)}` : '$--.--';
       const fmtI = (v, est) => (typeof v === 'number') ? `${fmtNum(v, 1)}%${est ? '*' : ''}` : '--.-%';
+      const liqTag = (flag) => (flag === false ? ' <span class="text-[8px] px-1 rounded bg-amber-950 text-amber-300 border border-amber-700/60">illiq</span>' : '');
+      const row10c = (tObj.call10_strike || typeof tObj.call10_iv === 'number') ? `
+        <tr class="bg-slate-950/25">
+          <td class="py-0.5 px-1.5 text-emerald-500/90">+10Δ Call${liqTag(tObj.call10_liquid)}</td>
+          <td class="py-0.5 px-1.5 text-slate-200">${tObj.call10_strike ? tObj.call10_strike + 'C' : '--'}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-400">${fmtM(tObj.call10_mid)}</td>
+          <td class="py-0.5 px-1.5 text-right text-cyan-200/90">${fmtI(tObj.call10_iv, false)}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-400">${fmtD(tObj.call10_delta, '+0.100')}</td>
+        </tr>` : '';
+      const row10p = (tObj.put10_strike || typeof tObj.put10_iv === 'number') ? `
+        <tr class="bg-slate-950/25">
+          <td class="py-0.5 px-1.5 text-rose-500/90">-10Δ Put${liqTag(tObj.put10_liquid)}</td>
+          <td class="py-0.5 px-1.5 text-slate-200">${tObj.put10_strike ? tObj.put10_strike + 'P' : '--'}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-400">${fmtM(tObj.put10_mid)}</td>
+          <td class="py-0.5 px-1.5 text-right text-amber-200/90">${fmtI(tObj.put10_iv, false)}</td>
+          <td class="py-0.5 px-1.5 text-right text-slate-400">${fmtD(tObj.put10_delta, '-0.100')}</td>
+        </tr>` : '';
       rowsHtml.push(`
         <tr class="bg-slate-950/60 text-slate-400">
           <td colspan="5" class="py-0.5 px-1.5 text-[9px] font-bold tracking-wider uppercase">${tag} &bull; ${tObj.expiration ? fmtMaturity(tObj.expiration, null) : '--'} (${dStr}) &bull; Norm ${typeof tObj.norm_rr === 'number' ? fmtNum(tObj.norm_rr, 2) : '--'}</td>
         </tr>
+        ${row10c}
         <tr>
           <td class="py-0.5 px-1.5 text-emerald-400">+25Δ Call</td>
           <td class="py-0.5 px-1.5 text-white">${tObj.call_strike ? tObj.call_strike + 'C' : '--'}</td>
@@ -11586,6 +11640,7 @@ function renderRr25Popover(rrData, refCloses) {
           <td class="py-0.5 px-1.5 text-right text-amber-300">${fmtI(tObj.put_iv, false)}</td>
           <td class="py-0.5 px-1.5 text-right text-slate-300">${fmtD(tObj.put_delta, '-0.250')}</td>
         </tr>
+        ${row10p}
       `);
     };
     if (isD9) {
@@ -11713,6 +11768,18 @@ function setupRiskReversalPopovers() {
       }
     });
   });
+
+  const btnRr25OpenProb = document.getElementById('btn-rr25-open-prob');
+  if (btnRr25OpenProb) {
+    btnRr25OpenProb.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const pop25 = document.getElementById('popover-rr25');
+      if (pop25) pop25.classList.add('hidden');
+      if (window.OvervixProbDist && typeof window.OvervixProbDist.inspectTenor === 'function') {
+        window.OvervixProbDist.inspectTenor(activeRr25Tab);
+      }
+    });
+  }
 
   const btnToggleCalMode = document.getElementById('btn-toggle-ov-cal-mode');
   if (btnToggleCalMode) {
@@ -12014,6 +12081,12 @@ function setupChartFullscreenButtons() {
   let activeFs = null;
 
   const resizeChartSafe = (chartId, fsTransition = null, nextUiRev = null) => {
+    if (chartId && chartId.includes(',')) {
+      chartId.split(',').map((s) => s.trim()).filter(Boolean).forEach((subId) => {
+        resizeChartSafe(subId, fsTransition, nextUiRev);
+      });
+      return;
+    }
     const el = document.getElementById(chartId);
     if (!el || typeof Plotly === 'undefined') return;
     if (el._crosshairV) el._crosshairV.style.display = 'none';
@@ -13013,6 +13086,14 @@ function _buildOptTsSkewCardHtml(slot, sIdx) {
     ? `<span class="text-[9px] font-mono text-slate-400">${data.source === 'reused_stream' ? 'Stream' : (data.source === 'cached' ? 'Cached' : 'Live')}${data.fetched_at ? ` · ${_escOptTsHtml(data.fetched_at)}` : ''}</span>`
     : '';
 
+  const probBtnHtml = smile
+    ? `<button type="button" data-optts-skew-action="prob" data-optts-key="${_escOptTsHtml(slot.key)}" class="px-1.5 py-0.5 rounded bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-600/70 text-[10px] font-semibold text-cyan-300 hover:text-white transition cursor-pointer" title="Load this expiry into the Vol Smile &amp; Implied Probability panel below">PDF &rarr;</button>`
+    : '';
+
+  const rr10BadgeHtml = (smile && typeof smile.raw_rr_10d === 'number')
+    ? `<span class="text-[9px] px-1.5 py-0.5 rounded font-mono font-semibold bg-rose-950/70 text-rose-300 border border-rose-700/60" title="10Δ Wing Risk Reversal (Put10 - Call10)">10Δ RR: ${smile.raw_rr_10d >= 0 ? '+' : ''}${fmtNum(smile.raw_rr_10d, 1)}pt</span>`
+    : '';
+
   const headerHtml = `
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
       <div class="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -13023,8 +13104,10 @@ function _buildOptTsSkewCardHtml(slot, sIdx) {
       </div>
       <div class="flex items-center gap-1.5 flex-shrink-0">
         ${vs30Html}
+        ${rr10BadgeHtml}
         ${regimeBadgeHtml}
         ${srcBadge}
+        ${probBtnHtml}
         <button type="button" data-optts-skew-action="refresh" data-optts-key="${_escOptTsHtml(slot.key)}" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 hover:text-cyan-200 transition cursor-pointer" title="Force refresh live 25Δ legs from IBKR">&#8635;</button>
         <button type="button" data-optts-skew-action="close" data-optts-key="${_escOptTsHtml(slot.key)}" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-300 hover:text-white transition cursor-pointer" title="Close expiry inspector">&times;</button>
       </div>
@@ -13153,6 +13236,14 @@ function _buildOptTsSkewCardHtml(slot, sIdx) {
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-800/60 bg-slate-900/80">
+            ${(smile.call10_strike || typeof smile.call10_iv === 'number') ? `
+            <tr class="bg-slate-950/25">
+              <td class="py-1 px-2 text-emerald-500/90">+10&Delta; Call${smile.call10_liquid === false ? ' <span class="text-[8px] px-1 rounded bg-amber-950 text-amber-300 border border-amber-700/60">illiq</span>' : ''}</td>
+              <td class="py-1 px-2 text-slate-200">${smile.call10_strike ? `${smile.call10_strike}C` : '--'}</td>
+              <td class="py-1 px-2 text-right text-slate-400">${fmtM(smile.call10_mid)}</td>
+              <td class="py-1 px-2 text-right text-cyan-200/90">${fmtI(smile.call10_iv, false)}</td>
+              <td class="py-1 px-2 text-right text-slate-400">${fmtD(smile.call10_delta, '+0.100')}</td>
+            </tr>` : ''}
             <tr>
               <td class="py-1 px-2 text-emerald-400">+25&Delta; Call</td>
               <td class="py-1 px-2 text-white">${smile.call_strike ? `${smile.call_strike}C` : '--'}</td>
@@ -13174,6 +13265,14 @@ function _buildOptTsSkewCardHtml(slot, sIdx) {
               <td class="py-1 px-2 text-right text-amber-300">${fmtI(smile.put_iv, false)}</td>
               <td class="py-1 px-2 text-right text-slate-300">${fmtD(smile.put_delta, '-0.250')}</td>
             </tr>
+            ${(smile.put10_strike || typeof smile.put10_iv === 'number') ? `
+            <tr class="bg-slate-950/25">
+              <td class="py-1 px-2 text-rose-500/90">-10&Delta; Put${smile.put10_liquid === false ? ' <span class="text-[8px] px-1 rounded bg-amber-950 text-amber-300 border border-amber-700/60">illiq</span>' : ''}</td>
+              <td class="py-1 px-2 text-slate-200">${smile.put10_strike ? `${smile.put10_strike}P` : '--'}</td>
+              <td class="py-1 px-2 text-right text-slate-400">${fmtM(smile.put10_mid)}</td>
+              <td class="py-1 px-2 text-right text-amber-200/90">${fmtI(smile.put10_iv, false)}</td>
+              <td class="py-1 px-2 text-right text-slate-400">${fmtD(smile.put10_delta, '-0.100')}</td>
+            </tr>` : ''}
           </tbody>
         </table>
       </div>
@@ -13271,6 +13370,7 @@ async function loadOptTermStructure(forceRefresh = false, pollCount = 0) {
       renderCustomMacroEventsList(optTsData.custom_events);
       updateOptTermStructureHUD();
       renderOptTermStructureChart();
+      syncProbDistModule();
 
       // If startup background fetch is still in flight and no cached snapshot exists yet, poll cleanly
       const hasSnap = !!(optTsData && optTsData.snapshot && Array.isArray(optTsData.snapshot.points) && optTsData.snapshot.points.length);
@@ -13332,6 +13432,11 @@ function setupOptTermStructureControls() {
       } else if (action === 'refresh') {
         const slot = optTsSelectedSlots.find((s) => s.key === key);
         if (slot) fetchOptTsSkewSlot(slot, true);
+      } else if (action === 'prob') {
+        const slot = optTsSelectedSlots.find((s) => s.key === key);
+        if (slot && window.OvervixProbDist && typeof window.OvervixProbDist.inspectExpirySlot === 'function') {
+          window.OvervixProbDist.inspectExpirySlot(slot);
+        }
       }
     });
   }
@@ -13653,6 +13758,7 @@ window.addEventListener('DOMContentLoaded', () => {
   setupOptTermStructureControls();
   if (window.OvervixTradeBook) window.OvervixTradeBook.init();
   if (window.OvervixSpreadCalc) window.OvervixSpreadCalc.init();
+  if (window.OvervixProbDist) window.OvervixProbDist.init();
   setupTacticalSignalControls();
   setupChartFullscreenButtons();
   initHistoricalControls();
