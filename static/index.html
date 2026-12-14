@@ -23,7 +23,7 @@
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="/static/styles.css?v=10.54">
+  <link rel="stylesheet" href="/static/styles.css?v=10.55">
   
   <script>
     tailwind.config = {
@@ -711,6 +711,7 @@
                   <span class="inline-block w-2.5 h-0.5 border-t border-dashed border-emerald-400"></span>
                   <span id="pop-curve-spot-lbl">Spot VIX</span>
                 </span>
+                <span id="pop-futures-vix1d-tag" class="hidden text-[9px] font-mono px-1.5 py-0.5 rounded bg-lime-950/70 text-lime-300 border border-lime-700/60" title="VIX1D 1-Day Ultra-Short Volatility">1D: --.--</span>
                 <span id="pop-futures-vix9d-tag" class="hidden text-[9px] font-mono px-1.5 py-0.5 rounded bg-pink-950/70 text-pink-300 border border-pink-700/60" title="VIX9D 9-Day Short-End Volatility">9D: --.--</span>
               </div>
             </div>
@@ -779,7 +780,7 @@
         </div>
 
         <!-- Floating Popover Card for SPX Constant-30D 25Δ Smile -->
-        <div id="popover-rr25" class="hidden absolute top-full right-0 mt-2 z-50 w-96 md:w-[490px] max-w-[94vw] bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition">
+        <div id="popover-rr25" class="hidden absolute top-full right-0 mt-2 z-50 w-96 md:w-[540px] max-w-[94vw] bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl p-3 space-y-2.5 backdrop-blur-md text-left transition">
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-slate-800 pb-1.5">
             <div>
@@ -798,8 +799,11 @@
             </div>
           </div>
 
-          <!-- Tenor View Switcher (9D / 30D Const / 3M 90D) -->
-          <div id="pop-rr25-tenor-tabs" class="grid grid-cols-3 gap-1 bg-slate-950/80 rounded-lg p-1 border border-slate-800 text-[10px] font-mono">
+          <!-- Tenor View Switcher (1D / 9D / 30D Const / 3M 90D) -->
+          <div id="pop-rr25-tenor-tabs" class="grid grid-cols-4 gap-1 bg-slate-950/80 rounded-lg p-1 border border-slate-800 text-[10px] font-mono">
+            <button type="button" data-rr25-tab="d1" class="pop-rr25-tab py-1 px-2 rounded font-semibold text-slate-400 hover:text-white hover:bg-slate-800/60 transition cursor-pointer">
+              1D <span id="tab-rr25-d1-dte" class="text-[9px] text-slate-500">(--d)</span>
+            </button>
             <button type="button" data-rr25-tab="d9" class="pop-rr25-tab py-1 px-2 rounded font-semibold text-slate-400 hover:text-white hover:bg-slate-800/60 transition cursor-pointer">
               9D <span id="tab-rr25-d9-dte" class="text-[9px] text-slate-500">(--d)</span>
             </button>
@@ -897,11 +901,14 @@
             </div>
           </div>
 
-          <!-- Equal-Delta Volatility Surface Breakdown (9D / 30D / 90D · 25Δ) -->
+          <!-- Equal-Delta Volatility Surface Breakdown (1D / 9D / 30D / 90D · 25Δ) -->
           <div id="pop-rr25-eq-slope-box">
-            <div class="text-[10px] font-semibold text-slate-400 uppercase mb-1 flex items-center justify-between">
-              <span id="pop-rr25-eq-title">Equal-Delta Surface (9D / 30D / 90D &middot; 25&Delta;)</span>
-              <span id="pop-rr25-eq-samples" class="text-[9px] font-mono text-slate-500">Standby</span>
+            <div class="text-[10px] font-semibold text-slate-400 uppercase mb-1 flex items-center justify-between gap-2">
+              <span id="pop-rr25-eq-title">Equal-Delta Surface (1D / 9D / 30D / 90D &middot; 25&Delta;)</span>
+              <div class="flex items-center gap-1.5">
+                <span id="pop-rr25-eq-samples" class="text-[9px] font-mono text-slate-500">Standby</span>
+                <button id="btn-rr25-open-ribbon" type="button" class="px-1.5 py-0.5 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-700/60 text-rose-200 hover:text-white text-[9px] font-mono font-semibold transition cursor-pointer" title="Jump to Equal-Delta Term Structure Ribbon Chart below">Ribbon &rarr;</button>
+              </div>
             </div>
             <div class="overflow-hidden rounded border border-slate-800 text-[10px] font-mono">
               <table class="w-full text-left">
@@ -1078,6 +1085,13 @@
           <strong id="strip-tech-spread" class="text-white font-bold">+-.-- pts</strong>
           <span id="strip-tech-ratio" class="text-slate-400 font-semibold">(-.---x)</span>
         </div>
+        <!-- SPX-Only VIX1D (1-Day Ultra-Short Vol) Pill -->
+        <button id="strip-vix1d-pill" type="button" class="flex items-center space-x-1.5 bg-slate-950/90 px-2.5 py-1 rounded border border-lime-800/60 hover:border-lime-500/80 text-[11px] font-mono shadow-inner transition cursor-pointer" title="Click to toggle 1D (VIX1D) overlay in Term Structure chart">
+          <span class="text-lime-400 font-semibold">VIX1D (1D):</span>
+          <strong id="strip-vix1d-val" class="text-white font-bold">--.--</strong>
+          <span id="strip-vix1d-ratio" class="text-slate-400 font-semibold">(1D/9D -.---x)</span>
+          <span id="strip-vix1d-badge" class="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-bold uppercase">---</span>
+        </button>
         <!-- SPX-Only VIX9D (9-Day Short-End Vol) Pill -->
         <button id="strip-vix9d-pill" type="button" class="flex items-center space-x-1.5 bg-slate-950/90 px-2.5 py-1 rounded border border-pink-800/60 hover:border-pink-500/80 text-[11px] font-mono shadow-inner transition cursor-pointer" title="Click to toggle 9D (VIX9D) overlay in Term Structure chart">
           <span class="text-pink-400 font-semibold">VIX9D (9D):</span>
@@ -1157,10 +1171,13 @@
             </div>
             <p id="ts-sub" class="text-xs text-slate-400">30-Day vs. 90-Day Volatility Ratio &amp; Inversion Monitor</p>
             <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
-              <div id="ts-mode-group" class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[10px] font-medium whitespace-nowrap" title="Switch between Term Structure (9D/30D/90D) and Vol-of-Vol (VVIX) chart">
-                <button id="btn-ts-mode-curve" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-cyan-500 text-black shadow-sm transition whitespace-nowrap">9D/30D/90D</button>
+              <div id="ts-mode-group" class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[10px] font-medium whitespace-nowrap" title="Switch between Term Structure (1D/9D/30D/90D) and Vol-of-Vol (VVIX) chart">
+                <button id="btn-ts-mode-curve" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-cyan-500 text-black shadow-sm transition whitespace-nowrap">1D/9D/30D/90D</button>
                 <button id="btn-ts-mode-vvix" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-semibold text-slate-400 hover:text-violet-300 transition whitespace-nowrap">VVIX</button>
               </div>
+              <button id="btn-toggle-vix1d" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-slate-900 text-slate-400 border border-slate-700 hover:text-lime-300 transition whitespace-nowrap" title="Toggle 1D (VIX1D) ultra-short volatility overlay">
+                + 1D
+              </button>
               <button id="btn-toggle-vix9d" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-pink-950/80 text-pink-300 border border-pink-700/70 hover:bg-pink-900/70 transition whitespace-nowrap" title="Toggle 9D (VIX9D) short-end volatility overlay">
                 + 9D
               </button>
@@ -1556,6 +1573,7 @@
         <div class="ml-auto flex flex-wrap items-center gap-2 flex-shrink-0">
           <!-- Tenor Source Switcher -->
           <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800" role="group" aria-label="Skew Tenor Source">
+            <button id="btn-prob-tenor-d1" data-prob-tenor="d1" type="button" class="prob-tenor-btn px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold text-slate-400 hover:text-white transition cursor-pointer">1D</button>
             <button id="btn-prob-tenor-d9" data-prob-tenor="d9" type="button" class="prob-tenor-btn px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold text-slate-400 hover:text-white transition cursor-pointer">9D</button>
             <button id="btn-prob-tenor-d30" data-prob-tenor="d30" type="button" class="prob-tenor-btn px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-cyan-500 text-black shadow-sm transition cursor-pointer">30D</button>
             <button id="btn-prob-tenor-d90" data-prob-tenor="d90" type="button" class="prob-tenor-btn px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold text-slate-400 hover:text-white transition cursor-pointer">90D</button>
@@ -1611,6 +1629,7 @@
           </div>
           <input id="prob-slider-days" type="range" min="1" max="252" step="1" value="30" />
           <div class="flex gap-1 mt-0.5">
+            <button class="prob-day-chip flex-1 font-mono text-[10px] py-0.5 rounded border border-slate-800 bg-slate-950 text-slate-400" data-prob-days="1" type="button">1D</button>
             <button class="prob-day-chip flex-1 font-mono text-[10px] py-0.5 rounded border border-slate-800 bg-slate-950 text-slate-400" data-prob-days="5" type="button">5D</button>
             <button class="prob-day-chip flex-1 font-mono text-[10px] py-0.5 rounded border border-slate-800 bg-slate-950 text-slate-400" data-prob-days="9" type="button">9D</button>
             <button class="prob-day-chip flex-1 font-mono text-[10px] py-0.5 rounded border border-slate-800 bg-slate-950 text-slate-400" data-prob-days="14" type="button">14D</button>
@@ -1680,9 +1699,9 @@
             <span class="text-cyan-400">Carr-Madan</span>
           </div>
           <div id="prob-kpi-mf-iv" class="font-mono text-base font-bold text-cyan-300">21.10%</div>
-          <div class="font-mono text-[10px] text-slate-400 flex flex-wrap items-center gap-1.5">
-            <span id="prob-kpi-mf-spread" class="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-cyan-500/15 text-cyan-300">+1.10 vs ATM</span>
-            <span id="prob-kpi-mf-bench" class="truncate">VIX --.--%</span>
+          <div class="font-mono text-[10px] text-slate-400 flex flex-nowrap items-center gap-1.5 min-w-0">
+            <span id="prob-kpi-mf-spread" class="px-1.5 py-0.2 rounded text-[10px] font-semibold shrink-0 whitespace-nowrap bg-cyan-500/15 text-cyan-300">+1.10 vs ATM</span>
+            <span id="prob-kpi-mf-bench" class="truncate min-w-0">VIX --.--%</span>
           </div>
         </div>
 
@@ -1750,6 +1769,66 @@
           </div>
           <div id="prob-pdf-chart" class="w-full" style="height: 375px;"></div>
         </div>
+      </div>
+    </section>
+
+    <!-- ROW 6: VOL TERM STRUCTURE vs. EQUAL-DELTA RIBBON (1D / 9D / 30D / 90D) -->
+    <section id="card-panel-eq-ribbon" class="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3 shadow-md relative" aria-label="Equal-Delta Term Structure and Volatility Ribbon">
+      <!-- TIER 1: HEADER & CONTROLS -->
+      <div class="flex flex-wrap items-center justify-between pb-2.5 border-b border-slate-800/80 gap-3">
+        <div class="flex flex-col min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-sm font-bold text-white uppercase tracking-tight">Vol Term Structure vs. Equal-Delta Ribbon</h2>
+            <span id="eq-ribbon-status-pill" class="text-[10px] font-mono font-bold tracking-wider px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">STANDBY</span>
+          </div>
+          <p class="text-xs text-slate-400">25&Delta; Put &middot; ATM &middot; 25&Delta; Call Term Structure with Implied Volatility Ribbon &amp; 25&Delta; Risk Reversal Skew (click any tenor to inspect PDF)</p>
+        </div>
+
+        <div class="ml-auto flex flex-wrap items-center gap-2 flex-shrink-0">
+          <!-- X-Axis Spacing Toggle -->
+          <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800" role="group" aria-label="Ribbon X-Axis Spacing">
+            <button id="btn-ribbon-scale-cat" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 transition cursor-pointer whitespace-nowrap" title="Equal visual spacing across 1D, 9D, 30D, and 90D">Categorical</button>
+            <button id="btn-ribbon-scale-sqrt" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold text-slate-400 hover:text-white border border-transparent transition cursor-pointer whitespace-nowrap" title="Square-root DTE horizontal spacing">&radic;DTE</button>
+          </div>
+
+          <!-- RR Metric Toggle -->
+          <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800" role="group" aria-label="Risk Reversal Metric">
+            <button id="btn-ribbon-rr-raw" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/50 transition cursor-pointer whitespace-nowrap">Raw RR</button>
+            <button id="btn-ribbon-rr-norm" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold text-slate-400 hover:text-white border border-transparent transition cursor-pointer whitespace-nowrap">Norm RR</button>
+          </div>
+
+          <!-- 10Δ Tail Wing Toggle -->
+          <button id="btn-ribbon-toggle-10d" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-slate-900 text-slate-400 border border-slate-700 hover:text-rose-300 transition cursor-pointer whitespace-nowrap" title="Overlay live 10Δ Put &amp; 10Δ Call tail curves">+ 10&Delta;</button>
+
+          <!-- Fullscreen Button -->
+          <button class="btn-chart-fs w-6 h-6 rounded-md flex items-center justify-center text-slate-500 hover:text-cyan-300 hover:bg-slate-800/80 border border-transparent hover:border-slate-700/80 transition flex-shrink-0 cursor-pointer" type="button" title="Fullscreen" aria-label="Toggle Fullscreen" data-fs-card="card-panel-eq-ribbon" data-fs-chart="eq-ribbon-iv-chart,eq-ribbon-rr-chart">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2H2v4M10 2h4v4M6 14H2v-4M10 14h4v-4"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- DUAL STACKED RIBBON + RR CHARTS -->
+      <div id="eq-ribbon-charts-stack" class="flex flex-col gap-2.5">
+        <div class="eq-ribbon-card eq-ribbon-card-iv bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
+            <span class="text-xs font-semibold text-slate-200 uppercase tracking-wider">Equal-Delta Term Structure &amp; Volatility Ribbon (1D &rarr; 90D)</span>
+            <span id="eq-ribbon-iv-meta" class="font-mono text-[10px] text-slate-400">1D / 9D / 30D / 90D</span>
+          </div>
+          <div id="eq-ribbon-iv-chart" class="w-full" style="height: 365px;"></div>
+        </div>
+
+        <div class="eq-ribbon-card eq-ribbon-card-rr bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
+            <span id="eq-ribbon-rr-title" class="text-xs font-semibold text-slate-200 uppercase tracking-wider">25&Delta; Risk Reversal (Put &minus; Call Skew)</span>
+            <span id="eq-ribbon-rr-meta" class="font-mono text-[10px] text-amber-300">--</span>
+          </div>
+          <div id="eq-ribbon-rr-chart" class="w-full" style="height: 185px;"></div>
+        </div>
+      </div>
+
+      <!-- CALENDAR SPREADS SUMMARY FOOTER -->
+      <div id="eq-ribbon-spreads-bar" class="bg-[#0b0f19]/85 border border-slate-800/80 rounded-lg px-3 py-1.5 font-mono text-[10px] text-slate-400 flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+        Waiting for live 1D / 9D / 30D / 90D 25&Delta; option Greeks from IBKR...
       </div>
     </section>
 
@@ -2490,8 +2569,9 @@
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + PROB DIST + DASHBOARD SCRIPT -->
   <script src="/static/trade_book.js?v=1.0"></script>
   <script src="/static/spread_calc.js?v=2.6"></script>
-  <script src="/static/prob_dist.js?v=1.4"></script>
-  <script src="/static/dashboard.js?v=11.14"></script>
+  <script src="/static/prob_dist.js?v=1.7"></script>
+  <script src="/static/eq_ribbon.js?v=1.1"></script>
+  <script src="/static/dashboard.js?v=11.18"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

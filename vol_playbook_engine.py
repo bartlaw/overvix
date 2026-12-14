@@ -176,11 +176,13 @@ def update_equal_delta_rotation(
 
     rr30 = rr_30d or {}
     tenors = rr30.get("tenors") or {}
+    d1 = tenors.get("d1") or {}
     d9 = tenors.get("d9") or {}
     near = tenors.get("near") or {}
     far = tenors.get("far") or {}
     d90 = tenors.get("d90") or {}
 
+    d1_put, d1_atm, d1_call = _sf(d1.get("put_iv")), _sf(d1.get("atm_iv")), _sf(d1.get("call_iv"))
     d9_put, d9_atm, d9_call = _sf(d9.get("put_iv")), _sf(d9.get("atm_iv")), _sf(d9.get("call_iv"))
     d30_put, d30_atm, d30_call = _sf(rr30.get("put_iv")), _sf(rr30.get("atm_iv")), _sf(rr30.get("call_iv"))
     d90_put, d90_atm, d90_call = _sf(d90.get("put_iv")), _sf(d90.get("atm_iv")), _sf(d90.get("call_iv"))
@@ -188,14 +190,18 @@ def update_equal_delta_rotation(
     near_put, near_atm, near_call = _sf(near.get("put_iv")), _sf(near.get("atm_iv")), _sf(near.get("call_iv"))
     far_put, far_atm, far_call = _sf(far.get("put_iv")), _sf(far.get("atm_iv")), _sf(far.get("call_iv"))
 
+    has_d1 = any(v is not None for v in (d1_put, d1_atm, d1_call))
     has_d9 = any(v is not None for v in (d9_put, d9_atm, d9_call))
     has_d90 = any(v is not None for v in (d90_put, d90_atm, d90_call))
     has_d30 = any(v is not None for v in (d30_put, d30_atm, d30_call))
     has_nf = any(v is not None for v in (near_put, near_atm, near_call, far_put, far_atm, far_call))
 
-    surface_mode = "9D_30D_90D" if (has_d9 or has_d90) else "NEAR_FAR"
+    surface_mode = "9D_30D_90D" if (has_d1 or has_d9 or has_d90) else "NEAR_FAR"
 
     curr_vals = {
+        "put_1_9": _diff_opt(d1_put, d9_put),
+        "atm_1_9": _diff_opt(d1_atm, d9_atm),
+        "call_1_9": _diff_opt(d1_call, d9_call),
         "put_9_30": _diff_opt(d9_put, d30_put),
         "atm_9_30": _diff_opt(d9_atm, d30_atm),
         "call_9_30": _diff_opt(d9_call, d30_call),
@@ -208,7 +214,7 @@ def update_equal_delta_rotation(
     }
 
     has_live_vals = any(v is not None for v in curr_vals.values())
-    has_any_slope = has_live_vals or has_d9 or has_d30 or has_d90 or has_nf
+    has_any_slope = has_live_vals or has_d1 or has_d9 or has_d30 or has_d90 or has_nf
 
     mutated = False
     if sess_key and ring.get("session_date") != sess_key:
@@ -235,6 +241,9 @@ def update_equal_delta_rotation(
             print(f" [Eq-Delta Ring] Save warning: {e}")
 
     metric_labels = {
+        "put_1_9": "25D Put (1D-9D)",
+        "atm_1_9": "ATM (1D-9D)",
+        "call_1_9": "25D Call (1D-9D)",
         "put_9_30": "25D Put (9D-30D)",
         "atm_9_30": "ATM (9D-30D)",
         "call_9_30": "25D Call (9D-30D)",
@@ -247,7 +256,7 @@ def update_equal_delta_rotation(
     }
 
     active_keys = (
-        {"put_9_30", "atm_9_30", "call_9_30", "put_30_90", "atm_30_90", "call_30_90"}
+        {"put_1_9", "atm_1_9", "call_1_9", "put_9_30", "atm_9_30", "call_9_30", "put_30_90", "atm_30_90", "call_30_90"}
         if surface_mode == "9D_30D_90D"
         else {"put_nf", "atm_nf", "call_nf"}
     )
@@ -290,13 +299,18 @@ def update_equal_delta_rotation(
             "intraday_range": rng,
         }
 
-    def _build_leg(d9_v, d30_v, d90_v, near_v, far_v, k930, k3090, knf):
+    def _build_leg(d1_v, d9_v, d30_v, d90_v, near_v, far_v, k19, k930, k3090, knf):
         return {
+            "d1": d1_v,
             "d9": d9_v,
             "d30": d30_v,
             "d90": d90_v,
             "near": near_v,
             "far": far_v,
+            "slope_1_9": curr_vals[k19],
+            "delta_1_9": metrics[k19]["session_delta"],
+            "delta_2h_1_9": metrics[k19]["delta_2h"],
+            "range_1_9": metrics[k19]["intraday_range"],
             "slope_9_30": curr_vals[k930],
             "delta_9_30": metrics[k930]["session_delta"],
             "delta_2h_9_30": metrics[k930]["delta_2h"],
@@ -312,12 +326,13 @@ def update_equal_delta_rotation(
         }
 
     legs = {
-        "put": _build_leg(d9_put, d30_put, d90_put, near_put, far_put, "put_9_30", "put_30_90", "put_nf"),
-        "atm": _build_leg(d9_atm, d30_atm, d90_atm, near_atm, far_atm, "atm_9_30", "atm_30_90", "atm_nf"),
-        "call": _build_leg(d9_call, d30_call, d90_call, near_call, far_call, "call_9_30", "call_30_90", "call_nf"),
+        "put": _build_leg(d1_put, d9_put, d30_put, d90_put, near_put, far_put, "put_1_9", "put_9_30", "put_30_90", "put_nf"),
+        "atm": _build_leg(d1_atm, d9_atm, d30_atm, d90_atm, near_atm, far_atm, "atm_1_9", "atm_9_30", "atm_30_90", "atm_nf"),
+        "call": _build_leg(d1_call, d9_call, d30_call, d90_call, near_call, far_call, "call_1_9", "call_9_30", "call_30_90", "call_nf"),
     }
 
     d30_dte = 30 if rr30.get("is_constant_maturity") else rr30.get("dte")
+    d1_rr = _sf(d1.get("raw_rr"))
     d9_rr = _sf(d9.get("raw_rr"))
     d30_rr = _sf(rr30.get("raw_rr"))
     d90_rr = _sf(d90.get("raw_rr"))
@@ -325,20 +340,25 @@ def update_equal_delta_rotation(
     return {
         "available": has_any_slope,
         "surface_mode": surface_mode,
+        "has_d1": has_d1,
         "session_date": sess_key,
         "sample_count": len(samples),
+        "d1_dte": d1.get("dte"),
         "d9_dte": d9.get("dte"),
         "d30_dte": d30_dte,
         "d90_dte": d90.get("dte"),
         "near_dte": near.get("dte"),
         "far_dte": far.get("dte"),
         "rr_summary": {
+            "d1": d1_rr,
             "d9": d9_rr,
             "d30": d30_rr,
             "d90": d90_rr,
+            "norm_d1": _sf(d1.get("norm_rr")),
             "norm_d9": _sf(d9.get("norm_rr")),
             "norm_d30": _sf(rr30.get("norm_rr")),
             "norm_d90": _sf(d90.get("norm_rr")),
+            "slope_1_9": _diff_opt(d1_rr, d9_rr),
             "slope_9_30": _diff_opt(d9_rr, d30_rr),
             "slope_30_90": _diff_opt(d30_rr, d90_rr),
         },

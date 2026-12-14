@@ -726,16 +726,19 @@
     }
     if (els['prob-kpi-mf-spread']) {
       els['prob-kpi-mf-spread'].textContent = `${formatSigned(spreadVol, 2)} vs ATM`;
-      els['prob-kpi-mf-spread'].className = `px-1.5 py-0.2 rounded text-[10px] font-semibold ${
+      els['prob-kpi-mf-spread'].className = `px-1.5 py-0.2 rounded text-[10px] font-semibold shrink-0 whitespace-nowrap ${
         spreadVol >= 0 ? 'bg-cyan-500/15 text-cyan-300' : 'bg-amber-500/15 text-amber-300'
       }`;
     }
     if (els['prob-kpi-mf-bench']) {
       if (typeof state.vixBench === 'number' && state.vixBench > 0) {
         const diffVix = mfPct - state.vixBench;
-        els['prob-kpi-mf-bench'].textContent = `${state.vixLabel} ${state.vixBench.toFixed(2)}% (${formatSigned(diffVix, 2)})`;
+        const benchLbl = String(state.vixLabel || 'VIX').replace(/\s*\(GTH\)/i, '');
+        els['prob-kpi-mf-bench'].textContent = `${benchLbl} ${state.vixBench.toFixed(2)}% (${formatSigned(diffVix, 2)})`;
+        els['prob-kpi-mf-bench'].title = `${state.vixLabel} ${state.vixBench.toFixed(2)}% (${formatSigned(diffVix, 2)})`;
       } else {
         els['prob-kpi-mf-bench'].textContent = `1σ: ±${mfMovePct.toFixed(2)}%`;
+        els['prob-kpi-mf-bench'].title = '';
       }
     }
 
@@ -1536,7 +1539,7 @@
     if (pair === 'NDX') {
       const ndxSpot = payload?.ndx?.market?.current || payload?.reference_closes?.ndx || 22000;
       const vxn = payload?.ndx?.market?.vxn?.current || payload?.reference_closes?.vxn || 22.0;
-      const days = tenorKey === 'd9' ? 9 : (tenorKey === 'd90' ? 90 : 30);
+      const days = tenorKey === 'd1' ? 1 : (tenorKey === 'd9' ? 9 : (tenorKey === 'd90' ? 90 : 30));
       const F = carryForward(ndxSpot, days);
       return {
         F,
@@ -1573,7 +1576,10 @@
 
       let vixBench = null;
       let vixLabel = 'VIX';
-      if (days <= 12 && payload?.vix9d?.current > 0) {
+      if (days <= 3 && payload?.vix1d?.current > 0) {
+        vixBench = payload.vix1d.current;
+        vixLabel = 'VIX1D';
+      } else if (days <= 12 && payload?.vix9d?.current > 0) {
         vixBench = payload.vix9d.current;
         vixLabel = 'VIX9D';
       } else if (days >= 60 && payload?.market?.vix3m?.current > 0) {
@@ -1613,7 +1619,12 @@
     let vixLabel = 'VIX';
     let defaultDays = 30;
 
-    if (tenorKey === 'd9') {
+    if (tenorKey === 'd1') {
+      smile = rrRoot?.tenors?.d1 || null;
+      vixBench = payload?.vix1d?.current ?? payload?.market?.vix1d?.current ?? null;
+      vixLabel = 'VIX1D';
+      defaultDays = (smile && smile.dte) ? Math.max(1, Math.round(smile.dte)) : 1;
+    } else if (tenorKey === 'd9') {
       smile = rrRoot?.tenors?.d9 || null;
       vixBench = payload?.vix9d?.current ?? payload?.market?.vix9d?.current ?? null;
       vixLabel = 'VIX9D';
@@ -1908,7 +1919,7 @@
 
   function inspectTenor(tenorKey) {
     if (!state.initialized) init();
-    if (['d9', 'd30', 'd90'].includes(tenorKey)) {
+    if (['d1', 'd9', 'd30', 'd90'].includes(tenorKey)) {
       state.activeTenor = tenorKey;
     }
     state.liveSync = true;

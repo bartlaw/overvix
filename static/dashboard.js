@@ -19,6 +19,7 @@ let isVixHighsMarked = true; // Mark distinct VIX new highs on correlation overl
 let currentAssetPair = 'SPX'; // 'SPX' | 'NDX'
 let tsChartMode = 'ts'; // 'ts' (9D/30D/90D Term Structure) | 'vvix' (Vol-of-Vol Monitor)
 let showVix9dOnChart = true; // Overlay VIX9D (9d) & 9D/30D ratio in Term Structure mode
+let showVix1dOnChart = false; // Overlay VIX1D (1d) & 1D/30D ratio in Term Structure mode
 let showFwdVolOnChart = false; // Overlay variance-implied Forward Volatility (9D->30D) in Term Structure mode
 let lastTsChartSig = ''; // Tracks active trace layout in #term-structure-chart for safe live WS restyle
 let showCorrSwingDiv = true; // Overlay close-only Swing Sentiment Divergence markers (3M-MAX)
@@ -96,16 +97,24 @@ let cachedSkewEodFallback = null;
 let activeSocket = null;
 
 function syncProbDistModule(payload) {
-  if (!window.OvervixProbDist || typeof window.OvervixProbDist.updateFromDashboard !== 'function') return;
   const activePayload = payload || ((currentViewMode === 'historical' && cachedHistoricalData) ? cachedHistoricalData : (lastLiveUpdatePayload || cachedBootstrap));
-  window.OvervixProbDist.updateFromDashboard(activePayload, {
-    assetPair: currentAssetPair,
-    isHistorical: currentViewMode === 'historical',
-    sessionDate: selectedHistoricalDate || (activePayload && activePayload.session_date) || null,
-    optTsData,
-    skewEodFallback: cachedSkewEodFallback,
-    isGthEnabled,
-  });
+  if (window.OvervixProbDist && typeof window.OvervixProbDist.updateFromDashboard === 'function') {
+    window.OvervixProbDist.updateFromDashboard(activePayload, {
+      assetPair: currentAssetPair,
+      isHistorical: currentViewMode === 'historical',
+      sessionDate: selectedHistoricalDate || (activePayload && activePayload.session_date) || null,
+      optTsData,
+      skewEodFallback: cachedSkewEodFallback,
+      isGthEnabled,
+    });
+  }
+  if (window.OvervixEqRibbon && typeof window.OvervixEqRibbon.updateFromDashboard === 'function') {
+    window.OvervixEqRibbon.updateFromDashboard(activePayload, {
+      assetPair: currentAssetPair,
+      isHistorical: currentViewMode === 'historical',
+      isGthEnabled,
+    });
+  }
 }
 
 // Multi-Timeframe Configuration Suite across 9 stepped horizons
@@ -1123,10 +1132,12 @@ function updateSkewCardVisibilityForAsset(isNdx) {
   const subOvArt = document.getElementById('lbl-ov-artifact-sub');
   const tagFut = document.getElementById('tag-futures-regime');
   const lblFutSpreads = document.getElementById('lbl-futures-spreads');
+  const stripVix1d = document.getElementById('strip-vix1d-pill');
   const stripVix9d = document.getElementById('strip-vix9d-pill');
   const stripFwdVol = document.getElementById('strip-fwd-vol-pill');
   const stripVvix = document.getElementById('strip-vvix-pill');
   const tsModeGroup = document.getElementById('ts-mode-group');
+  const btnToggle1d = document.getElementById('btn-toggle-vix1d');
   const btnToggle9d = document.getElementById('btn-toggle-vix9d');
   const btnToggleFwd = document.getElementById('btn-toggle-fwd-vol');
   const btnPlaybook = document.getElementById('btn-vol-playbook');
@@ -1143,10 +1154,12 @@ function updateSkewCardVisibilityForAsset(isNdx) {
     if (btnTsInfo) btnTsInfo.classList.add('hidden');
     if (tagFut) tagFut.classList.add('hidden');
     if (lblFutSpreads) lblFutSpreads.classList.add('hidden');
+    if (stripVix1d) stripVix1d.classList.add('hidden');
     if (stripVix9d) stripVix9d.classList.add('hidden');
     if (stripFwdVol) stripFwdVol.classList.add('hidden');
     if (stripVvix) stripVvix.classList.add('hidden');
     if (tsModeGroup) tsModeGroup.classList.add('hidden');
+    if (btnToggle1d) btnToggle1d.classList.add('hidden');
     if (btnToggle9d) btnToggle9d.classList.add('hidden');
     if (btnToggleFwd) btnToggleFwd.classList.add('hidden');
     if (btnPlaybook) btnPlaybook.classList.add('hidden');
@@ -1169,10 +1182,12 @@ function updateSkewCardVisibilityForAsset(isNdx) {
     if (btnTsInfo) btnTsInfo.classList.remove('hidden');
     if (tagFut) tagFut.classList.remove('hidden');
     if (lblFutSpreads) lblFutSpreads.classList.remove('hidden');
+    if (stripVix1d) stripVix1d.classList.remove('hidden');
     if (stripVix9d) stripVix9d.classList.remove('hidden');
     if (stripFwdVol) stripFwdVol.classList.remove('hidden');
     if (stripVvix) stripVvix.classList.remove('hidden');
     if (tsModeGroup) tsModeGroup.classList.remove('hidden');
+    if (btnToggle1d) btnToggle1d.classList.toggle('hidden', tsChartMode !== 'ts');
     if (btnToggle9d) btnToggle9d.classList.toggle('hidden', tsChartMode !== 'ts');
     if (btnToggleFwd) btnToggleFwd.classList.toggle('hidden', tsChartMode !== 'ts');
     if (btnPlaybook) btnPlaybook.classList.remove('hidden');
@@ -1199,14 +1214,17 @@ function syncTsHeaderUI() {
   const tsModeGroup = document.getElementById('ts-mode-group');
   const btnCurve = document.getElementById('btn-ts-mode-curve');
   const btnVvix = document.getElementById('btn-ts-mode-vvix');
+  const btnToggle1d = document.getElementById('btn-toggle-vix1d');
   const btnToggle9d = document.getElementById('btn-toggle-vix9d');
   const btnToggleFwd = document.getElementById('btn-toggle-fwd-vol');
+  const stripVix1d = document.getElementById('strip-vix1d-pill');
   const stripVix9d = document.getElementById('strip-vix9d-pill');
   const stripFwdVol = document.getElementById('strip-fwd-vol-pill');
   const stripVvix = document.getElementById('strip-vvix-pill');
 
   if (isNdx) {
     if (tsModeGroup) tsModeGroup.classList.add('hidden');
+    if (btnToggle1d) btnToggle1d.classList.add('hidden');
     if (btnToggle9d) btnToggle9d.classList.add('hidden');
     if (btnToggleFwd) btnToggleFwd.classList.add('hidden');
     if (tsTitle) tsTitle.textContent = "Tech Vol Premium (VXN vs VIX Spread & Ratio)";
@@ -1220,15 +1238,23 @@ function syncTsHeaderUI() {
     if (tsSub) tsSub.textContent = "Cboe VVIX Volatility-of-Volatility Index & VIX Overlay";
     if (btnCurve) btnCurve.className = "px-2 py-0.5 rounded-md text-[10px] font-semibold text-slate-400 hover:text-cyan-300 transition whitespace-nowrap";
     if (btnVvix) btnVvix.className = "px-2 py-0.5 rounded-md text-[10px] font-semibold bg-violet-500 text-white shadow-sm transition whitespace-nowrap";
+    if (btnToggle1d) btnToggle1d.classList.add('hidden');
     if (btnToggle9d) btnToggle9d.classList.add('hidden');
     if (btnToggleFwd) btnToggleFwd.classList.add('hidden');
     if (stripVvix) stripVvix.classList.add('ring-1', 'ring-violet-400/80');
   } else {
     if (tsTitle) tsTitle.textContent = "Volatility Term Structure (VIX / VIX3M)";
-    if (tsSub) tsSub.textContent = "9D / 30D / 90D Term Structure & Inversion Monitor";
+    if (tsSub) tsSub.textContent = "1D / 9D / 30D / 90D Term Structure & Inversion Monitor";
     if (btnCurve) btnCurve.className = "px-2 py-0.5 rounded-md text-[10px] font-semibold bg-cyan-500 text-black shadow-sm transition whitespace-nowrap";
     if (btnVvix) btnVvix.className = "px-2 py-0.5 rounded-md text-[10px] font-semibold text-slate-400 hover:text-violet-300 transition whitespace-nowrap";
-    if (btnToggle9d) {
+    if (btnToggle1d) {
+      btnToggle1d.classList.remove('hidden');
+      btnToggle1d.className = showVix1dOnChart
+        ? "px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-lime-950/80 text-lime-300 border border-lime-700/70 hover:bg-lime-900/70 transition whitespace-nowrap"
+        : "px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-slate-900 text-slate-400 border border-slate-700 hover:text-lime-300 transition whitespace-nowrap";
+      btnToggle1d.textContent = showVix1dOnChart ? "+ 1D ✓" : "+ 1D";
+    }
+  if (btnToggle9d) {
       btnToggle9d.classList.remove('hidden');
       btnToggle9d.className = showVix9dOnChart
         ? "px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-pink-950/80 text-pink-300 border border-pink-700/70 hover:bg-pink-900/70 transition whitespace-nowrap"
@@ -1243,6 +1269,13 @@ function syncTsHeaderUI() {
       btnToggleFwd.textContent = showFwdVolOnChart ? "+ Fwd ✓" : "+ Fwd";
     }
     if (stripVvix) stripVvix.classList.remove('ring-1', 'ring-violet-400/80');
+  }
+  if (stripVix1d) {
+    if (showVix1dOnChart && tsChartMode === 'ts') {
+      stripVix1d.classList.add('ring-1', 'ring-lime-400/60');
+    } else {
+      stripVix1d.classList.remove('ring-1', 'ring-lime-400/60');
+    }
   }
   if (stripVix9d) {
     if (showVix9dOnChart && tsChartMode === 'ts') {
@@ -2497,19 +2530,25 @@ function calcFwd30to90(v30, v90) {
   return varFwd > 0 ? Math.sqrt(varFwd) : null;
 }
 
-function buildTsCustomdata(times, vix, vix3m, ratio, vix9d = [], ratio9d = []) {
+function buildTsCustomdata(times, vix, vix3m, ratio, vix9d = [], ratio9d = [], vix1d = [], ratio1d9d = [], ratio1d30d = []) {
   return times.map((t, i) => {
     const v = vix[i];
     const v3m = vix3m[i];
     const r = ratio[i];
     const v9 = Array.isArray(vix9d) ? vix9d[i] : null;
     const r9 = Array.isArray(ratio9d) ? ratio9d[i] : null;
+    const v1 = Array.isArray(vix1d) ? vix1d[i] : null;
+    const r19 = Array.isArray(ratio1d9d) ? ratio1d9d[i] : null;
+    const r130 = Array.isArray(ratio1d30d) ? ratio1d30d[i] : null;
     const v3mStr = (typeof v3m === 'number' && !isNaN(v3m)) ? v3m.toFixed(2) : '-';
     const ratioStr = (typeof r === 'number' && !isNaN(r)) ? r.toFixed(4) : '-';
     const spread = (typeof v === 'number' && typeof v3m === 'number' && !isNaN(v) && !isNaN(v3m)) ? (v - v3m) : null;
     const spreadStr = (spread !== null) ? (spread >= 0 ? `+${spread.toFixed(2)} pts` : `${spread.toFixed(2)} pts`) : '-';
     const v9dStr = (typeof v9 === 'number' && !isNaN(v9)) ? v9.toFixed(2) : '-';
     const ratio9dStr = (typeof r9 === 'number' && !isNaN(r9)) ? r9.toFixed(4) : '-';
+    const v1dStr = (typeof v1 === 'number' && !isNaN(v1)) ? v1.toFixed(2) : '-';
+    const r19Str = (typeof r19 === 'number' && !isNaN(r19)) ? r19.toFixed(3) : ((typeof r130 === 'number' && !isNaN(r130)) ? r130.toFixed(3) : '-');
+    const r19Lbl = (typeof r19 === 'number' && !isNaN(r19)) ? '1D/9D' : '1D/30D';
     const vixStr = (typeof v === 'number' && !isNaN(v)) ? v.toFixed(2) : '-';
     const f9_30 = calcFwd9to30(v9, v);
     const f30_90 = calcFwd30to90(v, v3m);
@@ -2527,9 +2566,11 @@ function buildTsCustomdata(times, vix, vix3m, ratio, vix9d = [], ratio9d = []) {
         regimeBadge = "  <span style='color:#10B981;font-weight:bold'>🟢 Contango (&lt;0.90)</span>";
       }
     }
-    const shortLine = (v9dStr !== '-' || fwdParts.length > 0)
-      ? `<br>${v9dStr !== '-' ? `VIX9D (9d): <b>${v9dStr}</b> · 9D/30D: <b>${ratio9dStr}</b>` : ''}${v9dStr !== '-' && fwdParts.length > 0 ? ' · ' : ''}${fwdParts.join(' · ')}`
-      : '';
+    const shortParts = [];
+    if (v1dStr !== '-') shortParts.push(`VIX1D (1d): <b>${v1dStr}</b> · ${r19Lbl}: <b>${r19Str}</b>`);
+    if (v9dStr !== '-') shortParts.push(`VIX9D (9d): <b>${v9dStr}</b> · 9D/30D: <b>${ratio9dStr}</b>`);
+    if (fwdParts.length > 0) shortParts.push(fwdParts.join(' · '));
+    const shortLine = shortParts.length > 0 ? `<br>${shortParts.join(' · ')}` : '';
 
     return [v3mStr, ratioStr, spreadStr, regimeBadge, shortLine, vixStr];
   });
@@ -2744,6 +2785,9 @@ function renderTermStructureChart(tf = '1D') {
   const ratio = data.ratio || [];
   const vix9d = data.vix9d || [];
   const ratio9d = data.ratio_9d_30d || [];
+  const vix1d = data.vix1d || [];
+  const ratio1d9d = data.ratio_1d_9d || [];
+  const ratio1d30d = data.ratio_1d_30d || [];
   const vvix = data.vvix || [];
   const vvixRatio = data.vvix_vix_ratio || [];
 
@@ -2903,7 +2947,7 @@ function renderTermStructureChart(tf = '1D') {
     return;
   }
 
-  const tsCustomdata = buildTsCustomdata(times, vix, vix3m, ratio, vix9d, ratio9d);
+  const tsCustomdata = buildTsCustomdata(times, vix, vix3m, ratio, vix9d, ratio9d, vix1d, ratio1d9d, ratio1d30d);
 
   // Unified Single Hover Tooltip on Primary Trace (VIX)
   const traceVIX = {
@@ -2971,7 +3015,9 @@ function renderTermStructureChart(tf = '1D') {
 
   const traces = [traceVIX, traceVIX3M, traceRatio, traceFlattening, traceInversion];
   const hasVix9d = Array.isArray(vix9d) && vix9d.some(v => typeof v === 'number' && !isNaN(v));
+  const hasVix1d = Array.isArray(vix1d) && vix1d.some(v => typeof v === 'number' && !isNaN(v));
   const useV9 = (showVix9dOnChart && hasVix9d);
+  const useV1 = (showVix1dOnChart && hasVix1d);
   const useFwd = (showFwdVolOnChart && hasVix9d);
   if (useV9) {
     traces.push({
@@ -2997,6 +3043,30 @@ function renderTermStructureChart(tf = '1D') {
       hoverinfo: 'skip'
     });
   }
+  if (useV1) {
+    traces.push({
+      x: times,
+      y: vix1d,
+      name: 'VIX1D (1d)',
+      mode: 'lines',
+      connectgaps: false,
+      line: { color: '#A3E635', width: 1.1 },
+      xaxis: 'x',
+      yaxis: 'y',
+      hoverinfo: 'skip'
+    });
+    traces.push({
+      x: times,
+      y: ratio1d30d,
+      name: '1D / 30D',
+      mode: 'lines',
+      connectgaps: false,
+      line: { color: '#A3E635', width: 1.0, dash: 'dot' },
+      xaxis: 'x',
+      yaxis: 'y2',
+      hoverinfo: 'skip'
+    });
+  }
   if (useFwd) {
     const fwdArr = times.map((_, idx) => {
       const fv = calcFwd9to30(vix9d[idx], vix[idx]);
@@ -3016,7 +3086,11 @@ function renderTermStructureChart(tf = '1D') {
       });
     }
   }
-  lastTsChartSig = `ts|${useV9 ? 'v9' : 'base'}${useFwd ? '|fwd' : ''}`;
+  const sigParts = [];
+  if (useV9) sigParts.push('v9');
+  if (useV1) sigParts.push('v1');
+  if (useFwd) sigParts.push('fwd');
+  lastTsChartSig = `ts|${sigParts.length ? sigParts.join('|') : 'base'}`;
 
   const layout = {
     paper_bgcolor: 'transparent',
@@ -7770,6 +7844,20 @@ function renderVixFuturesCurveChart(vf, spotVix) {
   if (spotLblEl && typeof effSpot === 'number') {
     spotLblEl.textContent = `Spot VIX (${effSpot.toFixed(2)}${spotTag})`;
   }
+  const popVix1dEl = document.getElementById('pop-futures-vix1d-tag');
+  if (popVix1dEl) {
+    const activeSrc = (currentViewMode === 'historical' && cachedHistoricalData) ? cachedHistoricalData : (lastLiveUpdatePayload || cachedBootstrap);
+    const v1Obj = activeSrc ? activeSrc.vix1d : null;
+    if (v1Obj && typeof v1Obj.current === 'number' && v1Obj.current > 0) {
+      popVix1dEl.textContent = `1D: ${v1Obj.current.toFixed(2)}`;
+      popVix1dEl.className = v1Obj.is_1d_spike
+        ? "text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-red-950/80 text-red-300 border border-red-700/70"
+        : "text-[9px] font-mono px-1.5 py-0.5 rounded bg-lime-950/70 text-lime-300 border border-lime-700/60";
+      popVix1dEl.classList.remove('hidden');
+    } else {
+      popVix1dEl.classList.add('hidden');
+    }
+  }
   const popVix9dEl = document.getElementById('pop-futures-vix9d-tag');
   if (popVix9dEl) {
     const activeSrc = (currentViewMode === 'historical' && cachedHistoricalData) ? cachedHistoricalData : (lastLiveUpdatePayload || cachedBootstrap);
@@ -8723,22 +8811,38 @@ function updateVolPlaybookUI(data) {
   const eqHeadEl = document.getElementById('pop-rr25-eq-slope-head');
   const rot = vp.rotation || {};
   const isSurface3 = (rot.surface_mode === '9D_30D_90D');
+  const hasD1Rot = Boolean(rot.has_d1);
   const sampleBadgeTxt = rot.available
     ? (isSurface3
-      ? `${rot.d9_dte ? rot.d9_dte + 'D' : '--'}/${rot.d30_dte ? rot.d30_dte + 'D' : '30D'}/${rot.d90_dte ? rot.d90_dte + 'D' : '--'} · ${rot.sample_count || 0}m`
+      ? `${hasD1Rot ? ((rot.d1_dte ? rot.d1_dte + 'D' : '1D') + '/') : ''}${rot.d9_dte ? rot.d9_dte + 'D' : '--'}/${rot.d30_dte ? rot.d30_dte + 'D' : '30D'}/${rot.d90_dte ? rot.d90_dte + 'D' : '--'} · ${rot.sample_count || 0}m`
       : `${rot.near_dte ? rot.near_dte + 'D' : '--'}/${rot.far_dte ? rot.far_dte + 'D' : '--'} · ${rot.sample_count || 0}m`)
     : (vp.is_historical ? 'Historical' : 'Standby');
   if (eqTitleEl) {
-    eqTitleEl.innerHTML = isSurface3 || !rot.available
-      ? 'Equal-Delta Surface (9D / 30D / 90D &middot; 25&Delta;)'
-      : 'Equal-Delta Term Slope (Near / Far &middot; 25&Delta;)';
+    eqTitleEl.innerHTML = (hasD1Rot || !rot.available)
+      ? 'Equal-Delta Surface (1D / 9D / 30D / 90D &middot; 25&Delta;)'
+      : (isSurface3
+        ? 'Equal-Delta Surface (9D / 30D / 90D &middot; 25&Delta;)'
+        : 'Equal-Delta Term Slope (Near / Far &middot; 25&Delta;)');
   }
   const legs = rot.legs || {};
   const fIv = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v.toFixed(1)}%` : '--';
   const fPts = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '--';
   const fSgn = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '--';
 
-  let eqHeadHtml = `
+  let eqHeadHtml = hasD1Rot
+    ? `
+    <tr>
+      <th class="py-1 px-1">Bucket</th>
+      <th class="py-1 px-1 text-right text-lime-300/90">1D</th>
+      <th class="py-1 px-1 text-right">9D</th>
+      <th class="py-1 px-1 text-right">30D</th>
+      <th class="py-1 px-1 text-right">90D</th>
+      <th class="py-1 px-1 text-right">1-9</th>
+      <th class="py-1 px-1 text-right">9-30</th>
+      <th class="py-1 px-1 text-right">30-90</th>
+    </tr>
+  `
+    : `
     <tr>
       <th class="py-1 px-1.5">Bucket</th>
       <th class="py-1 px-1.5 text-right">9D</th>
@@ -8748,10 +8852,50 @@ function updateVolPlaybookUI(data) {
       <th class="py-1 px-1.5 text-right">30-90 (&Delta;)</th>
     </tr>
   `;
-  let eqRowsHtml = `<tr><td colspan="6" class="py-1.5 px-1.5 text-center text-slate-500">${vp.is_historical ? 'Live 25Δ option Greeks not stored in replay.' : 'Waiting for live 9D / 30D / 90D 25Δ smile feed...'}</td></tr>`;
+  let eqRowsHtml = `<tr><td colspan="${hasD1Rot ? 8 : 6}" class="py-1.5 px-1.5 text-center text-slate-500">${vp.is_historical ? 'Live 25Δ option Greeks not stored in replay.' : 'Waiting for live 1D / 9D / 30D / 90D 25Δ smile feed...'}</td></tr>`;
 
   if (rot.available && (legs.put || legs.atm || legs.call)) {
-    if (isSurface3) {
+    if (isSurface3 && hasD1Rot) {
+      const mkRow4 = (lbl, cls, obj) => {
+        const o = obj || {};
+        const d0Cls = (typeof o.delta_1_9 === 'number' && Math.abs(o.delta_1_9) >= 1.5) ? 'text-amber-300 font-bold' : 'text-slate-300';
+        const d1Cls = (typeof o.delta_9_30 === 'number' && Math.abs(o.delta_9_30) >= 1.5) ? 'text-amber-300 font-bold' : 'text-slate-300';
+        const d2Cls = (typeof o.delta_30_90 === 'number' && Math.abs(o.delta_30_90) >= 1.5) ? 'text-amber-300 font-bold' : 'text-slate-300';
+        const tip = `title="1-9 Δ: ${fSgn(o.delta_1_9)} (2h ${fSgn(o.delta_2h_1_9)}) | 9-30 Δ: ${fSgn(o.delta_9_30)} (2h ${fSgn(o.delta_2h_9_30)}) | 30-90 Δ: ${fSgn(o.delta_30_90)}"`;
+        return `
+          <tr ${tip}>
+            <td class="py-1 px-1 font-semibold ${cls} whitespace-nowrap">${lbl}</td>
+            <td class="py-1 px-1 text-right text-lime-200">${fIv(o.d1)}</td>
+            <td class="py-1 px-1 text-right text-slate-200">${fIv(o.d9)}</td>
+            <td class="py-1 px-1 text-right text-slate-200">${fIv(o.d30)}</td>
+            <td class="py-1 px-1 text-right text-slate-200">${fIv(o.d90)}</td>
+            <td class="py-1 px-1 text-right ${d0Cls} whitespace-nowrap">${fSgn(o.slope_1_9)}</td>
+            <td class="py-1 px-1 text-right ${d1Cls} whitespace-nowrap">${fSgn(o.slope_9_30)}</td>
+            <td class="py-1 px-1 text-right ${d2Cls} whitespace-nowrap">${fSgn(o.slope_30_90)}</td>
+          </tr>
+        `;
+      };
+      const rrSum = rot.rr_summary || {};
+      const fNorm = (v) => (typeof v === 'number' && !isNaN(v)) ? `${v.toFixed(2)}x` : '--';
+      const rrRow4 = `
+        <tr class="bg-slate-950/60" title="Normalized RR — 1D: ${fNorm(rrSum.norm_d1)} | 9D: ${fNorm(rrSum.norm_d9)} | 30D: ${fNorm(rrSum.norm_d30)} | 90D: ${fNorm(rrSum.norm_d90)}">
+          <td class="py-1 px-1 font-semibold text-amber-300 whitespace-nowrap">25Δ RR</td>
+          <td class="py-1 px-1 text-right text-lime-200">${fPts(rrSum.d1)}</td>
+          <td class="py-1 px-1 text-right text-amber-200">${fPts(rrSum.d9)}</td>
+          <td class="py-1 px-1 text-right text-amber-200">${fPts(rrSum.d30)}</td>
+          <td class="py-1 px-1 text-right text-amber-200">${fPts(rrSum.d90)}</td>
+          <td class="py-1 px-1 text-right text-slate-300 whitespace-nowrap">${fSgn(rrSum.slope_1_9)}</td>
+          <td class="py-1 px-1 text-right text-slate-300 whitespace-nowrap">${fSgn(rrSum.slope_9_30)}</td>
+          <td class="py-1 px-1 text-right text-slate-300 whitespace-nowrap">${fSgn(rrSum.slope_30_90)}</td>
+        </tr>
+      `;
+      eqRowsHtml = [
+        mkRow4('25Δ Put', 'text-rose-300', legs.put),
+        mkRow4('ATM', 'text-emerald-300', legs.atm),
+        mkRow4('25Δ Call', 'text-cyan-300', legs.call),
+        rrRow4,
+      ].join('');
+    } else if (isSurface3) {
       const mkRow3 = (lbl, cls, obj) => {
         const o = obj || {};
         const d1Cls = (typeof o.delta_9_30 === 'number' && Math.abs(o.delta_9_30) >= 1.5) ? 'text-amber-300 font-bold' : 'text-slate-300';
@@ -9101,6 +9245,38 @@ function updateUI(data) {
   }
 
   if (!isNdx) {
+    const v1Data = data.vix1d || {};
+    const v1ValEl = document.getElementById('strip-vix1d-val');
+    const v1RatEl = document.getElementById('strip-vix1d-ratio');
+    const v1BadgeEl = document.getElementById('strip-vix1d-badge');
+    if (v1ValEl) {
+      v1ValEl.textContent = (typeof v1Data.current === 'number' && v1Data.current > 0) ? fmtNum(v1Data.current, 2) : '--.--';
+    }
+    if (v1RatEl) {
+      if (typeof v1Data.ratio_1d_9d === 'number') {
+        v1RatEl.textContent = `(1D/9D ${fmtNum(v1Data.ratio_1d_9d, 3)}x)`;
+      } else if (typeof v1Data.ratio_1d_30d === 'number') {
+        v1RatEl.textContent = `(1D/30D ${fmtNum(v1Data.ratio_1d_30d, 3)}x)`;
+      } else {
+        v1RatEl.textContent = '(1D/9D -.---x)';
+      }
+    }
+    if (v1BadgeEl) {
+      const reg1 = v1Data.regime || '---';
+      v1BadgeEl.textContent = reg1;
+      if (reg1 === 'EVENT SPIKE') {
+        v1BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-700/70 font-bold uppercase";
+      } else if (reg1 === '1D KINK') {
+        v1BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/70 font-bold uppercase";
+      } else if (reg1 === 'CALM / STEEP') {
+        v1BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800/70 font-bold uppercase";
+      } else if (reg1 === 'NORMAL') {
+        v1BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-lime-950/70 text-lime-300 border border-lime-800/70 font-bold uppercase";
+      } else {
+        v1BadgeEl.className = "text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-bold uppercase";
+      }
+    }
+
     const v9Data = data.vix9d || {};
     const v9ValEl = document.getElementById('strip-vix9d-val');
     const v9RatEl = document.getElementById('strip-vix9d-ratio');
@@ -9631,14 +9807,17 @@ function updateUI(data) {
     if (lblRr) lblRr.textContent = "30D 25Δ Skew";
 
     if (matRr) {
+      const d1Norm = (rrData && rrData.tenors && rrData.tenors.d1 && typeof rrData.tenors.d1.norm_rr === 'number')
+        ? ` · 1D: ${fmtNum(rrData.tenors.d1.norm_rr, 2)}`
+        : '';
       if (rrData && rrData.is_constant_maturity && rrData.tenors && rrData.tenors.near && rrData.tenors.far) {
-        matRr.textContent = `30D (${rrData.tenors.near.dte}d/${rrData.tenors.far.dte}d)`;
+        matRr.textContent = `30D (${rrData.tenors.near.dte}d/${rrData.tenors.far.dte}d)${d1Norm}`;
       } else if (rrData && rrData.expiration) {
-        matRr.textContent = fmtMaturity(rrData.expiration, rrData.dte);
+        matRr.textContent = `${fmtMaturity(rrData.expiration, rrData.dte)}${d1Norm}`;
       } else if (rrData && rrData.dte) {
-        matRr.textContent = `~${rrData.dte}d`;
+        matRr.textContent = `~${rrData.dte}d${d1Norm}`;
       } else {
-        matRr.textContent = `30D (--d/--d)`;
+        matRr.textContent = `30D (--d/--d)${d1Norm}`;
       }
     }
 
@@ -10365,16 +10544,27 @@ function updateUI(data) {
       } else {
         let d1 = cachedTs['1D'];
         if (!d1 || !d1.times) {
-          cachedTs['1D'] = { times: [], vix: [], vix3m: [], ratio: [], vix9d: [], ratio_9d_30d: [], vvix: [], vvix_vix_ratio: [] };
+          cachedTs['1D'] = {
+            times: [], vix: [], vix3m: [], ratio: [],
+            vix9d: [], ratio_9d_30d: [],
+            vix1d: [], ratio_1d_9d: [], ratio_1d_30d: [],
+            vvix: [], vvix_vix_ratio: []
+          };
           d1 = cachedTs['1D'];
         }
         if (!Array.isArray(d1.vix9d)) d1.vix9d = new Array(d1.times.length).fill(null);
         if (!Array.isArray(d1.ratio_9d_30d)) d1.ratio_9d_30d = new Array(d1.times.length).fill(null);
+        if (!Array.isArray(d1.vix1d)) d1.vix1d = new Array(d1.times.length).fill(null);
+        if (!Array.isArray(d1.ratio_1d_9d)) d1.ratio_1d_9d = new Array(d1.times.length).fill(null);
+        if (!Array.isArray(d1.ratio_1d_30d)) d1.ratio_1d_30d = new Array(d1.times.length).fill(null);
         if (!Array.isArray(d1.vvix)) d1.vvix = new Array(d1.times.length).fill(null);
         if (!Array.isArray(d1.vvix_vix_ratio)) d1.vvix_vix_ratio = new Array(d1.times.length).fill(null);
 
         const v9Live = (data.vix9d && typeof data.vix9d.current === 'number' && data.vix9d.current > 0) ? data.vix9d.current : null;
         const r9Live = (data.vix9d && typeof data.vix9d.ratio_9d_30d === 'number') ? data.vix9d.ratio_9d_30d : null;
+        const v1Live = (data.vix1d && typeof data.vix1d.current === 'number' && data.vix1d.current > 0) ? data.vix1d.current : null;
+        const r19Live = (data.vix1d && typeof data.vix1d.ratio_1d_9d === 'number') ? data.vix1d.ratio_1d_9d : null;
+        const r130Live = (data.vix1d && typeof data.vix1d.ratio_1d_30d === 'number') ? data.vix1d.ratio_1d_30d : null;
         const vvLive = (data.vvix && typeof data.vvix.current === 'number' && data.vvix.current > 0) ? data.vvix.current : null;
         const vvRatLive = (data.vvix && typeof data.vvix.vvix_vix_ratio === 'number') ? data.vvix.vvix_vix_ratio : null;
 
@@ -10388,6 +10578,9 @@ function updateUI(data) {
               d1.ratio[d1.ratio.length - 1] = ts.ratio;
               d1.vix9d[d1.vix9d.length - 1] = v9Live;
               d1.ratio_9d_30d[d1.ratio_9d_30d.length - 1] = r9Live;
+              d1.vix1d[d1.vix1d.length - 1] = v1Live;
+              d1.ratio_1d_9d[d1.ratio_1d_9d.length - 1] = r19Live;
+              d1.ratio_1d_30d[d1.ratio_1d_30d.length - 1] = r130Live;
               d1.vvix[d1.vvix.length - 1] = vvLive;
               d1.vvix_vix_ratio[d1.vvix_vix_ratio.length - 1] = vvRatLive;
             } else {
@@ -10397,6 +10590,9 @@ function updateUI(data) {
               d1.ratio.push(ts.ratio);
               d1.vix9d.push(v9Live);
               d1.ratio_9d_30d.push(r9Live);
+              d1.vix1d.push(v1Live);
+              d1.ratio_1d_9d.push(r19Live);
+              d1.ratio_1d_30d.push(r130Live);
               d1.vvix.push(vvLive);
               d1.vvix_vix_ratio.push(vvRatLive);
             }
@@ -10408,6 +10604,9 @@ function updateUI(data) {
             d1.ratio = [ts.ratio];
             d1.vix9d = [v9Live];
             d1.ratio_9d_30d = [r9Live];
+            d1.vix1d = [v1Live];
+            d1.ratio_1d_9d = [r19Live];
+            d1.ratio_1d_30d = [r130Live];
             d1.vvix = [vvLive];
             d1.vvix_vix_ratio = [vvRatLive];
           }
@@ -10418,11 +10617,14 @@ function updateUI(data) {
           d1.ratio.push(ts.ratio);
           d1.vix9d.push(v9Live);
           d1.ratio_9d_30d.push(r9Live);
+          d1.vix1d.push(v1Live);
+          d1.ratio_1d_9d.push(r19Live);
+          d1.ratio_1d_30d.push(r130Live);
           d1.vvix.push(vvLive);
           d1.vvix_vix_ratio.push(vvRatLive);
         }
-        const tsSig = `SPX|${tsChartMode}|${showVix9dOnChart ? 1 : 0}|${liveDt.slice(0, 16)}|${mkt.vix.current}|${mkt.vix3m.current}|${ts.ratio}|${v9Live}|${vvLive}|${d1.times.length}`;
-        const tsMinuteChanged = lastTsRestyleSig.split('|')[3] !== liveDt.slice(0, 16);
+        const tsSig = `SPX|${tsChartMode}|${showVix9dOnChart ? 1 : 0}|${showVix1dOnChart ? 1 : 0}|${liveDt.slice(0, 16)}|${mkt.vix.current}|${mkt.vix3m.current}|${ts.ratio}|${v9Live}|${v1Live}|${vvLive}|${d1.times.length}`;
+        const tsMinuteChanged = lastTsRestyleSig.split('|')[4] !== liveDt.slice(0, 16);
         if (isTabHidden) {
           pendingVisibleChartSync = true;
         } else if (tsSig !== lastTsRestyleSig && (tsMinuteChanged || (nowMs - lastTsRestyleAt) >= LIVE_LIGHT_CHART_INTERVAL_MS)) {
@@ -10448,33 +10650,37 @@ function updateUI(data) {
             }
           } else {
             const hasV9 = Array.isArray(d1.vix9d) && d1.vix9d.some(v => typeof v === 'number' && !isNaN(v));
+            const hasV1 = Array.isArray(d1.vix1d) && d1.vix1d.some(v => typeof v === 'number' && !isNaN(v));
+            const useV9R = (showVix9dOnChart && hasV9);
+            const useV1R = (showVix1dOnChart && hasV1);
             const hasFwd = showFwdVolOnChart && hasV9;
-            const wantSig = `ts|${(showVix9dOnChart && hasV9) ? 'v9' : 'base'}${hasFwd ? '|fwd' : ''}`;
+            const wantParts = [];
+            if (useV9R) wantParts.push('v9');
+            if (useV1R) wantParts.push('v1');
+            if (hasFwd) wantParts.push('fwd');
+            const wantSig = `ts|${wantParts.length ? wantParts.join('|') : 'base'}`;
             if (lastTsChartSig !== wantSig || hasFwd) {
               renderTermStructureChart('1D');
-            } else if (wantSig === 'ts|v9') {
-              Plotly.restyle('term-structure-chart', {
-                x: [d1.times, d1.times, d1.times, d1.times, d1.times],
-                y: [d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d]
-              }, [0, 1, 2, 5, 6]);
-              const tsCd9 = buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d);
-              Plotly.restyle('term-structure-chart', {
-                customdata: [tsCd9, tsCd9]
-              }, [0, 2]);
-              if (d1.times.length > 0) {
-                Plotly.restyle('term-structure-chart', {
-                  x: [[d1.times[0], liveDt], [d1.times[0], liveDt]]
-                }, [3, 4]);
-              }
             } else {
-              Plotly.restyle('term-structure-chart', {
-                x: [d1.times, d1.times, d1.times],
-                y: [d1.vix, d1.vix3m, d1.ratio]
-              }, [0, 1, 2]);
-              const tsCd = buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d);
-              Plotly.restyle('term-structure-chart', {
-                customdata: [tsCd, tsCd]
-              }, [0, 2]);
+              const rx = [d1.times, d1.times, d1.times];
+              const ry = [d1.vix, d1.vix3m, d1.ratio];
+              const rIdx = [0, 1, 2];
+              let nextIdx = 5;
+              if (useV9R) {
+                rx.push(d1.times, d1.times);
+                ry.push(d1.vix9d, d1.ratio_9d_30d);
+                rIdx.push(nextIdx, nextIdx + 1);
+                nextIdx += 2;
+              }
+              if (useV1R) {
+                rx.push(d1.times, d1.times);
+                ry.push(d1.vix1d, d1.ratio_1d_30d);
+                rIdx.push(nextIdx, nextIdx + 1);
+                nextIdx += 2;
+              }
+              Plotly.restyle('term-structure-chart', { x: rx, y: ry }, rIdx);
+              const tsCd = buildTsCustomdata(d1.times, d1.vix, d1.vix3m, d1.ratio, d1.vix9d, d1.ratio_9d_30d, d1.vix1d, d1.ratio_1d_9d, d1.ratio_1d_30d);
+              Plotly.restyle('term-structure-chart', { customdata: [tsCd, tsCd] }, [0, 2]);
               if (d1.times.length > 0) {
                 Plotly.restyle('term-structure-chart', {
                   x: [[d1.times[0], liveDt], [d1.times[0], liveDt]]
@@ -10948,6 +11154,9 @@ async function bootstrapData() {
         ratio: data.term_structure.history_1y.ratio || [],
         vix9d: data.term_structure.history_1y.vix9d || [],
         ratio_9d_30d: data.term_structure.history_1y.ratio_9d_30d || [],
+        vix1d: data.term_structure.history_1y.vix1d || [],
+        ratio_1d_9d: data.term_structure.history_1y.ratio_1d_9d || [],
+        ratio_1d_30d: data.term_structure.history_1y.ratio_1d_30d || [],
         vvix: data.term_structure.history_1y.vvix || [],
         vvix_vix_ratio: data.term_structure.history_1y.vvix_vix_ratio || []
       };
@@ -11436,10 +11645,12 @@ function renderRr25Popover(rrData, refCloses) {
   };
 
   const tenors = (rrData && rrData.tenors) ? rrData.tenors : {};
+  const d1Smile = tenors.d1 || null;
   const d9Smile = tenors.d9 || null;
   const d90Smile = tenors.d90 || null;
 
   // Update tab DTE badges & active styling
+  setEl('tab-rr25-d1-dte', d1Smile && d1Smile.dte ? `(${d1Smile.dte}d)` : '(--d)');
   setEl('tab-rr25-d9-dte', d9Smile && d9Smile.dte ? `(${d9Smile.dte}d)` : '(--d)');
   setEl('tab-rr25-d90-dte', d90Smile && d90Smile.dte ? `(${d90Smile.dte}d)` : '(--d)');
   document.querySelectorAll('.pop-rr25-tab').forEach(btn => {
@@ -11452,19 +11663,21 @@ function renderRr25Popover(rrData, refCloses) {
     }
   });
 
+  const isD1 = (activeRr25Tab === 'd1');
   const isD9 = (activeRr25Tab === 'd9');
   const isD90 = (activeRr25Tab === 'd90');
-  const viewObj = isD9 ? d9Smile : (isD90 ? d90Smile : rrData);
-  const tenorTag = isD9 ? '9D' : (isD90 ? '3M' : '30D');
+  const viewObj = isD1 ? d1Smile : (isD9 ? d9Smile : (isD90 ? d90Smile : rrData));
+  const tenorTag = isD1 ? '1D' : (isD9 ? '9D' : (isD90 ? '3M' : '30D'));
 
   const popTitle = document.getElementById('pop-rr25-title');
   if (popTitle) {
-    const titleTxt = isD9 ? 'SPX 9D 25Δ Skew (SPXW)' : (isD90 ? 'SPX 3M (~90D) 25Δ Skew' : 'SPX Constant-30D 25Δ Skew');
+    const titleTxt = isD1 ? 'SPX 1DTE 25Δ Skew (SPXW)' : (isD9 ? 'SPX 9D 25Δ Skew (SPXW)' : (isD90 ? 'SPX 3M (~90D) 25Δ Skew' : 'SPX Constant-30D 25Δ Skew'));
     popTitle.innerHTML = `<span>⚖️</span><span>${titleTxt}</span>`;
   }
-  const subTxt = isD9
-    ? 'ATM-Normalized Short-End Smile • 9D Weekly Horizon'
-    : (isD90 ? 'ATM-Normalized Quarter-Out Smile • ~90D Horizon' : 'ATM-Normalized Smile • 2-Expiry Variance Interpolated');
+  const subTxt = isD1
+    ? 'ATM-Normalized Ultra-Short Smile • 1DTE Event / Gamma Window'
+    : (isD9 ? 'ATM-Normalized Short-End Smile • 9D Weekly Horizon'
+      : (isD90 ? 'ATM-Normalized Quarter-Out Smile • ~90D Horizon' : 'ATM-Normalized Smile • 2-Expiry Variance Interpolated'));
   setEl('pop-rr25-subtitle', subTxt);
   setEl('pop-rr25-skew-label', `Raw ${tenorTag} RR`);
 
@@ -11571,8 +11784,8 @@ function renderRr25Popover(rrData, refCloses) {
   setEl('pop-rr25-call-wing', callWing !== null ? `Call: ${callWing >= 0 ? '+' : ''}${fmtNum(callWing, 1)} pts (${callPct}%)` : 'Call: +--.- pts (--%)');
 
   // Tenor Weights / Maturity header & ATM IV
-  if (isD9 || isD90) {
-    const expLabel = (viewObj && viewObj.expiration) ? fmtMaturity(viewObj.expiration, viewObj.dte) : (isD9 ? '9D SPXW' : '3M (~90D) SPX');
+  if (isD1 || isD9 || isD90) {
+    const expLabel = (viewObj && viewObj.expiration) ? fmtMaturity(viewObj.expiration, viewObj.dte) : (isD1 ? '1D SPXW' : (isD9 ? '9D SPXW' : '3M (~90D) SPX'));
     setEl('pop-rr25-weights', `${tenorTag} Expiry: ${expLabel}`);
   } else if (tenors.near && tenors.far && rrData && rrData.weights) {
     const nDte = tenors.near.dte;
@@ -11643,7 +11856,9 @@ function renderRr25Popover(rrData, refCloses) {
         ${row10p}
       `);
     };
-    if (isD9) {
+    if (isD1) {
+      buildTenorRows('1D SPXW', d1Smile);
+    } else if (isD9) {
       buildTenorRows('9D SPXW', d9Smile);
     } else if (isD90) {
       buildTenorRows('3M SPX', d90Smile);
@@ -11680,7 +11895,7 @@ function renderRr25Popover(rrData, refCloses) {
     }
   }
 
-  if (isD9 || isD90) {
+  if (isD1 || isD9 || isD90) {
     setEl('pop-rr25-mat', `${tenorTag} Expiry (${viewObj && viewObj.dte ? viewObj.dte + 'D' : '--'})`);
   } else {
     setEl('pop-rr25-mat', rrData && rrData.is_constant_maturity ? 'Constant 30D Maturity' : `Single Expiry (${rrData && rrData.dte ? rrData.dte + 'D' : '--'})`);
@@ -11728,6 +11943,13 @@ function setupRiskReversalPopovers() {
       allPopovers.forEach(p => { if (p && p !== popover) p.classList.add('hidden'); });
       if (willOpen) {
         popover.classList.remove('hidden');
+        popover.style.transform = '';
+        const pRect = popover.getBoundingClientRect();
+        if (pRect.left < 8) {
+          popover.style.transform = `translateX(${Math.ceil(8 - pRect.left)}px)`;
+        } else if (pRect.right > window.innerWidth - 8) {
+          popover.style.transform = `translateX(${Math.floor((window.innerWidth - 8) - pRect.right)}px)`;
+        }
         if (popoverId === 'popover-vix-futures') {
           setTimeout(() => {
             renderVixFuturesCurveChart(lastVixFuturesData, lastSpotVixVal);
@@ -11762,7 +11984,7 @@ function setupRiskReversalPopovers() {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const targetTab = btn.getAttribute('data-rr25-tab');
-      if (targetTab && ['d9', 'd30', 'd90'].includes(targetTab)) {
+      if (targetTab && ['d1', 'd9', 'd30', 'd90'].includes(targetTab)) {
         activeRr25Tab = targetTab;
         renderRr25Popover(lastRr25Payload, lastRr25RefCloses);
       }
@@ -11777,6 +11999,17 @@ function setupRiskReversalPopovers() {
       if (pop25) pop25.classList.add('hidden');
       if (window.OvervixProbDist && typeof window.OvervixProbDist.inspectTenor === 'function') {
         window.OvervixProbDist.inspectTenor(activeRr25Tab);
+      }
+    });
+  }
+  const btnRr25OpenRibbon = document.getElementById('btn-rr25-open-ribbon');
+  if (btnRr25OpenRibbon) {
+    btnRr25OpenRibbon.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const pop25 = document.getElementById('popover-rr25');
+      if (pop25) pop25.classList.add('hidden');
+      if (window.OvervixEqRibbon && typeof window.OvervixEqRibbon.scrollAndFlash === 'function') {
+        window.OvervixEqRibbon.scrollAndFlash();
       }
     });
   }
@@ -11988,7 +12221,9 @@ function setupTermStructureModeControls() {
 
   const btnCurve = document.getElementById('btn-ts-mode-curve');
   const btnVvix = document.getElementById('btn-ts-mode-vvix');
+  const btnToggle1d = document.getElementById('btn-toggle-vix1d');
   const btnToggle9d = document.getElementById('btn-toggle-vix9d');
+  const stripVix1d = document.getElementById('strip-vix1d-pill');
   const stripVix9d = document.getElementById('strip-vix9d-pill');
   const stripFwdVol = document.getElementById('strip-fwd-vol-pill');
   const stripVvix = document.getElementById('strip-vvix-pill');
@@ -12004,6 +12239,18 @@ function setupTermStructureModeControls() {
     btnVvix.addEventListener('click', () => {
       if (currentAssetPair === 'NDX' || tsChartMode === 'vvix') return;
       tsChartMode = 'vvix';
+      applyTsModeUpdate();
+    });
+  }
+  if (btnToggle1d) {
+    btnToggle1d.addEventListener('click', () => {
+      if (currentAssetPair === 'NDX') return;
+      if (tsChartMode !== 'ts') {
+        tsChartMode = 'ts';
+        showVix1dOnChart = true;
+      } else {
+        showVix1dOnChart = !showVix1dOnChart;
+      }
       applyTsModeUpdate();
     });
   }
@@ -12040,6 +12287,18 @@ function setupTermStructureModeControls() {
         showFwdVolOnChart = true;
       } else {
         showFwdVolOnChart = !showFwdVolOnChart;
+      }
+      applyTsModeUpdate();
+    });
+  }
+  if (stripVix1d) {
+    stripVix1d.addEventListener('click', () => {
+      if (currentAssetPair === 'NDX') return;
+      if (tsChartMode !== 'ts') {
+        tsChartMode = 'ts';
+        showVix1dOnChart = true;
+      } else {
+        showVix1dOnChart = !showVix1dOnChart;
       }
       applyTsModeUpdate();
     });
@@ -12090,6 +12349,18 @@ function setupChartFullscreenButtons() {
       requestAnimationFrame(() => {
         runProbResize();
         setTimeout(runProbResize, 120);
+      });
+      return;
+    }
+    if (chartId === 'eq-ribbon-iv-chart,eq-ribbon-rr-chart' || chartId === 'eq-ribbon-iv-chart' || chartId === 'eq-ribbon-rr-chart') {
+      const runRibbonResize = () => {
+        if (window.OvervixEqRibbon && typeof window.OvervixEqRibbon.resize === 'function') {
+          window.OvervixEqRibbon.resize();
+        }
+      };
+      requestAnimationFrame(() => {
+        runRibbonResize();
+        setTimeout(runRibbonResize, 120);
       });
       return;
     }
@@ -13771,6 +14042,7 @@ window.addEventListener('DOMContentLoaded', () => {
   if (window.OvervixTradeBook) window.OvervixTradeBook.init();
   if (window.OvervixSpreadCalc) window.OvervixSpreadCalc.init();
   if (window.OvervixProbDist) window.OvervixProbDist.init();
+  if (window.OvervixEqRibbon) window.OvervixEqRibbon.init();
   setupTacticalSignalControls();
   setupChartFullscreenButtons();
   initHistoricalControls();
