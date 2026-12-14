@@ -23,7 +23,7 @@
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="/static/styles.css?v=10.51">
+  <link rel="stylesheet" href="/static/styles.css?v=10.54">
   
   <script>
     tailwind.config = {
@@ -1592,7 +1592,7 @@
       </div>
 
       <!-- INTERACTIVE CONTROLS CARD -->
-      <div class="bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3 grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-3.5" aria-label="Probability Model Parameters">
+      <div class="prob-controls-card bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3 grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-3.5" aria-label="Probability Model Parameters">
         <!-- Forward Price -->
         <div class="flex flex-col gap-1.5">
           <div class="flex justify-between items-baseline gap-2">
@@ -1652,7 +1652,7 @@
       </div>
 
       <!-- LIVE KPI READOUT GRID -->
-      <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5" aria-label="Quantitative Probability Metrics">
+      <div class="prob-kpi-grid grid gap-2.5" aria-label="Quantitative Probability Metrics">
         <!-- 1. ATM Expected Move -->
         <div class="bg-[#0b0f19]/85 border border-slate-800 rounded-xl p-2.5 flex flex-col justify-between gap-1">
           <div class="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
@@ -1661,6 +1661,16 @@
           </div>
           <div id="prob-kpi-atm-move" class="font-mono text-base font-bold text-white">&plusmn;5.73%</div>
           <div id="prob-kpi-atm-sub" class="font-mono text-[10px] text-slate-400 truncate">&plusmn;401 pts &middot; Straddle $320</div>
+        </div>
+
+        <!-- 2. Full-Smile Expected Move (16th-84th Percentile / 68% Range) -->
+        <div class="bg-[#0b0f19]/85 border border-slate-800 rounded-xl p-2.5 flex flex-col justify-between gap-1">
+          <div class="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 font-semibold gap-1">
+            <span class="truncate">Full-Smile Move</span>
+            <span class="text-sky-400 shrink-0">68% (16&ndash;84)</span>
+          </div>
+          <div id="prob-kpi-smile-move" class="font-mono text-sm xl:text-[15px] font-bold whitespace-nowrap"><span class="text-rose-300">-6.10%</span> <span class="text-slate-500 font-normal">/</span> <span class="text-emerald-300">+4.50%</span></div>
+          <div id="prob-kpi-smile-sub" class="font-mono text-[10px] text-slate-400 truncate">--</div>
         </div>
 
         <!-- 2. Model-Free IV vs Live VIX -->
@@ -1724,8 +1734,8 @@
       </div>
 
       <!-- SYNCHRONIZED DUAL CHARTS STACK -->
-      <div class="flex flex-col gap-3">
-        <div class="bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+      <div id="prob-charts-stack" class="flex flex-col gap-3">
+        <div class="prob-chart-card prob-chart-card-smile bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
             <span class="text-xs font-semibold text-slate-200">Implied Volatility Smile &sigma;(K)</span>
             <span id="prob-smile-meta" class="font-mono text-[10px] text-slate-400">SPX D30 SVI Calibration &middot; 25&Delta; Put / ATM / 25&Delta; Call</span>
@@ -1733,10 +1743,10 @@
           <div id="prob-smile-chart" class="w-full" style="height: 245px;"></div>
         </div>
 
-        <div class="bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+        <div class="prob-chart-card prob-chart-card-pdf bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
             <span class="text-xs font-semibold text-slate-200">Implied Probability Distribution (Breeden-Litzenberger PDF)</span>
-            <span id="prob-pdf-meta" class="font-mono text-[10px] text-slate-400">p(K) = &part;&sup2;C / &part;K&sup2; &middot; Shaded tails beyond &plusmn;2&sigma;<sub>ATM</sub> &middot; Hover for P(&lt;K) / P(&gt;K)</span>
+            <span id="prob-pdf-meta" class="font-mono text-[10px] text-slate-400">p(K) = &part;&sup2;C / &part;K&sup2; &middot; 68% band (16th&ndash;84th pct) &middot; Shaded tails beyond &plusmn;2&sigma;<sub>ATM</sub> &middot; Hover for P(&lt;K) / P(&gt;K)</span>
           </div>
           <div id="prob-pdf-chart" class="w-full" style="height: 375px;"></div>
         </div>
@@ -2480,8 +2490,8 @@
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + PROB DIST + DASHBOARD SCRIPT -->
   <script src="/static/trade_book.js?v=1.0"></script>
   <script src="/static/spread_calc.js?v=2.6"></script>
-  <script src="/static/prob_dist.js?v=1.2"></script>
-  <script src="/static/dashboard.js?v=11.13"></script>
+  <script src="/static/prob_dist.js?v=1.4"></script>
+  <script src="/static/dashboard.js?v=11.14"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

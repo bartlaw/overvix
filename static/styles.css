@@ -265,6 +265,19 @@ body {
 }
 
 /* Scoped Row 5 Implied Probability & Vol Smile Panel */
+#card-panel-prob-dist .prob-kpi-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (min-width: 768px) {
+  #card-panel-prob-dist .prob-kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1280px) {
+  #card-panel-prob-dist .prob-kpi-grid {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+}
 #card-panel-prob-dist input[type="range"] {
   -webkit-appearance: none;
   appearance: none;
@@ -300,13 +313,53 @@ body {
   cursor: pointer;
 }
 #card-panel-prob-dist.chart-card-fullscreen {
-  overflow-y: auto !important;
+  inset: 8px !important;
+  margin: 0 !important;
+  height: calc(100vh - 16px) !important;
+  max-height: calc(100vh - 16px) !important;
+  padding: 10px 14px !important;
+  gap: 6px !important;
+  overflow: hidden !important;
 }
-#card-panel-prob-dist.chart-card-fullscreen #prob-smile-chart {
-  height: 270px !important;
+#card-panel-prob-dist.chart-card-fullscreen .prob-controls-card {
+  padding: 8px 10px !important;
+  gap: 10px !important;
 }
+#card-panel-prob-dist.chart-card-fullscreen .prob-kpi-grid {
+  gap: 6px !important;
+}
+#card-panel-prob-dist.chart-card-fullscreen .prob-kpi-grid > div {
+  padding: 6px 10px !important;
+}
+#card-panel-prob-dist.chart-card-fullscreen #prob-charts-stack {
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px !important;
+}
+#card-panel-prob-dist.chart-card-fullscreen .prob-chart-card {
+  display: flex !important;
+  flex-direction: column !important;
+  min-height: 0 !important;
+  padding: 6px 10px !important;
+}
+#card-panel-prob-dist.chart-card-fullscreen .prob-chart-card-smile {
+  flex: 42 1 0% !important;
+}
+#card-panel-prob-dist.chart-card-fullscreen .prob-chart-card-pdf {
+  flex: 58 1 0% !important;
+}
+#card-panel-prob-dist.chart-card-fullscreen #prob-smile-chart,
 #card-panel-prob-dist.chart-card-fullscreen #prob-pdf-chart {
-  height: 430px !important;
+  flex: 1 1 0% !important;
+  min-height: 150px !important;
+  height: 100% !important;
+}
+@media (max-height: 740px) {
+  #card-panel-prob-dist.chart-card-fullscreen {
+    overflow-y: auto !important;
+  }
 }
 @keyframes prob-panel-pulse {
   0% { box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.55); border-color: rgba(34, 211, 238, 0.8); }

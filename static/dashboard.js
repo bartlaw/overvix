@@ -12081,6 +12081,18 @@ function setupChartFullscreenButtons() {
   let activeFs = null;
 
   const resizeChartSafe = (chartId, fsTransition = null, nextUiRev = null) => {
+    if (chartId === 'prob-smile-chart,prob-pdf-chart' || chartId === 'prob-smile-chart' || chartId === 'prob-pdf-chart') {
+      const runProbResize = () => {
+        if (window.OvervixProbDist && typeof window.OvervixProbDist.resize === 'function') {
+          window.OvervixProbDist.resize();
+        }
+      };
+      requestAnimationFrame(() => {
+        runProbResize();
+        setTimeout(runProbResize, 120);
+      });
+      return;
+    }
     if (chartId && chartId.includes(',')) {
       chartId.split(',').map((s) => s.trim()).filter(Boolean).forEach((subId) => {
         resizeChartSafe(subId, fsTransition, nextUiRev);

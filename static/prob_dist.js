@@ -77,6 +77,8 @@
       'prob-hint-curv',
       'prob-kpi-atm-move',
       'prob-kpi-atm-sub',
+      'prob-kpi-smile-move',
+      'prob-kpi-smile-sub',
       'prob-kpi-mf-iv',
       'prob-kpi-mf-spread',
       'prob-kpi-mf-bench',
@@ -509,6 +511,26 @@
       cdfSmile[i] = Math.min(1, Math.max(0, cumProb));
     }
 
+    function interpQuantile(cdfArr, valArr, q) {
+      if (cdfArr[0] >= q) return valArr[0];
+      for (let i = 1; i < cdfArr.length; i++) {
+        if (cdfArr[i] >= q) {
+          const denom = cdfArr[i] - cdfArr[i - 1];
+          const frac = denom > 1e-12 ? (q - cdfArr[i - 1]) / denom : 0;
+          return valArr[i - 1] + frac * (valArr[i] - valArr[i - 1]);
+        }
+      }
+      return valArr[valArr.length - 1];
+    }
+
+    const p16K = interpQuantile(cdfSmile, K, 0.16);
+    const p84K = interpQuantile(cdfSmile, K, 0.84);
+    const p16Pct = ((p16K - F) / F) * 100;
+    const p84Pct = ((p84K - F) / F) * 100;
+    const p16Pts = p16K - F;
+    const p84Pts = p84K - F;
+    const fullSmileSpanPct = p84Pct - p16Pct;
+
     const hasButterflyArb = minRawDensity < -1e-6;
 
     // Carr-Madan Model-Free Variance Integral
@@ -588,6 +610,13 @@
       pSmile,
       pFlat,
       cdfSmile,
+      p16K,
+      p84K,
+      p16Pct,
+      p84Pct,
+      p16Pts,
+      p84Pts,
+      fullSmileSpanPct,
       fit,
       hasButterflyArb,
       sigmaMF,
@@ -671,6 +700,21 @@
     }
     if (els['prob-kpi-atm-sub']) {
       els['prob-kpi-atm-sub'].textContent = `±${Math.round(atmPts).toLocaleString('en-US')} pts · Straddle $${Math.round(res.atmStraddle).toLocaleString('en-US')}`;
+    }
+
+    // 1b. Full-Smile Move (16th-84th Percentile / 68% Asymmetric Range)
+    if (els['prob-kpi-smile-move']) {
+      els['prob-kpi-smile-move'].innerHTML =
+        `<span class="text-rose-300">${formatSigned(res.p16Pct, 2, '%')}</span> ` +
+        `<span class="text-slate-500 font-normal">/</span> ` +
+        `<span class="text-emerald-300">${formatSigned(res.p84Pct, 2, '%')}</span>`;
+    }
+    if (els['prob-kpi-smile-sub']) {
+      els['prob-kpi-smile-sub'].textContent =
+        `${formatStrike(res.p16K)}–${formatStrike(res.p84K)} · ${formatSigned(res.p16Pts, 0)}/${formatSigned(res.p84Pts, 0)} pts`;
+      els['prob-kpi-smile-sub'].title =
+        `16th–84th Percentile (68% Full-Smile Range): ${formatSigned(res.p16Pct, 2, '%')} to ${formatSigned(res.p84Pct, 2, '%')} ` +
+        `(${formatStrike(res.p16K)}–${formatStrike(res.p84K)} · Span ${res.fullSmileSpanPct.toFixed(2)}% · Half ±${(res.fullSmileSpanPct * 0.5).toFixed(2)}%)`;
     }
 
     // 2. Model-Free IV vs Live VIX Benchmark
@@ -763,6 +807,8 @@
     const xM2 = isPct ? -res.twoSigPct : res.F * (1 - 2 * res.atmMove);
     const xP2 = isPct ? res.twoSigPct : res.F * (1 + 2 * res.atmMove);
     const xMode = isPct ? res.pctMove[res.modeSmileIdx] : res.K[res.modeSmileIdx];
+    const xP16 = isPct ? res.p16Pct : res.p16K;
+    const xP84 = isPct ? res.p84Pct : res.p84K;
 
     const xMinView = isPct ? -3.6 * res.oneSigPct : Math.max(res.K[0], res.F * (1 - 3.6 * res.atmMove));
     const xMaxView = isPct ? 3.6 * res.oneSigPct : res.F * (1 + 3.6 * res.atmMove);
@@ -940,7 +986,17 @@
       }
     }
 
+    const getChartH = (el, defH) => {
+      if (els['card-panel-prob-dist'] && els['card-panel-prob-dist'].classList.contains('chart-card-fullscreen') && el) {
+        const h = Math.floor(el.getBoundingClientRect().height);
+        if (h > 120) return h;
+      }
+      return defH;
+    };
+
     const smileLayout = {
+      autosize: true,
+      height: getChartH(els['prob-smile-chart'], 245),
       paper_bgcolor: 'rgba(0,0,0,0)',
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
@@ -1051,6 +1107,35 @@
 
     const pdfShapes = [
       {
+        type: 'rect',
+        x0: xP16,
+        x1: xP84,
+        y0: 0,
+        y1: 1,
+        yref: 'paper',
+        fillcolor: 'rgba(56, 189, 248, 0.065)',
+        line: { width: 0 },
+        layer: 'below',
+      },
+      {
+        type: 'line',
+        x0: xP16,
+        x1: xP16,
+        y0: 0,
+        y1: 1,
+        yref: 'paper',
+        line: { color: 'rgba(251, 113, 133, 0.65)', width: 1.35, dash: 'dashdot' },
+      },
+      {
+        type: 'line',
+        x0: xP84,
+        x1: xP84,
+        y0: 0,
+        y1: 1,
+        yref: 'paper',
+        line: { color: 'rgba(52, 211, 153, 0.65)', width: 1.35, dash: 'dashdot' },
+      },
+      {
         type: 'line',
         x0: xFwd,
         x1: xFwd,
@@ -1095,9 +1180,39 @@
         borderwidth: 1,
         borderpad: 2,
       },
+      {
+        x: xP16,
+        y: 0.78,
+        yref: 'paper',
+        text: isPct ? `16th (${formatSigned(res.p16Pct, 2, '%')})` : `16th (${formatStrike(res.p16K)})`,
+        showarrow: false,
+        xanchor: 'right',
+        xshift: -5,
+        font: { family: 'monospace', size: 10, color: '#fda4af' },
+        bgcolor: 'rgba(19, 26, 42, 0.85)',
+        bordercolor: 'rgba(251, 113, 133, 0.45)',
+        borderwidth: 1,
+        borderpad: 2,
+      },
+      {
+        x: xP84,
+        y: 0.78,
+        yref: 'paper',
+        text: isPct ? `84th (${formatSigned(res.p84Pct, 2, '%')})` : `84th (${formatStrike(res.p84K)})`,
+        showarrow: false,
+        xanchor: 'left',
+        xshift: 5,
+        font: { family: 'monospace', size: 10, color: '#6ee7b7' },
+        bgcolor: 'rgba(19, 26, 42, 0.85)',
+        bordercolor: 'rgba(52, 211, 153, 0.45)',
+        borderwidth: 1,
+        borderpad: 2,
+      },
     ];
 
     const pdfLayout = {
+      autosize: true,
+      height: getChartH(els['prob-pdf-chart'], 375),
       paper_bgcolor: 'rgba(0,0,0,0)',
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
@@ -1813,11 +1928,21 @@
 
   function resize() {
     if (typeof Plotly === 'undefined') return;
-    ['prob-smile-chart', 'prob-pdf-chart'].forEach((id) => {
+    const isFs = Boolean(els['card-panel-prob-dist'] && els['card-panel-prob-dist'].classList.contains('chart-card-fullscreen'));
+    [
+      ['prob-smile-chart', 245],
+      ['prob-pdf-chart', 375],
+    ].forEach(([id, defH]) => {
       const el = document.getElementById(id);
-      if (el && el.data) {
-        try { Plotly.Plots.resize(el); } catch (e) {}
-      }
+      if (!el || !el.data) return;
+      try {
+        void el.offsetWidth;
+        const rectH = Math.floor(el.getBoundingClientRect().height);
+        const targetH = (isFs && rectH > 120) ? rectH : defH;
+        Promise.resolve(Plotly.relayout(el, { autosize: true, width: null, height: targetH }))
+          .then(() => { try { Plotly.Plots.resize(el); } catch (e) {} })
+          .catch(() => { try { Plotly.Plots.resize(el); } catch (e) {} });
+      } catch (e) {}
     });
   }
 
