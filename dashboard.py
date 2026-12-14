@@ -116,6 +116,7 @@ from vol_playbook_engine import (
     compute_forward_vol_metrics,
     load_equal_delta_ring,
     update_equal_delta_rotation,
+    get_equal_delta_rotation_history,
     evaluate_vol_playbook,
 )
 from tactical_signal_engine import (
@@ -8735,6 +8736,15 @@ async def get_tactical_signal():
             state.tactical_backtest_cache = res["backtest"]
 
         return _sanitize_json_floats({"status": "ok", **res})
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.get("/api/eq-delta-rotation-history")
+async def get_eq_delta_rotation_history():
+    """Return the 1-minute intraday Equal-Delta Term Rotation sample ring for charting."""
+    try:
+        return get_equal_delta_rotation_history(state.eq_delta_rotation_ring)
     except Exception as ex:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
 

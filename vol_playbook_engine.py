@@ -212,6 +212,12 @@ def update_equal_delta_rotation(
         "atm_nf": _diff_opt(near_atm, far_atm),
         "call_nf": _diff_opt(near_call, far_call),
     }
+    raw_ivs = {
+        "d1_put": d1_put, "d1_atm": d1_atm, "d1_call": d1_call,
+        "d9_put": d9_put, "d9_atm": d9_atm, "d9_call": d9_call,
+        "d30_put": d30_put, "d30_atm": d30_atm, "d30_call": d30_call,
+        "d90_put": d90_put, "d90_atm": d90_atm, "d90_call": d90_call,
+    }
 
     has_live_vals = any(v is not None for v in curr_vals.values())
     has_any_slope = has_live_vals or has_d1 or has_d9 or has_d30 or has_d90 or has_nf
@@ -229,7 +235,11 @@ def update_equal_delta_rotation(
     if has_live_vals:
         last_ts = float(samples[-1]["ts"]) if samples else -1e12
         if not samples or (ts_epoch - last_ts) >= 55.0:
-            samples.append({"ts": float(ts_epoch), **curr_vals})
+            sample_row: Dict[str, Any] = {"ts": float(ts_epoch), **curr_vals}
+            for rk, rv in raw_ivs.items():
+                if rv is not None:
+                    sample_row[rk] = round(rv, 3)
+            samples.append(sample_row)
             if len(samples) > 480:
                 del samples[:-480]
             mutated = True
@@ -337,8 +347,60 @@ def update_equal_delta_rotation(
     d30_rr = _sf(rr30.get("raw_rr"))
     d90_rr = _sf(d90.get("raw_rr"))
 
+    def _build_snapshot(sample_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not sample_obj or sample_obj.get("ts") is None:
+            return None
+        s_ts = float(sample_obj["ts"])
+        tenors_out: Dict[str, Dict[str, float]] = {}
+        for t_key in ("d1", "d9", "d30", "d90"):
+            p_v = _sf(sample_obj.get(f"{t_key}_put"))
+            a_v = _sf(sample_obj.get(f"{t_key}_atm"))
+            c_v = _sf(sample_obj.get(f"{t_key}_call"))
+            if p_v is not None and p_v > 0 and a_v is not None and a_v > 0 and c_v is not None and c_v > 0:
+                tenors_out[t_key] = {
+                    "put_iv": round(p_v, 3),
+                    "atm_iv": round(a_v, 3),
+                    "call_iv": round(c_v, 3),
+                    "raw_rr": round(p_v - c_v, 2),
+                    "butterfly": round(0.5 * (p_v + c_v) - a_v, 2),
+                }
+        slopes_out: Dict[str, float] = {}
+        for sk in (
+            "put_1_9", "atm_1_9", "call_1_9",
+            "put_9_30", "atm_9_30", "call_9_30",
+            "put_30_90", "atm_30_90", "call_30_90",
+        ):
+            sv = _sf(sample_obj.get(sk))
+            if sv is not None:
+                slopes_out[sk] = round(sv, 2)
+        return {
+            "ts": round(s_ts, 2),
+            "age_min": round(max(0.0, (anchor_ts - s_ts) / 60.0), 1),
+            "exact_iv": len(tenors_out) >= 2,
+            "tenors": tenors_out,
+            "slopes": slopes_out,
+        }
+
+    def _pick_lookback_sample(lookback_sec: float) -> Optional[Dict[str, Any]]:
+        if not samples:
+            return None
+        cutoff = anchor_ts - lookback_sec
+        for item in samples:
+            if float(item["ts"]) >= cutoff:
+                return item
+        return samples[0]
+
+    snapshots = {
+        "open": _build_snapshot(samples[0] if samples else None),
+        "1h": _build_snapshot(_pick_lookback_sample(3600.0)),
+        "2h": _build_snapshot(_pick_lookback_sample(7200.0)),
+        "4h": _build_snapshot(_pick_lookback_sample(14400.0)),
+    }
+
     return {
         "available": has_any_slope,
+        "history_api": True,
+        "anchor_ts": round(anchor_ts, 2),
         "surface_mode": surface_mode,
         "has_d1": has_d1,
         "session_date": sess_key,
@@ -364,9 +426,29 @@ def update_equal_delta_rotation(
         },
         "metrics": metrics,
         "legs": legs,
+        "snapshots": snapshots,
         "max_abs_delta": round(max_abs_delta, 2),
         "max_range": round(max_range, 2),
         "dominant_metric": dominant_metric,
+    }
+
+
+def get_equal_delta_rotation_history(
+    ring: Optional[Dict[str, Any]],
+    max_points: int = 480,
+) -> Dict[str, Any]:
+    """Return a thread-safe slice of the 1-minute Equal-Delta Term Rotation ring for UI charting."""
+    with _eq_ring_lock:
+        src = ring if isinstance(ring, dict) else {}
+        sess_date = str(src.get("session_date") or "")[:10]
+        raw_samples = list(src.get("samples") or [])
+    limit = max(1, min(480, int(max_points or 480)))
+    slice_samples = [dict(item) for item in raw_samples[-limit:] if isinstance(item, dict)]
+    return {
+        "status": "ok",
+        "session_date": sess_date,
+        "sample_count": len(slice_samples),
+        "samples": slice_samples,
     }
 
 

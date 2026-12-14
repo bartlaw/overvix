@@ -6513,8 +6513,10 @@ function updateFairVixUI(data) {
   const fHar = fv ? ((typeof fv.fair_har === 'number') ? fv.fair_har : fv.fair_m2_rv_vrp) : null;
 
   const kpiLineEl = document.getElementById('kpi-vix-fair-line');
+  const kpiVrpEl = document.getElementById('kpi-vix-vrp-line');
   if (!fv || typeof fairVal !== 'number' || typeof fv.live_vol !== 'number') {
     if (kpiLineEl) kpiLineEl.textContent = 'Fair: --.-- (--.-)';
+    if (kpiVrpEl) kpiVrpEl.textContent = 'Live VRP: --.-';
     return;
   }
 
@@ -6534,6 +6536,18 @@ function updateFairVixUI(data) {
   if (kpiLineEl) {
     kpiLineEl.textContent = `Fair: ${fairVal.toFixed(2)} (${gSign}${gapPts.toFixed(1)})`;
     kpiLineEl.className = `text-[10px] font-mono mt-0.5 truncate ${gColorCls}`;
+  }
+  if (kpiVrpEl) {
+    if (typeof fv.vrp_live === 'number') {
+      const vSign = fv.vrp_live >= 0 ? '+' : '';
+      const vColorCls = fv.vrp_live < 0 ? 'text-rose-400' : (fv.vrp_live >= 4.0 ? 'text-amber-300' : 'text-emerald-400');
+      kpiVrpEl.textContent = `Live VRP: ${vSign}${fv.vrp_live.toFixed(1)}`;
+      kpiVrpEl.className = `text-[10px] font-mono mt-0.5 truncate ${vColorCls}`;
+      kpiVrpEl.title = `Live VRP = ${volLbl} (${fv.live_vol.toFixed(2)}) − 21D RV (${typeof fv.rv_21d === 'number' ? fv.rv_21d.toFixed(2) : '--'})`;
+    } else {
+      kpiVrpEl.textContent = 'Live VRP: --.-';
+      kpiVrpEl.className = 'text-[10px] font-mono text-slate-400 mt-0.5 truncate';
+    }
   }
 
   // Popover DOM Updates
@@ -8787,6 +8801,15 @@ function setupVolPlaybookControls() {
   });
   pop.addEventListener('click', (e) => {
     e.stopPropagation();
+    const rotBtn = e.target.closest('.vp-inspect-rot-btn');
+    if (rotBtn) {
+      pop.classList.add('hidden');
+      const domMetric = lastVolPlaybookPayload?.rotation?.dominant_metric || null;
+      if (window.OvervixEqRibbon && typeof window.OvervixEqRibbon.inspectRotation === 'function') {
+        window.OvervixEqRibbon.inspectRotation(domMetric);
+      }
+      return;
+    }
     const chip = e.target.closest('.vp-calc-chip');
     if (chip) {
       const setupId = chip.getAttribute('data-vp-calc-setup');
@@ -8846,13 +8869,17 @@ function updateVolPlaybookUI(data) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const renderPlaybookStructureChips = (setup) => {
     const canCheck = window.OvervixSpreadCalc && typeof window.OvervixSpreadCalc.canOpenPlaybookTrade === 'function';
-    return (setup.structures || []).map((st, idx) => {
+    const chips = (setup.structures || []).map((st, idx) => {
       const linkable = canCheck && window.OvervixSpreadCalc.canOpenPlaybookTrade(setup.id, st);
       if (linkable) {
         return `<button type="button" data-vp-calc-setup="${escVpHtml(setup.id)}" data-vp-struct-idx="${idx}" class="vp-calc-chip inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-950/70 hover:bg-cyan-900/90 border border-cyan-700/80 hover:border-cyan-400 text-[9px] font-mono text-cyan-200 hover:text-white transition cursor-pointer" title="Open in SPX Options Calculator"><span>${escVpHtml(st)}</span><span class="text-cyan-400">&#8599;</span></button>`;
       }
       return `<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-900/70 border border-slate-700/70 text-[9px] font-mono text-slate-400" title="Non-SPX / roll management item">${escVpHtml(st)}</span>`;
-    }).join('');
+    });
+    if (setup.id === 'EQUAL_DELTA_ROTATION' && !vp.is_historical) {
+      chips.push(`<button type="button" class="vp-inspect-rot-btn inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-teal-950/80 hover:bg-teal-900/90 border border-teal-600/80 hover:border-teal-400 text-[9px] font-mono text-teal-200 hover:text-white transition cursor-pointer" title="Jump to Row 6 Equal-Delta Ribbon with 2h Ghost Overlay &amp; Intraday Rotation"><span>Visualize Rotation (2h Ghost)</span><span class="text-teal-400">&#8599;</span></button>`);
+    }
+    return chips.join('');
   };
 
   const eqTitleEl = document.getElementById('pop-rr25-eq-title');
@@ -9560,8 +9587,8 @@ function updateUI(data) {
     document.getElementById('tag-kpi-vol').textContent = "Spot";
     document.getElementById('kpi-vix-price').textContent = fmtNum(ndxMkt.vxn ? ndxMkt.vxn.current : 0);
     const vxnPt = ndxMkt.vxn ? ndxMkt.vxn.pt_change : 0;
-    vixPtEl.textContent = `${fmtPts(vxnPt)} pts`;
-    vixPtEl.className = `text-xs font-mono font-medium mt-0.5 ${vxnPt >= 0 ? 'text-red-400' : 'text-emerald-400'}`;
+    vixPtEl.textContent = `(${fmtPts(vxnPt)}pt)`;
+    vixPtEl.className = `text-[11px] font-mono font-medium whitespace-nowrap ${vxnPt >= 0 ? 'text-red-400' : 'text-emerald-400'}`;
     const vixSubElNdx = document.getElementById('kpi-vix-sub');
     if (vixSubElNdx) vixSubElNdx.classList.add('hidden');
 
@@ -9655,8 +9682,8 @@ function updateUI(data) {
       document.getElementById('kpi-vix-price').textContent = fmtNum(gth.vix);
       if (data.session_status === 'GTH_ACTIVE') {
         if (tagVolEl) tagVolEl.textContent = "GTH Live";
-        vixPtEl.textContent = `${fmtPts(gth.vix_pt_change)} pts`;
-        vixPtEl.className = `text-xs font-mono font-medium mt-0.5 ${gth.vix_pt_change >= 0 ? 'text-red-400' : 'text-emerald-400'}`;
+        vixPtEl.textContent = `(${fmtPts(gth.vix_pt_change)}pt)`;
+        vixPtEl.className = `text-[11px] font-mono font-medium whitespace-nowrap ${gth.vix_pt_change >= 0 ? 'text-red-400' : 'text-emerald-400'}`;
         if (vixSubEl) {
           vixSubEl.textContent = "CBOE Extended Hours";
           vixSubEl.className = "text-[10px] font-mono text-indigo-300/80 mt-0.5 truncate";
@@ -9664,8 +9691,8 @@ function updateUI(data) {
         }
       } else {
         if (tagVolEl) tagVolEl.textContent = "Closed";
-        vixPtEl.textContent = "0.00 pts (Close)";
-        vixPtEl.className = "text-xs font-mono font-medium mt-0.5 text-slate-400";
+        vixPtEl.textContent = "(Close)";
+        vixPtEl.className = "text-[11px] font-mono font-medium whitespace-nowrap text-slate-400";
         if (vixSubEl) {
           vixSubEl.textContent = `CLOSED (Opens ${gth.vix_opens_at || '03:15 ET'})`;
           vixSubEl.className = "text-[10px] font-mono text-amber-300/90 mt-0.5 truncate";
@@ -9686,8 +9713,8 @@ function updateUI(data) {
       document.getElementById('lbl-kpi-vol').textContent = "VIX (30D)";
       if (tagVolEl) tagVolEl.textContent = "Spot";
       document.getElementById('kpi-vix-price').textContent = fmtNum(mkt.vix.current);
-      vixPtEl.textContent = `${fmtPts(mkt.vix.pt_change)} pts`;
-      vixPtEl.className = `text-xs font-mono font-medium mt-0.5 ${mkt.vix.pt_change >= 0 ? 'text-red-400' : 'text-emerald-400'}`;
+      vixPtEl.textContent = `(${fmtPts(mkt.vix.pt_change)}pt)`;
+      vixPtEl.className = `text-[11px] font-mono font-medium whitespace-nowrap ${mkt.vix.pt_change >= 0 ? 'text-red-400' : 'text-emerald-400'}`;
       if (vixSubEl) vixSubEl.classList.add('hidden');
 
       document.getElementById('lbl-kpi-sec-vol').textContent = "VIX3M (90D)";

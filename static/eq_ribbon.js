@@ -8,6 +8,7 @@
   'use strict';
 
   const LIVE_THROTTLE_MS = 900;
+  const ROT_HISTORY_FETCH_MS = 30000;
 
   const TENOR_DEFS = [
     { key: 'd1', label: '1D', sub: 'O/N', defaultDte: 1 },
@@ -16,11 +17,20 @@
     { key: 'd90', label: '90D', sub: 'Qtr', defaultDte: 90 },
   ];
 
+  const ROT_SEGMENTS = [
+    { key: '1_9', label: '1D–9D' },
+    { key: '9_30', label: '9D–30D' },
+    { key: '30_90', label: '30D–90D' },
+  ];
+
   const state = {
     initialized: false,
     xScaleMode: 'cat', // 'cat' | 'sqrt'
     rrMetric: 'raw', // 'raw' | 'norm'
     show10dWings: false,
+    ghostMode: '2h', // 'off' | '1h' | '2h' | 'open'
+    showRotationPanel: true,
+    rotSegment: null, // null -> auto-follow Playbook leader ('1_9' | '9_30' | '30_90')
     assetPair: 'SPX',
     isHistorical: false,
     isGthEnabled: false,
@@ -32,6 +42,12 @@
     lastRenderedRows: [],
     lastRenderedX: [],
     lastInspectClickTs: 0,
+    rotHistorySamples: [],
+    rotHistorySessionDate: '',
+    rotHistoryLastFetchTs: 0,
+    rotHistoryInFlight: false,
+    clientFallbackSamples: [],
+    clientFallbackSessionDate: '',
   };
 
   const els = {};
@@ -54,6 +70,19 @@
       'btn-ribbon-rr-raw',
       'btn-ribbon-rr-norm',
       'btn-ribbon-toggle-10d',
+      'btn-ribbon-ghost-off',
+      'btn-ribbon-ghost-1h',
+      'btn-ribbon-ghost-2h',
+      'btn-ribbon-ghost-open',
+      'btn-ribbon-toggle-rot',
+      'eq-ribbon-rot-panel',
+      'btn-rot-seg-1_9',
+      'btn-rot-seg-9_30',
+      'btn-rot-seg-30_90',
+      'eq-ribbon-rot-meta',
+      'eq-ribbon-rot-chart',
+      'eq-ribbon-matrix-leader',
+      'eq-ribbon-rot-matrix',
     ];
     ids.forEach((id) => {
       els[id] = document.getElementById(id);
@@ -183,14 +212,153 @@
     };
   }
 
-  function computeSurfaceSig(surface) {
+  function getRotationData(payload, isGth) {
+    if (!payload) return null;
+    if (isGth && payload.gth && payload.gth.vol_playbook && payload.gth.vol_playbook.rotation) {
+      return payload.gth.vol_playbook.rotation;
+    }
+    return (payload.vol_playbook && payload.vol_playbook.rotation) ? payload.vol_playbook.rotation : null;
+  }
+
+  function parseSegmentFromMetric(metricKey) {
+    if (!metricKey || typeof metricKey !== 'string') return null;
+    if (metricKey.endsWith('_1_9')) return '1_9';
+    if (metricKey.endsWith('_9_30')) return '9_30';
+    if (metricKey.endsWith('_30_90')) return '30_90';
+    return null;
+  }
+
+  function getActiveRotSegment(rot) {
+    if (state.rotSegment) return state.rotSegment;
+    const domSeg = parseSegmentFromMetric(rot && rot.dominant_metric);
+    if (domSeg) return domSeg;
+    if (rot && rot.has_d1) return '1_9';
+    return '9_30';
+  }
+
+  function formatEtDateTime(epochSec) {
+    const d = new Date(Number(epochSec) * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    try {
+      const fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/New_York',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+      const parts = {};
+      fmt.formatToParts(d).forEach((p) => { parts[p.type] = p.value; });
+      const hr = parts.hour === '24' ? '00' : parts.hour;
+      return `${parts.year}-${parts.month}-${parts.day} ${hr}:${parts.minute}:${parts.second}`;
+    } catch (e) {
+      return d.toISOString().slice(0, 19).replace('T', ' ');
+    }
+  }
+
+  function resolveGhostOverlay(surface, rot, mode) {
+    if (!mode || mode === 'off' || !rot || !rot.available || !surface || surface.rows.length < 2) {
+      return null;
+    }
+
+    const snaps = rot.snapshots || null;
+    const snap = snaps ? snaps[mode] : null;
+    if (snap && snap.exact_iv && snap.tenors) {
+      const byKey = {};
+      surface.rows.forEach((r) => {
+        const t = snap.tenors[r.key];
+        if (!t || !isFinitePos(t.put_iv) || !isFinitePos(t.atm_iv) || !isFinitePos(t.call_iv)) return;
+        const putIv = Number(t.put_iv);
+        const atmIv = Number(t.atm_iv);
+        const callIv = Number(t.call_iv);
+        const rawRr = isFiniteNum(t.raw_rr) ? Number(t.raw_rr) : (putIv - callIv);
+        const normRr = atmIv > 0 ? rawRr / atmIv : null;
+        const butterfly = isFiniteNum(t.butterfly) ? Number(t.butterfly) : (0.5 * (putIv + callIv) - atmIv);
+        const normBf = atmIv > 0 ? butterfly / atmIv : null;
+        byKey[r.key] = { key: r.key, putIv, atmIv, callIv, rawRr, normRr, butterfly, normBf };
+      });
+      if (Object.keys(byKey).length >= 2) {
+        const ageMin = isFiniteNum(snap.age_min) ? Number(snap.age_min) : null;
+        let label = mode === 'open' ? 'Open' : `${mode} Ago`;
+        if (mode !== 'open' && ageMin !== null) {
+          const minThresh = mode === '2h' ? 105 : 45;
+          if (ageMin < minThresh) {
+            label = `~${Math.max(1, Math.round(ageMin))}m Ago`;
+          }
+        }
+        return { mode, exactIv: true, label, ageMin, byKey };
+      }
+    }
+
+    // 30D-Anchored Slope Reconstruction fallback for legacy slope-only samples / pre-restart server
+    const r30 = surface.rows.find((r) => r.key === 'd30');
+    if (!r30) return null;
+
+    const metrics = rot.metrics || {};
+    const slopeFor = (key) => {
+      if (snap && snap.slopes && isFiniteNum(snap.slopes[key])) {
+        return Number(snap.slopes[key]);
+      }
+      const m = metrics[key];
+      if (!m) return null;
+      if (mode === 'open') {
+        return isFiniteNum(m.open) ? Number(m.open) : null;
+      }
+      if (mode === '2h') {
+        return (isFiniteNum(m.current) && isFiniteNum(m.delta_2h)) ? (Number(m.current) - Number(m.delta_2h)) : null;
+      }
+      return null;
+    };
+
+    if (mode === '1h' && (!snap || !snap.slopes)) {
+      return { mode, exactIv: false, label: '1h', unavailableReason: 'Restart server for 1h snapshot', byKey: null };
+    }
+
+    const legIvAt = (legField, cur30, s19, s930, s3090) => {
+      const d30 = cur30;
+      const d9 = isFiniteNum(s930) ? (d30 + s930) : null;
+      const d1 = (d9 !== null && isFiniteNum(s19)) ? (d9 + s19) : null;
+      const d90 = isFiniteNum(s3090) ? (d30 - s3090) : null;
+      return { d1, d9, d30, d90 };
+    };
+
+    const putMap = legIvAt('putIv', r30.putIv, slopeFor('put_1_9'), slopeFor('put_9_30'), slopeFor('put_30_90'));
+    const atmMap = legIvAt('atmIv', r30.atmIv, slopeFor('atm_1_9'), slopeFor('atm_9_30'), slopeFor('atm_30_90'));
+    const callMap = legIvAt('callIv', r30.callIv, slopeFor('call_1_9'), slopeFor('call_9_30'), slopeFor('call_30_90'));
+
+    const byKey = {};
+    surface.rows.forEach((r) => {
+      const p = putMap[r.key];
+      const a = atmMap[r.key];
+      const c = callMap[r.key];
+      if (!isFinitePos(p) || !isFinitePos(a) || !isFinitePos(c)) return;
+      const rawRr = p - c;
+      const normRr = a > 0 ? rawRr / a : null;
+      const butterfly = 0.5 * (p + c) - a;
+      const normBf = a > 0 ? butterfly / a : null;
+      byKey[r.key] = { key: r.key, putIv: p, atmIv: a, callIv: c, rawRr, normRr, butterfly, normBf };
+    });
+
+    if (Object.keys(byKey).length < 2) return null;
+    const label = mode === 'open' ? 'Open Tilt (30D-anch)' : `${mode} Tilt (30D-anch)`;
+    return { mode, exactIv: false, label, ageMin: snap && isFiniteNum(snap.age_min) ? Number(snap.age_min) : null, byKey };
+  }
+
+  function computeSurfaceSig(surface, rot) {
     const rowSig = surface.rows
       .map((r) => `${r.key}:${r.dte}:${r.putIv.toFixed(2)}:${r.atmIv.toFixed(2)}:${r.callIv.toFixed(2)}:${r.rawRr.toFixed(2)}:${r.butterfly.toFixed(2)}:${r.put10Iv || 0}:${r.call10Iv || 0}`)
       .join('|');
-    return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${surface.isGth ? 1 : 0}|${rowSig}`;
+    const seg = getActiveRotSegment(rot);
+    const rotSig = rot
+      ? `${rot.available ? 1 : 0}:${rot.sample_count || 0}:${rot.max_abs_delta || 0}:${rot.dominant_metric || ''}:${rot.history_api ? 1 : 0}`
+      : '0';
+    return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${state.ghostMode}|${state.showRotationPanel ? 1 : 0}|${seg}|${surface.isGth ? 1 : 0}|${rowSig}|${rotSig}|h${state.rotHistorySamples.length}|c${state.clientFallbackSamples.length}`;
   }
 
-  function syncToggleButtons(surface) {
+  function syncToggleButtons(surface, rot) {
     const isCat = state.xScaleMode === 'cat';
     if (els['btn-ribbon-scale-cat']) {
       els['btn-ribbon-scale-cat'].className = `px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer whitespace-nowrap ${
@@ -214,6 +382,43 @@
         !isRaw ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50' : 'text-slate-400 hover:text-white border border-transparent'
       }`;
     }
+
+    ['off', '1h', '2h', 'open'].forEach((m) => {
+      const btn = els[`btn-ribbon-ghost-${m}`];
+      if (!btn) return;
+      const active = state.ghostMode === m;
+      const activeCls = m === 'off'
+        ? 'bg-slate-700/80 text-white border border-slate-600'
+        : 'bg-teal-500/20 text-teal-300 border border-teal-500/45';
+      btn.className = `px-1.5 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer whitespace-nowrap ${
+        active ? activeCls : 'text-slate-400 hover:text-white border border-transparent'
+      }`;
+    });
+
+    if (els['btn-ribbon-toggle-rot']) {
+      els['btn-ribbon-toggle-rot'].className = `px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold transition cursor-pointer whitespace-nowrap border ${
+        state.showRotationPanel
+          ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700/70 hover:bg-emerald-900/70'
+          : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-emerald-300'
+      }`;
+      els['btn-ribbon-toggle-rot'].innerHTML = state.showRotationPanel ? 'Rotation &#9662;' : 'Rotation &#9656;';
+    }
+    if (els['eq-ribbon-rot-panel']) {
+      els['eq-ribbon-rot-panel'].classList.toggle('hidden', !state.showRotationPanel);
+    }
+
+    const activeSeg = getActiveRotSegment(rot);
+    const domSeg = parseSegmentFromMetric(rot && rot.dominant_metric);
+    ROT_SEGMENTS.forEach((segDef) => {
+      const btn = els[`btn-rot-seg-${segDef.key}`];
+      if (!btn) return;
+      const isAct = activeSeg === segDef.key;
+      const isLead = domSeg === segDef.key;
+      btn.className = `px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold transition cursor-pointer whitespace-nowrap border ${
+        isAct ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'text-slate-400 hover:text-white border-transparent'
+      }`;
+      btn.innerHTML = isLead ? `${segDef.label} <span class="text-emerald-400">&bull;</span>` : segDef.label;
+    });
 
     const hasAny10d = Boolean(surface && surface.rows.some((r) => r.put10Iv !== null || r.call10Iv !== null));
     if (els['btn-ribbon-toggle-10d']) {
@@ -413,7 +618,7 @@
     });
   }
 
-  function renderCharts(surface) {
+  function renderCharts(surface, rot) {
     const ivEl = els['eq-ribbon-iv-chart'];
     const rrEl = els['eq-ribbon-rr-chart'];
     const bfEl = els['eq-ribbon-bf-chart'];
@@ -437,6 +642,8 @@
 
     const isCat = state.xScaleMode === 'cat';
     const isRawRr = state.rrMetric === 'raw';
+    const ghost = resolveGhostOverlay(surface, rot, state.ghostMode);
+    const hasGhost = Boolean(ghost && ghost.byKey);
 
     const xVals = rows.map((r, i) => (isCat ? i : Math.sqrt(Math.max(1, r.dte))));
     state.lastRenderedRows = rows;
@@ -454,6 +661,24 @@
     const rrArr = rows.map((r) => (isRawRr ? r.rawRr : (r.normRr !== null ? r.normRr : 0)));
     const bfArr = rows.map((r) => (isRawRr ? r.butterfly : (r.normBf !== null ? r.normBf : 0)));
 
+    const ghostPutArr = hasGhost ? rows.map((r) => (ghost.byKey[r.key] ? ghost.byKey[r.key].putIv : null)) : [];
+    const ghostAtmArr = hasGhost ? rows.map((r) => (ghost.byKey[r.key] ? ghost.byKey[r.key].atmIv : null)) : [];
+    const ghostCallArr = hasGhost ? rows.map((r) => (ghost.byKey[r.key] ? ghost.byKey[r.key].callIv : null)) : [];
+    const ghostRrArr = hasGhost
+      ? rows.map((r) => {
+          const g = ghost.byKey[r.key];
+          if (!g) return null;
+          return isRawRr ? g.rawRr : g.normRr;
+        })
+      : [];
+    const ghostBfArr = hasGhost
+      ? rows.map((r) => {
+          const g = ghost.byKey[r.key];
+          if (!g) return null;
+          return isRawRr ? g.butterfly : g.normBf;
+        })
+      : [];
+
     // Position ATM labels inside Put..Call gap without colliding with Put (above) or Call (below)
     const atmPositions = rows.map((r, i) => {
       const gapBelow = r.atmIv - r.callIv;
@@ -463,25 +688,45 @@
       return i === rows.length - 1 ? 'middle left' : 'middle right';
     });
 
-    const customData = rows.map((r) => [
-      r.key,
-      r.isConstant ? '30D Const' : fmtMaturity(r.expiration, r.dte),
-      `${r.putIv.toFixed(2)}%`,
-      `${r.atmIv.toFixed(2)}%`,
-      `${r.callIv.toFixed(2)}%`,
-      `${fmtSigned(r.rawRr, 2, ' pt')}`,
-      isFiniteNum(r.normRr) ? `${r.normRr.toFixed(2)}x` : '--',
-      `${fmtSigned(r.butterfly, 2, ' pt')}`,
-      (r.putStrike && r.atmStrike && r.callStrike)
-        ? `P${fmtStrike(r.putStrike)} / A${fmtStrike(r.atmStrike)} / C${fmtStrike(r.callStrike)}`
-        : '--',
-      isFiniteNum(r.normBf) ? `${r.normBf.toFixed(3)}x` : '--',
-    ]);
+    const customData = rows.map((r) => {
+      const g = hasGhost ? ghost.byKey[r.key] : null;
+      const dP = g ? fmtSigned(r.putIv - g.putIv, 2, 'pt') : '--';
+      const dA = g ? fmtSigned(r.atmIv - g.atmIv, 2, 'pt') : '--';
+      const dC = g ? fmtSigned(r.callIv - g.callIv, 2, 'pt') : '--';
+      const dRr = g
+        ? (isRawRr
+          ? fmtSigned(r.rawRr - g.rawRr, 2, ' pt')
+          : ((isFiniteNum(r.normRr) && isFiniteNum(g.normRr)) ? fmtSigned(r.normRr - g.normRr, 3, 'x') : '--'))
+        : '--';
+      const dBf = g
+        ? (isRawRr
+          ? fmtSigned(r.butterfly - g.butterfly, 2, ' pt')
+          : ((isFiniteNum(r.normBf) && isFiniteNum(g.normBf)) ? fmtSigned(r.normBf - g.normBf, 3, 'x') : '--'))
+        : '--';
+      return [
+        r.key,
+        r.isConstant ? '30D Const' : fmtMaturity(r.expiration, r.dte),
+        `${r.putIv.toFixed(2)}%`,
+        `${r.atmIv.toFixed(2)}%`,
+        `${r.callIv.toFixed(2)}%`,
+        `${fmtSigned(r.rawRr, 2, ' pt')}`,
+        isFiniteNum(r.normRr) ? `${r.normRr.toFixed(2)}x` : '--',
+        `${fmtSigned(r.butterfly, 2, ' pt')}`,
+        (r.putStrike && r.atmStrike && r.callStrike)
+          ? `P${fmtStrike(r.putStrike)} / A${fmtStrike(r.atmStrike)} / C${fmtStrike(r.callStrike)}`
+          : '--',
+        isFiniteNum(r.normBf) ? `${r.normBf.toFixed(3)}x` : '--',
+        `Put ${dP} · ATM ${dA} · Call ${dC}`,
+        dRr,
+        dBf,
+      ];
+    });
 
     const ivHover =
       '<b>%{customdata[1]}</b><br>' +
       '25Δ Put: <b style="color:#fb7185">%{customdata[2]}</b> · ATM: <b style="color:#34d399">%{customdata[3]}</b> · 25Δ Call: <b style="color:#22d3ee">%{customdata[4]}</b><br>' +
       '25Δ RR: <b style="color:#fbbf24">%{customdata[5]}</b> (%{customdata[6]}) · BF: <b style="color:#e879f9">%{customdata[7]}</b><br>' +
+      (hasGhost ? `vs ${ghost.label}: <b style="color:#5eead4">%{customdata[10]}</b><br>` : '') +
       'Strikes: %{customdata[8]}<extra></extra>';
 
     // Draw 25Δ Call first, then 25Δ Put with tonexty so shading always stays strictly Put <-> Call
@@ -533,6 +778,52 @@
     ];
 
     const yValuesForRange = [...putArr, ...callArr, ...atmArr];
+    if (hasGhost) {
+      ivTraces.push(
+        {
+          x: xVals,
+          y: ghostPutArr,
+          name: `Ghost (${ghost.label})`,
+          type: 'scatter',
+          mode: 'lines+markers',
+          connectgaps: true,
+          line: { color: 'rgba(251, 113, 133, 0.48)', width: 1.5, dash: 'dot', shape: 'spline', smoothing: 0.75 },
+          marker: { color: 'rgba(251, 113, 133, 0.65)', size: 5, symbol: 'circle-open' },
+          customdata: customData,
+          hoverinfo: 'skip',
+        },
+        {
+          x: xVals,
+          y: ghostAtmArr,
+          name: 'ATM Ghost',
+          showlegend: false,
+          type: 'scatter',
+          mode: 'lines+markers',
+          connectgaps: true,
+          line: { color: 'rgba(52, 211, 153, 0.45)', width: 1.4, dash: 'dot', shape: 'spline', smoothing: 0.75 },
+          marker: { color: 'rgba(52, 211, 153, 0.65)', size: 5, symbol: 'circle-open' },
+          customdata: customData,
+          hoverinfo: 'skip',
+        },
+        {
+          x: xVals,
+          y: ghostCallArr,
+          name: 'Call Ghost',
+          showlegend: false,
+          type: 'scatter',
+          mode: 'lines+markers',
+          connectgaps: true,
+          line: { color: 'rgba(34, 211, 238, 0.48)', width: 1.5, dash: 'dot', shape: 'spline', smoothing: 0.75 },
+          marker: { color: 'rgba(34, 211, 238, 0.65)', size: 5, symbol: 'circle-open' },
+          customdata: customData,
+          hoverinfo: 'skip',
+        }
+      );
+      [...ghostPutArr, ...ghostAtmArr, ...ghostCallArr].forEach((v) => {
+        if (isFinitePos(v)) yValuesForRange.push(v);
+      });
+    }
+
     if (state.show10dWings) {
       const p10Arr = rows.map((r) => r.put10Iv);
       const c10Arr = rows.map((r) => r.call10Iv);
@@ -671,15 +962,19 @@
     if (els['eq-ribbon-iv-meta']) {
       const dteSummary = rows.map((r) => `${r.label}:${r.dte}d`).join(' · ');
       const spotStr = surface.refSpot ? ` · Ref ${surface.refSpot.toFixed(0)}` : '';
-      const ivMetaTxt = `${dteSummary}${spotStr} · ${isCat ? 'Cat' : '√DTE'}`;
+      const ghostSuffix = hasGhost
+        ? ` · Ghost: ${ghost.label}`
+        : (ghost && ghost.unavailableReason ? ` · ${ghost.unavailableReason}` : '');
+      const ivMetaTxt = `${dteSummary}${spotStr} · ${isCat ? 'Cat' : '√DTE'}${ghostSuffix}`;
       els['eq-ribbon-iv-meta'].textContent = ivMetaTxt;
       els['eq-ribbon-iv-meta'].title = ivMetaTxt;
     }
 
     // Middle Chart (1/3): 25Δ Risk Reversal Curve
     const rrLabels = rrArr.map((v) => (isRawRr ? fmtSigned(v, 2) : `${v.toFixed(2)}x`));
-    const minRr = Math.min(...rrArr);
-    const maxRr = Math.max(...rrArr);
+    const rrValsForRange = [...rrArr, ...(hasGhost ? ghostRrArr.filter(isFiniteNum) : [])];
+    const minRr = Math.min(...rrValsForRange);
+    const maxRr = Math.max(...rrValsForRange);
     const rrSpan = Math.max(isRawRr ? 2.0 : 0.14, maxRr - minRr);
     const rrPadBot = rrSpan * 0.25;
     const rrPadTop = rrSpan * 0.48;
@@ -707,6 +1002,12 @@
       });
     }
 
+    const rrHover =
+      '<b>%{customdata[1]}</b><br>' +
+      '25Δ RR: <b style="color:#fbbf24">%{customdata[5]}</b> · Norm: <b>%{customdata[6]}</b><br>' +
+      (hasGhost ? `vs ${ghost.label}: <b style="color:#5eead4">%{customdata[11]}</b><br>` : '') +
+      'Put %{customdata[2]} / Call %{customdata[4]}<extra></extra>';
+
     const rrTraces = [
       {
         x: xVals,
@@ -722,12 +1023,23 @@
         textposition: 'top center',
         textfont: { family: 'monospace', size: 10, color: '#fde68a' },
         customdata: customData,
-        hovertemplate:
-          '<b>%{customdata[1]}</b><br>' +
-          '25Δ RR: <b style="color:#fbbf24">%{customdata[5]}</b> · Norm: <b>%{customdata[6]}</b><br>' +
-          'Put %{customdata[2]} / Call %{customdata[4]}<extra></extra>',
+        hovertemplate: rrHover,
       },
     ];
+    if (hasGhost) {
+      rrTraces.push({
+        x: xVals,
+        y: ghostRrArr,
+        name: `RR (${ghost.label})`,
+        type: 'scatter',
+        mode: 'lines+markers',
+        connectgaps: true,
+        line: { color: 'rgba(251, 191, 36, 0.52)', width: 1.7, dash: 'dot', shape: 'spline', smoothing: 0.75 },
+        marker: { color: 'rgba(251, 191, 36, 0.70)', size: 5, symbol: 'circle-open' },
+        customdata: customData,
+        hoverinfo: 'skip',
+      });
+    }
 
     const rrLayout = {
       autosize: true,
@@ -782,8 +1094,9 @@
 
     // Right Chart (1/3): 25Δ Butterfly Curvature Curve
     const bfLabels = bfArr.map((v) => (isRawRr ? fmtSigned(v, 2) : `${v.toFixed(3)}x`));
-    const minBf = Math.min(...bfArr);
-    const maxBf = Math.max(...bfArr);
+    const bfValsForRange = [...bfArr, ...(hasGhost ? ghostBfArr.filter(isFiniteNum) : [])];
+    const minBf = Math.min(...bfValsForRange);
+    const maxBf = Math.max(...bfValsForRange);
     const bfSpan = Math.max(isRawRr ? 0.45 : 0.025, maxBf - minBf);
     const bfPadBot = bfSpan * 0.28;
     const bfPadTop = bfSpan * 0.48;
@@ -811,6 +1124,13 @@
       });
     }
 
+    const bfHover =
+      '<b>%{customdata[1]}</b><br>' +
+      '25Δ BF: <b style="color:#e879f9">%{customdata[7]}</b> · Norm: <b>%{customdata[9]}</b><br>' +
+      (hasGhost ? `vs ${ghost.label}: <b style="color:#5eead4">%{customdata[12]}</b><br>` : '') +
+      'Put %{customdata[2]} · ATM %{customdata[3]} · Call %{customdata[4]}<br>' +
+      'Strikes: %{customdata[8]}<extra></extra>';
+
     const bfTraces = [
       {
         x: xVals,
@@ -826,13 +1146,23 @@
         textposition: 'top center',
         textfont: { family: 'monospace', size: 10, color: '#f5d0fe' },
         customdata: customData,
-        hovertemplate:
-          '<b>%{customdata[1]}</b><br>' +
-          '25Δ BF: <b style="color:#e879f9">%{customdata[7]}</b> · Norm: <b>%{customdata[9]}</b><br>' +
-          'Put %{customdata[2]} · ATM %{customdata[3]} · Call %{customdata[4]}<br>' +
-          'Strikes: %{customdata[8]}<extra></extra>',
+        hovertemplate: bfHover,
       },
     ];
+    if (hasGhost) {
+      bfTraces.push({
+        x: xVals,
+        y: ghostBfArr,
+        name: `BF (${ghost.label})`,
+        type: 'scatter',
+        mode: 'lines+markers',
+        connectgaps: true,
+        line: { color: 'rgba(232, 121, 249, 0.52)', width: 1.7, dash: 'dot', shape: 'spline', smoothing: 0.75 },
+        marker: { color: 'rgba(232, 121, 249, 0.70)', size: 5, symbol: 'circle-open' },
+        customdata: customData,
+        hoverinfo: 'skip',
+      });
+    }
 
     const bfLayout = {
       autosize: true,
@@ -886,6 +1216,432 @@
     }
   }
 
+  function recordClientFallbackSample(rot) {
+    if (!rot || !rot.available || rot.history_api || state.isHistorical) return;
+    const metrics = rot.metrics || {};
+    const sess = String(rot.session_date || '');
+    if (state.clientFallbackSessionDate && sess && state.clientFallbackSessionDate !== sess) {
+      state.clientFallbackSamples = [];
+    }
+    if (sess) state.clientFallbackSessionDate = sess;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (state.clientFallbackSamples.length === 0) {
+      const spanSec = Math.max(7200, Math.min(28800, Number(rot.sample_count || 120) * 60));
+      const openSample = { ts: nowSec - spanSec };
+      const anchor2hSample = { ts: nowSec - 7200 };
+      let hasOpen = false;
+      let has2h = false;
+      ['put', 'atm', 'call'].forEach((leg) => {
+        ROT_SEGMENTS.forEach((seg) => {
+          const k = `${leg}_${seg.key}`;
+          const m = metrics[k];
+          if (!m) return;
+          if (isFiniteNum(m.open)) {
+            openSample[k] = Number(m.open);
+            hasOpen = true;
+          }
+          if (isFiniteNum(m.current) && isFiniteNum(m.delta_2h)) {
+            anchor2hSample[k] = Number(m.current) - Number(m.delta_2h);
+            has2h = true;
+          }
+        });
+      });
+      if (hasOpen && spanSec > 7260) state.clientFallbackSamples.push(openSample);
+      if (has2h) state.clientFallbackSamples.push(anchor2hSample);
+    }
+
+    const last = state.clientFallbackSamples[state.clientFallbackSamples.length - 1];
+    if (!last || nowSec - Number(last.ts) >= 28) {
+      const liveRow = { ts: nowSec };
+      let hasAny = false;
+      ['put', 'atm', 'call'].forEach((leg) => {
+        ROT_SEGMENTS.forEach((seg) => {
+          const k = `${leg}_${seg.key}`;
+          const m = metrics[k];
+          if (m && isFiniteNum(m.current)) {
+            liveRow[k] = Number(m.current);
+            hasAny = true;
+          }
+        });
+      });
+      if (hasAny) {
+        state.clientFallbackSamples.push(liveRow);
+        if (state.clientFallbackSamples.length > 240) {
+          state.clientFallbackSamples.splice(0, state.clientFallbackSamples.length - 240);
+        }
+      }
+    }
+  }
+
+  function maybeFetchRotationHistory(rot, force = false) {
+    if (!rot || !rot.history_api || state.isHistorical || !state.showRotationPanel) return;
+    if (state.rotHistoryInFlight) return;
+    const now = Date.now();
+    if (!force && (now - state.rotHistoryLastFetchTs) < ROT_HISTORY_FETCH_MS && state.rotHistorySamples.length > 0) {
+      return;
+    }
+    state.rotHistoryInFlight = true;
+    state.rotHistoryLastFetchTs = now;
+    fetch('/api/eq-delta-rotation-history')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (json && json.status === 'ok' && Array.isArray(json.samples)) {
+          state.rotHistorySamples = json.samples;
+          state.rotHistorySessionDate = json.session_date || '';
+          const curRot = getRotationData(state.lastPayload, state.isGthEnabled);
+          renderRotationChart(curRot);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        state.rotHistoryInFlight = false;
+      });
+  }
+
+  function renderRotationChart(rot) {
+    const chartEl = els['eq-ribbon-rot-chart'];
+    if (!chartEl || typeof Plotly === 'undefined' || !state.showRotationPanel) return;
+
+    const seg = getActiveRotSegment(rot);
+    const segLabel = (ROT_SEGMENTS.find((s) => s.key === seg) || {}).label || seg;
+    const isArchive = Boolean(rot && rot.history_api && state.rotHistorySamples.length >= 2);
+    const samples = isArchive ? state.rotHistorySamples : state.clientFallbackSamples;
+
+    const putKey = `put_${seg}`;
+    const atmKey = `atm_${seg}`;
+    const callKey = `call_${seg}`;
+
+    const xArr = [];
+    const putArr = [];
+    const atmArr = [];
+    const callArr = [];
+    const tsNums = [];
+
+    (samples || []).forEach((s) => {
+      if (!s || !isFiniteNum(s.ts)) return;
+      const pVal = isFiniteNum(s[putKey]) ? Number(s[putKey]) : null;
+      const aVal = isFiniteNum(s[atmKey]) ? Number(s[atmKey]) : null;
+      const cVal = isFiniteNum(s[callKey]) ? Number(s[callKey]) : null;
+      if (pVal === null && aVal === null && cVal === null) return;
+      tsNums.push(Number(s.ts));
+      xArr.push(formatEtDateTime(Number(s.ts)));
+      putArr.push(pVal);
+      atmArr.push(aVal);
+      callArr.push(cVal);
+    });
+
+    if (xArr.length === 0) {
+      Plotly.purge(chartEl);
+      if (els['eq-ribbon-rot-meta']) {
+        els['eq-ribbon-rot-meta'].textContent = state.isHistorical
+          ? `${segLabel} · Historical replay (live 25Δ history unavailable)`
+          : `${segLabel} · Waiting for intraday rotation samples`;
+      }
+      return;
+    }
+
+    const validVals = [...putArr, ...atmArr, ...callArr].filter(isFiniteNum);
+    const minY = validVals.length ? Math.min(...validVals, 0) : -1;
+    const maxY = validVals.length ? Math.max(...validVals, 0) : 1;
+    const padY = Math.max(0.45, (maxY - minY) * 0.16);
+    const yRange = [minY - padY, maxY + padY];
+
+    // Identify leading/focus leg for shaded intraday H-L range & Open baseline
+    const metrics = (rot && rot.metrics) ? rot.metrics : {};
+    const domMetric = rot && rot.dominant_metric;
+    let focusKey = [putKey, atmKey, callKey].includes(domMetric) ? domMetric : putKey;
+    if (![putKey, atmKey, callKey].includes(domMetric)) {
+      const rangePick = [
+        [putKey, metrics[putKey] && isFiniteNum(metrics[putKey].intraday_range) ? Number(metrics[putKey].intraday_range) : -1],
+        [atmKey, metrics[atmKey] && isFiniteNum(metrics[atmKey].intraday_range) ? Number(metrics[atmKey].intraday_range) : -1],
+        [callKey, metrics[callKey] && isFiniteNum(metrics[callKey].intraday_range) ? Number(metrics[callKey].intraday_range) : -1],
+      ].sort((a, b) => b[1] - a[1]);
+      if (rangePick[0][1] >= 0) focusKey = rangePick[0][0];
+    }
+
+    const focusSeries = focusKey === putKey
+      ? putArr.filter(isFiniteNum)
+      : (focusKey === atmKey ? atmArr.filter(isFiniteNum) : callArr.filter(isFiniteNum));
+    const focusOpen = (metrics[focusKey] && isFiniteNum(metrics[focusKey].open))
+      ? Number(metrics[focusKey].open)
+      : (focusSeries.length ? focusSeries[0] : null);
+
+    const shapes = [
+      {
+        type: 'line',
+        xref: 'paper',
+        x0: 0,
+        x1: 1,
+        yref: 'y',
+        y0: 0,
+        y1: 0,
+        line: { color: 'rgba(148, 163, 184, 0.35)', width: 1, dash: 'dot' },
+      },
+    ];
+    const annotations = [];
+
+    if (focusSeries.length >= 2) {
+      const bandMin = Math.min(...focusSeries);
+      const bandMax = Math.max(...focusSeries);
+      if (bandMax - bandMin > 0.05) {
+        shapes.push({
+          type: 'rect',
+          xref: 'paper',
+          x0: 0,
+          x1: 1,
+          yref: 'y',
+          y0: bandMin,
+          y1: bandMax,
+          fillcolor: 'rgba(56, 189, 248, 0.05)',
+          line: { width: 0 },
+          layer: 'below',
+        });
+      }
+    }
+
+    if (isFiniteNum(focusOpen)) {
+      shapes.push({
+        type: 'line',
+        xref: 'paper',
+        x0: 0,
+        x1: 1,
+        yref: 'y',
+        y0: focusOpen,
+        y1: focusOpen,
+        line: { color: 'rgba(148, 163, 184, 0.45)', width: 1, dash: 'dashdot' },
+      });
+      annotations.push({
+        xref: 'paper',
+        x: 0.01,
+        xanchor: 'left',
+        yref: 'y',
+        y: focusOpen,
+        yanchor: 'bottom',
+        text: `Open ${fmtSigned(focusOpen, 2)}`,
+        showarrow: false,
+        font: { family: 'monospace', size: 9, color: '#94a3b8' },
+      });
+    }
+
+    const firstTs = tsNums[0];
+    const lastTs = tsNums[tsNums.length - 1];
+    if (lastTs - firstTs >= 900) {
+      const target2h = Math.max(firstTs, lastTs - 7200);
+      const x2h = formatEtDateTime(target2h);
+      shapes.push({
+        type: 'line',
+        xref: 'x',
+        x0: x2h,
+        x1: x2h,
+        yref: 'paper',
+        y0: 0,
+        y1: 1,
+        line: { color: 'rgba(45, 212, 191, 0.55)', width: 1.3, dash: 'dash' },
+      });
+      annotations.push({
+        xref: 'x',
+        x: x2h,
+        xanchor: 'left',
+        yref: 'paper',
+        y: 0.98,
+        yanchor: 'top',
+        text: target2h > firstTs + 120 ? ' -2h' : ' Start',
+        showarrow: false,
+        font: { family: 'monospace', size: 9.5, color: '#5eead4' },
+      });
+    }
+
+    const traces = [
+      {
+        x: xArr,
+        y: putArr,
+        name: `25Δ Put (${segLabel})`,
+        type: 'scatter',
+        mode: xArr.length <= 4 ? 'lines+markers' : 'lines',
+        connectgaps: true,
+        line: { color: '#fb7185', width: 2.2 },
+        marker: { color: '#fb7185', size: 6 },
+        hovertemplate: '25Δ Put: <b>%{y:+.2f} pt</b><extra></extra>',
+      },
+      {
+        x: xArr,
+        y: atmArr,
+        name: `ATM (${segLabel})`,
+        type: 'scatter',
+        mode: xArr.length <= 4 ? 'lines+markers' : 'lines',
+        connectgaps: true,
+        line: { color: '#34d399', width: 1.9, dash: 'dash' },
+        marker: { color: '#34d399', size: 5 },
+        hovertemplate: 'ATM: <b>%{y:+.2f} pt</b><extra></extra>',
+      },
+      {
+        x: xArr,
+        y: callArr,
+        name: `25Δ Call (${segLabel})`,
+        type: 'scatter',
+        mode: xArr.length <= 4 ? 'lines+markers' : 'lines',
+        connectgaps: true,
+        line: { color: '#22d3ee', width: 2.2 },
+        marker: { color: '#22d3ee', size: 6 },
+        hovertemplate: '25Δ Call: <b>%{y:+.2f} pt</b><extra></extra>',
+      },
+    ];
+
+    const layout = {
+      autosize: true,
+      height: getChartH(chartEl, 250),
+      paper_bgcolor: 'rgba(0,0,0,0)',
+      plot_bgcolor: '#0b0f19',
+      font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 10.5 },
+      margin: { t: 34, r: 14, b: 36, l: 46 },
+      dragmode: false,
+      hovermode: 'x unified',
+      hoverlabel: {
+        bgcolor: '#131a2a',
+        bordercolor: '#2d3c54',
+        font: { family: 'monospace', size: 11, color: '#f1f5f9' },
+      },
+      xaxis: {
+        type: 'date',
+        fixedrange: true,
+        tickformat: '%H:%M',
+        gridcolor: '#162032',
+        zeroline: false,
+        linecolor: '#1e293b',
+        tickfont: { family: 'monospace', size: 9.5, color: '#94a3b8' },
+      },
+      yaxis: {
+        title: { text: 'Slope (vol pt)', font: { size: 10, color: '#94a3b8' } },
+        range: yRange,
+        fixedrange: true,
+        gridcolor: '#162032',
+        zeroline: false,
+        linecolor: '#1e293b',
+        tickfont: { family: 'monospace', size: 9.5 },
+      },
+      legend: {
+        orientation: 'h',
+        x: 0,
+        xanchor: 'left',
+        y: 1.04,
+        yanchor: 'bottom',
+        font: { size: 9.5, color: '#cbd5e1' },
+        bgcolor: 'rgba(0,0,0,0)',
+      },
+      shapes,
+      annotations,
+    };
+
+    Plotly.react(chartEl, traces, layout, { responsive: true, displayModeBar: false, scrollZoom: false, doubleClick: false });
+
+    if (els['eq-ribbon-rot-meta']) {
+      const maxD = rot && isFiniteNum(rot.max_abs_delta) ? Number(rot.max_abs_delta).toFixed(2) : '--';
+      const maxR = rot && isFiniteNum(rot.max_range) ? Number(rot.max_range).toFixed(2) : '--';
+      const srcStr = isArchive
+        ? `${rot.sample_count || xArr.length}m archive`
+        : 'Open → -2h → Live (restart server for full 1m archive)';
+      els['eq-ribbon-rot-meta'].textContent = `${segLabel} · ${srcStr} · Max Δ ${maxD} · Rng ${maxR}`;
+    }
+  }
+
+  function renderRotationMatrix(rot) {
+    const container = els['eq-ribbon-rot-matrix'];
+    const leaderBadge = els['eq-ribbon-matrix-leader'];
+    if (!container) return;
+
+    if (!rot || !rot.available || !rot.metrics) {
+      if (leaderBadge) leaderBadge.textContent = state.isHistorical ? 'Historical' : 'Standby';
+      container.innerHTML = `<div class="text-slate-500 text-center py-8">${
+        state.isHistorical
+          ? 'Live 25Δ option Greeks are not archived in historical replays.'
+          : 'Waiting for live Equal-Delta rotation feed...'
+      }</div>`;
+      return;
+    }
+
+    const metrics = rot.metrics;
+    const activeSeg = getActiveRotSegment(rot);
+    const domKey = rot.dominant_metric || '';
+    const domMetricObj = domKey ? metrics[domKey] : null;
+    if (leaderBadge) {
+      if (domMetricObj) {
+        const leadShift = Math.max(Math.abs(domMetricObj.delta_2h || 0), Math.abs(domMetricObj.session_delta || 0));
+        leaderBadge.textContent = `★ ${domMetricObj.label} · Δ${leadShift.toFixed(2)}`;
+      } else {
+        leaderBadge.textContent = `${rot.sample_count || 0}m sampled`;
+      }
+    }
+
+    const shiftCellTone = (shiftVal, isActiveCol, isDom) => {
+      let bg = 'bg-slate-950/70 border-slate-800/80';
+      let txt = 'text-slate-300';
+      if (isFiniteNum(shiftVal)) {
+        const absV = Math.abs(shiftVal);
+        if (shiftVal >= 0.75) {
+          bg = absV >= 1.5 ? 'bg-rose-950/55 border-rose-700/70' : 'bg-rose-950/30 border-rose-800/50';
+          txt = 'text-rose-300';
+        } else if (shiftVal <= -0.75) {
+          bg = absV >= 1.5 ? 'bg-emerald-950/55 border-emerald-700/70' : 'bg-emerald-950/30 border-emerald-800/50';
+          txt = 'text-emerald-300';
+        }
+      }
+      const colRing = isActiveCol && !isDom ? 'border-cyan-500/45' : '';
+      const domRing = isDom ? 'ring-1 ring-emerald-400/80 border-emerald-400/80' : '';
+      return { cls: `${bg} ${colRing} ${domRing}`.trim(), txt };
+    };
+
+    const headerCols = ROT_SEGMENTS.map((seg) => {
+      const isAct = seg.key === activeSeg;
+      return `<button type="button" data-matrix-seg="${seg.key}" class="px-1.5 py-1 rounded text-center text-[10px] font-bold tracking-wider uppercase transition cursor-pointer ${
+        isAct ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : 'text-slate-400 hover:text-white border border-slate-800/70 bg-slate-950/60'
+      }" title="Show ${seg.label} on Intraday Slope Rotation chart">${seg.label}</button>`;
+    }).join('');
+
+    const deltaRows = [
+      { key: 'put', label: '25Δ Put', labelCls: 'text-rose-300' },
+      { key: 'atm', label: 'ATM', labelCls: 'text-emerald-300' },
+      { key: 'call', label: '25Δ Call', labelCls: 'text-cyan-300' },
+    ].map((dRow) => {
+      const cells = ROT_SEGMENTS.map((seg) => {
+        const mk = `${dRow.key}_${seg.key}`;
+        const m = metrics[mk] || {};
+        const curVal = isFiniteNum(m.current) ? fmtSigned(Number(m.current), 2) : '--';
+        const d2h = isFiniteNum(m.delta_2h) ? Number(m.delta_2h) : (isFiniteNum(m.session_delta) ? Number(m.session_delta) : null);
+        const d2hTxt = isFiniteNum(d2h) ? `Δ2h ${fmtSigned(d2h, 2)}` : 'Δ2h --';
+        const dSessTxt = isFiniteNum(m.session_delta) ? fmtSigned(Number(m.session_delta), 1) : '--';
+        const rngTxt = isFiniteNum(m.intraday_range) ? Number(m.intraday_range).toFixed(1) : '--';
+        const isDom = mk === domKey;
+        const isAct = seg.key === activeSeg;
+        const tone = shiftCellTone(d2h, isAct, isDom);
+        return `<button type="button" data-matrix-seg="${seg.key}" class="text-left rounded-lg border px-2 py-1.5 transition hover:brightness-110 cursor-pointer ${tone.cls}" title="${m.label || mk}&#10;Current: ${curVal}&#10;2h Shift: ${d2hTxt}&#10;Session Shift: ${dSessTxt}&#10;Intraday Range: ${rngTxt}">
+          <div class="flex items-center justify-between gap-1">
+            <span class="font-bold text-slate-100 text-[11px]">${curVal}</span>
+            ${isDom ? '<span class="text-emerald-300 text-[9px]" title="Playbook Dominant Shift">★</span>' : ''}
+          </div>
+          <div class="text-[9.5px] font-semibold ${tone.txt}">${d2hTxt}</div>
+          <div class="text-[8.5px] text-slate-400">S:${dSessTxt} · R:${rngTxt}</div>
+        </button>`;
+      }).join('');
+      return `
+        <div class="flex items-center font-bold ${dRow.labelCls} text-[10px] pl-1">${dRow.label}</div>
+        ${cells}
+      `;
+    }).join('');
+
+    container.innerHTML = `
+      <div class="grid grid-cols-4 gap-1.5 items-stretch flex-1">
+        <div class="flex items-center text-[9px] uppercase tracking-wider text-slate-500 pl-1">Delta</div>
+        ${headerCols}
+        ${deltaRows}
+      </div>
+      <div class="mt-2 pt-1.5 border-t border-slate-800/70 flex items-center justify-between text-[9px] text-slate-500">
+        <span>+ Front bid / − Front crush</span>
+        <span>Click col to plot</span>
+      </div>
+    `;
+  }
+
   function renderAll(force = false) {
     if (!state.initialized) return;
     const card = els['card-panel-eq-ribbon'];
@@ -894,17 +1650,25 @@
     card.classList.toggle('hidden', isNdx);
     if (isNdx) return;
 
+    const rot = getRotationData(state.lastPayload, state.isGthEnabled);
+    recordClientFallbackSample(rot);
+    maybeFetchRotationHistory(rot, false);
+
     const surface = extractSurface(state.lastPayload, {
       assetPair: state.assetPair,
       isHistorical: state.isHistorical,
       isGthEnabled: state.isGthEnabled,
     });
-    const sig = computeSurfaceSig(surface);
-    syncToggleButtons(surface);
+    const sig = computeSurfaceSig(surface, rot);
+    syncToggleButtons(surface, rot);
     if (!force && sig === state.lastSig) return;
     state.lastSig = sig;
     renderSpreadsBar(surface);
-    renderCharts(surface);
+    renderCharts(surface, rot);
+    if (state.showRotationPanel) {
+      renderRotationChart(rot);
+      renderRotationMatrix(rot);
+    }
   }
 
   function updateFromDashboard(payload, meta = {}) {
@@ -944,6 +1708,7 @@
       ['eq-ribbon-iv-chart', 360],
       ['eq-ribbon-rr-chart', 360],
       ['eq-ribbon-bf-chart', 360],
+      ['eq-ribbon-rot-chart', 250],
     ].forEach(([id, defH]) => {
       const el = document.getElementById(id);
       if (!el || !el.data) return;
@@ -966,6 +1731,21 @@
     void card.offsetWidth;
     card.classList.add('prob-panel-flash');
     setTimeout(() => card.classList.remove('prob-panel-flash'), 1400);
+  }
+
+  function inspectRotation(dominantMetric = null) {
+    if (!state.initialized) init();
+    state.ghostMode = '2h';
+    state.showRotationPanel = true;
+    const parsedSeg = parseSegmentFromMetric(dominantMetric);
+    if (parsedSeg) {
+      state.rotSegment = parsedSeg;
+    }
+    const rot = getRotationData(state.lastPayload, state.isGthEnabled);
+    maybeFetchRotationHistory(rot, true);
+    renderAll(true);
+    scrollAndFlash();
+    requestAnimationFrame(() => resize());
   }
 
   function bindEvents() {
@@ -1011,6 +1791,50 @@
         renderAll(true);
       });
     }
+    ['off', '1h', '2h', 'open'].forEach((m) => {
+      const btn = els[`btn-ribbon-ghost-${m}`];
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+        if (state.ghostMode !== m) {
+          state.ghostMode = m;
+          renderAll(true);
+        }
+      });
+    });
+    if (els['btn-ribbon-toggle-rot']) {
+      els['btn-ribbon-toggle-rot'].addEventListener('click', () => {
+        state.showRotationPanel = !state.showRotationPanel;
+        const rot = getRotationData(state.lastPayload, state.isGthEnabled);
+        if (state.showRotationPanel) {
+          maybeFetchRotationHistory(rot, true);
+        }
+        renderAll(true);
+        if (state.showRotationPanel) {
+          requestAnimationFrame(() => resize());
+        }
+      });
+    }
+    ROT_SEGMENTS.forEach((seg) => {
+      const btn = els[`btn-rot-seg-${seg.key}`];
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+        state.rotSegment = seg.key;
+        renderAll(true);
+      });
+    });
+    if (els['eq-ribbon-rot-matrix']) {
+      els['eq-ribbon-rot-matrix'].addEventListener('click', (e) => {
+        const targetBtn = e.target && typeof e.target.closest === 'function'
+          ? e.target.closest('[data-matrix-seg]')
+          : null;
+        if (!targetBtn) return;
+        const segKey = targetBtn.getAttribute('data-matrix-seg');
+        if (segKey && ROT_SEGMENTS.some((s) => s.key === segKey)) {
+          state.rotSegment = segKey;
+          renderAll(true);
+        }
+      });
+    }
   }
 
   function init() {
@@ -1027,5 +1851,6 @@
     updateFromDashboard,
     resize,
     scrollAndFlash,
+    inspectRotation,
   };
 })();
