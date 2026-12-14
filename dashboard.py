@@ -221,6 +221,8 @@ class DashboardState:
         self.spx_rr_ref_spot: Optional[float] = None
         self.spx_rr_ref_time: Optional[str] = None
         self.spx_rr_ref_mode: str = 'session_close'
+        self.spx_rr_last_auto_recal_ts: float = 0.0
+        self.spx_rr_auto_recal_running: bool = False
         self.spx_4m_rr_data: Optional[Dict[str, Any]] = None
         self.spx_4m_locked_strikes: Optional[Tuple[str, float, float]] = None
         self.spx_4m_ref_spot: Optional[float] = None
@@ -5846,6 +5848,30 @@ def compute_live_payload() -> Dict[str, Any]:
     spx_rr_payload["ref_spot"] = round(state.spx_rr_ref_spot, 2) if state.spx_rr_ref_spot is not None else (round(state.latest_spx_close, 2) if state.latest_spx_close else None)
     spx_rr_payload["ref_time"] = state.spx_rr_ref_time
     spx_rr_payload["ref_mode"] = state.spx_rr_ref_mode or "session_close"
+
+    # Guarded backend auto-recentering if live spot drifts far from the subscribed ATM/ref strikes
+    _auto_basis = state.eod_es_spx_basis if state.eod_es_spx_basis is not None else state.es_spx_basis
+    _is_gth_live_win = (not is_live_rth) and bool(es_curr and es_curr > 0 and _auto_basis is not None and (win.get("is_vix_gth_window") or win.get("is_es_window")))
+    if state.ib and state.ib.isConnected() and state.spx_rr_tenors and (is_live_rth or _is_gth_live_win) and (not state.spx_rr_auto_recal_running):
+        _live_spx_for_rr = spx_curr if (is_live_rth and spx_curr and spx_curr > 0) else (round(es_curr - _auto_basis, 2) if (es_curr and _auto_basis is not None) else None)
+        if _live_spx_for_rr and _live_spx_for_rr > 0:
+            _d1_atm_k = (smiles_by_role.get("d1") or {}).get("atm_strike")
+            _drift_ref = abs(_live_spx_for_rr - state.spx_rr_ref_spot) >= 25.0 if state.spx_rr_ref_spot else False
+            _drift_d1 = abs(_live_spx_for_rr - float(_d1_atm_k)) >= 20.0 if _d1_atm_k else False
+            if (_drift_ref or _drift_d1) and (time.time() - state.spx_rr_last_auto_recal_ts >= 180.0):
+                async def _auto_recal_rr():
+                    try:
+                        state.spx_rr_auto_recal_running = True
+                        state.spx_rr_last_auto_recal_ts = time.time()
+                        await recalibrate_25d_risk_reversal(asset="SPX", mode="spot")
+                    except Exception as _recal_err:
+                        print(f" [30D Surface] Auto-recenter skipped: {_recal_err}")
+                    finally:
+                        state.spx_rr_auto_recal_running = False
+                try:
+                    asyncio.get_running_loop().create_task(_auto_recal_rr())
+                except RuntimeError:
+                    pass
 
     spx_rr_val = spx_rr_payload.get("current")
     spx_rr_norm = spx_rr_payload.get("norm_rr")

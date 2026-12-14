@@ -176,6 +176,39 @@
           <span>Config</span>
         </button>
 
+        <!-- Report Export Dropdown -->
+        <div class="relative">
+          <button id="btn-report-menu" type="button" class="flex items-center space-x-1 px-2.5 py-0.5 rounded-lg text-xs font-semibold bg-cyan-950/80 hover:bg-cyan-900/80 text-cyan-300 border border-cyan-700/70 transition cursor-pointer" title="Generate human &amp; AI-ready volatility report with all charts &amp; data">
+            <span>📄</span>
+            <span>Report</span>
+            <span class="text-[9px] text-cyan-400">▾</span>
+          </button>
+          <div id="popover-report-menu" class="hidden absolute right-0 mt-1.5 w-72 bg-slate-900/98 backdrop-blur-md border border-slate-700/90 rounded-xl shadow-2xl p-2.5 z-50 space-y-1.5">
+            <div class="text-[10px] uppercase tracking-wider font-bold text-slate-400 px-1 pb-1 border-b border-slate-800">
+              Export Charts &amp; Data Report
+            </div>
+            <button id="btn-report-html" type="button" class="w-full text-left px-2.5 py-2 rounded-lg bg-slate-950/70 hover:bg-slate-800 border border-slate-800 hover:border-cyan-500/40 transition cursor-pointer">
+              <div class="text-xs font-semibold text-white">Download HTML Report (.html)</div>
+              <div class="text-[10px] text-slate-400">All charts + tables + Print-to-PDF + JSON</div>
+            </button>
+            <button id="btn-report-copy-md" type="button" class="w-full text-left px-2.5 py-2 rounded-lg bg-slate-950/70 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/40 transition cursor-pointer">
+              <div class="text-xs font-semibold text-emerald-300">Copy AI Brief (Markdown)</div>
+              <div class="text-[10px] text-slate-400">Paste directly into ChatGPT / Gemini / Claude</div>
+            </button>
+            <button id="btn-report-download-md" type="button" class="w-full text-left px-2.5 py-2 rounded-lg bg-slate-950/70 hover:bg-slate-800 border border-slate-800 hover:border-slate-600 transition cursor-pointer">
+              <div class="text-xs font-semibold text-slate-200">Download AI Brief (.md)</div>
+              <div class="text-[10px] text-slate-400">Clean structured Markdown tables &amp; metrics</div>
+            </button>
+            <button id="btn-report-zip" type="button" class="w-full text-left px-2.5 py-2 rounded-lg bg-slate-950/70 hover:bg-slate-800 border border-slate-800 hover:border-violet-500/40 transition cursor-pointer">
+              <div class="text-xs font-semibold text-violet-300">Download Full Bundle (.zip)</div>
+              <div class="text-[10px] text-slate-400">HTML + Markdown + snapshot.json + PNG charts</div>
+            </button>
+            <div id="report-menu-status" class="text-[10px] font-mono px-2 py-1 rounded border bg-slate-950/90 text-slate-400 border-slate-800">
+              Ready &middot; Captures visible charts &amp; live state
+            </div>
+          </div>
+        </div>
+
         <!-- PWA Native Install App Button -->
         <button id="btn-pwa-install" class="hidden flex items-center space-x-1 px-2 py-0.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-black shadow-sm transition cursor-pointer" title="Install Overvix App (Pin to Windows Taskbar)">
           <span>📥</span>
@@ -2577,9 +2610,10 @@
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + PROB DIST + DASHBOARD SCRIPT -->
   <script src="/static/trade_book.js?v=1.0"></script>
   <script src="/static/spread_calc.js?v=2.6"></script>
-  <script src="/static/prob_dist.js?v=1.12"></script>
+  <script src="/static/prob_dist.js?v=1.15"></script>
   <script src="/static/eq_ribbon.js?v=1.4"></script>
-  <script src="/static/dashboard.js?v=11.20"></script>
+  <script src="/static/report_export.js?v=1.2"></script>
+  <script src="/static/dashboard.js?v=11.22"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

@@ -117,6 +117,27 @@ function syncProbDistModule(payload) {
   }
 }
 
+window.OvervixReportContext = function () {
+  const activePayload = (currentViewMode === 'historical' && cachedHistoricalData)
+    ? cachedHistoricalData
+    : (lastLiveUpdatePayload || cachedBootstrap);
+  return {
+    assetPair: currentAssetPair,
+    viewMode: currentViewMode,
+    selectedHistoricalDate,
+    isGthEnabled,
+    tsTimeframe: currentTimeframe,
+    corrTimeframe: currentCorrTf,
+    fvTimeframe: currentFvTf,
+    tsChartMode,
+    overvixChartMode: currentOvervixChartMode,
+    payload: activePayload,
+    bootstrap: cachedBootstrap,
+    optTsData,
+    skewEodFallback: cachedSkewEodFallback,
+  };
+};
+
 // Multi-Timeframe Configuration Suite across 9 stepped horizons
 const TF_STEPS = ['1D', '5D', '10D', '1M', '3M', '6M', 'YTD', '1Y', 'MAX'];
 

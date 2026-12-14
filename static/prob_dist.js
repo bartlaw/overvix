@@ -42,6 +42,8 @@
     lastSyncSig: '',
     lastRenderTs: 0,
     pendingTimer: null,
+    lastAutoRecenterTs: 0,
+    autoRecenterInFlight: false,
   };
 
   const els = {};
@@ -315,11 +317,12 @@
   }
 
   function fitSVI5Point(F, T, points, opts = {}) {
-    // Unpinned normalized 3x3 weighted least squares Raw SVI fit across all live strike quotes.
+    // Unpinned normalized 3x3 + fixed-rho 2x2 weighted least squares Raw SVI fit across live quotes.
     const atmPt = points.find((pt) => pt.label === 'ATM') || points.find((pt) => Math.abs(pt.k) < 1e-6) || points[0];
     if (!atmPt) return null;
     const wRef = Math.max(1e-9, atmPt.sig * atmPt.sig * T);
     const atmMove = Math.max(1e-4, atmPt.sig * Math.sqrt(T));
+    const sigAtmObs = atmPt.sig;
     const activePts = points
       .filter((pt) => pt && Number.isFinite(pt.k) && pt.sig > 0 && pt.weight > 0)
       .map((pt) => ({
@@ -330,7 +333,20 @@
       }));
     if (activePts.length < 4) return null;
 
+    const rightPts = activePts.filter((p) => p.k > atmPt.k + 1e-4);
+    const leftPts = activePts.filter((p) => p.k < atmPt.k - 1e-4);
+    const sigRightObs = rightPts.length ? Math.min(...rightPts.map((p) => p.ivObs / 100)) : sigAtmObs;
+    const sigLeftObs = leftPts.length ? Math.min(...leftPts.map((p) => p.ivObs / 100)) : sigAtmObs;
+    const isPutSkew = sigRightObs < sigAtmObs * 0.995;
+    const isCallSkew = !isPutSkew && sigLeftObs < sigAtmObs * 0.995;
+
+    const scaleSlope = wRef / atmMove;
     const vixTarget = (typeof opts.vixTarget === 'number' && opts.vixTarget > 0) ? opts.vixTarget : null;
+
+    const ivAtK = (kVal, uPar, rPar, vPar, m, s) => {
+      const w = Math.max(1e-8, uPar + rPar * (kVal - m) + vPar * Math.hypot(kVal - m, s));
+      return Math.sqrt(w / T);
+    };
 
     const evalCandidate = (uPar, rPar, vPar, m, s) => {
       if (!Number.isFinite(uPar) || !Number.isFinite(rPar) || !Number.isFinite(vPar) || vPar < 0) return null;
@@ -339,7 +355,8 @@
 
       const minW = uPar + vPar * s * Math.sqrt(Math.max(0, 1.0 - Math.min(0.999999, rho * rho)));
       if (minW <= 0.03 * wRef) return null;
-      if ((vPar + Math.abs(rPar)) > 1.95) return null;
+      // Roger Lee wing slope bound b*(1+|rho|) < 2 in total variance units
+      if ((vPar + Math.abs(rPar)) >= 1.95) return null;
       if (evalGatheralMinG(atmMove, uPar, rPar, vPar, m, s) < 0) return null;
 
       let errSum = 0;
@@ -353,7 +370,35 @@
         wSum += pt.wt;
       }
       const rmse = Math.sqrt(errSum / Math.max(1e-9, wSum));
-      let cost = rmse + 0.02 * (vPar + Math.abs(rPar));
+
+      const sRightNorm = Math.max(0, (vPar + rPar) / scaleSlope);
+      const sLeftNorm = Math.max(0, (vPar - rPar) / scaleSlope);
+      const kL = -2.8 * atmMove;
+      const kR = +2.8 * atmMove;
+      const kL3 = -3.8 * atmMove;
+      const kR3 = +3.8 * atmMove;
+      const ivL = ivAtK(kL, uPar, rPar, vPar, m, s);
+      const ivR = ivAtK(kR, uPar, rPar, vPar, m, s);
+      const ivL3 = ivAtK(kL3, uPar, rPar, vPar, m, s);
+      const ivR3 = ivAtK(kR3, uPar, rPar, vPar, m, s);
+
+      let bouncePen = 0;
+      let wingReg = 0;
+      if (isPutSkew) {
+        bouncePen += Math.max(0, (ivR - sigRightObs * 1.03) / sigAtmObs) * 7.0;
+        bouncePen += Math.max(0, (ivR - sigAtmObs) / sigAtmObs) * 14.0;
+        bouncePen += Math.max(0, (ivR3 - sigAtmObs) / sigAtmObs) * 18.0;
+        wingReg = 0.25 * sRightNorm * sRightNorm + 0.03 * sLeftNorm * sLeftNorm;
+      } else if (isCallSkew) {
+        bouncePen += Math.max(0, (ivL - sigLeftObs * 1.03) / sigAtmObs) * 7.0;
+        bouncePen += Math.max(0, (ivL - sigAtmObs) / sigAtmObs) * 14.0;
+        bouncePen += Math.max(0, (ivL3 - sigAtmObs) / sigAtmObs) * 18.0;
+        wingReg = 0.25 * sLeftNorm * sLeftNorm + 0.03 * sRightNorm * sRightNorm;
+      } else {
+        wingReg = 0.03 * (sLeftNorm * sLeftNorm + sRightNorm * sRightNorm);
+      }
+
+      let cost = rmse + bouncePen + wingReg;
       if (vixTarget !== null && activePts.length < 5) {
         const mfFast = fastCarrMadanMfIv(F, T, uPar, rPar, vPar, m, s, atmMove);
         cost += 0.08 * Math.abs(mfFast - vixTarget) * 100;
@@ -400,6 +445,29 @@
       return evalCandidate(uPar, rPar, vPar, m, s);
     };
 
+    const solveMsRho = (m, s, rhoFixed) => {
+      let s00 = 0, s01 = 0, s11 = 0, t0 = 0, t1 = 0;
+      for (let i = 0; i < activePts.length; i++) {
+        const pt = activePts[i];
+        const wt = pt.wt;
+        const psi = (rhoFixed * (pt.k - m) + Math.hypot(pt.k - m, s)) / atmMove;
+        s00 += wt;
+        s01 += wt * psi;
+        s11 += wt * psi * psi;
+        t0 += wt * pt.yNorm;
+        t1 += wt * psi * pt.yNorm;
+      }
+      const det2 = s00 * s11 - s01 * s01;
+      if (Math.abs(det2) < 1e-12) return null;
+      const uNorm = (t0 * s11 - t1 * s01) / det2;
+      const vNorm = (s00 * t1 - s01 * t0) / det2;
+      if (vNorm < 0) return null;
+      const uPar = uNorm * wRef;
+      const vPar = (vNorm * wRef) / atmMove;
+      const rPar = rhoFixed * vPar;
+      return evalCandidate(uPar, rPar, vPar, m, s);
+    };
+
     const solveMsClampedV = (m, s) => {
       const vMults = [0.02, 0.06, 0.14, 0.28, 0.50];
       let bestC = null;
@@ -438,24 +506,41 @@
     };
 
     let best = null;
-    const mMults = [-2.0, -1.2, -0.6, -0.2, 0.2, 0.6, 1.0, 1.5, 2.0, 2.6];
-    const sMults = [0.25, 0.45, 0.75, 1.15, 1.7, 2.4, 3.3];
+    const mMults = [-1.6, -1.0, -0.5, 0.0, 0.4, 0.8, 1.3, 1.9, 2.5];
+    const sMults = [0.75, 1.05, 1.45, 2.0, 2.75, 3.60];
+    const rhoList = isPutSkew ? [-0.98, -0.94, -0.88] : (isCallSkew ? [0.98, 0.94, 0.88] : [-0.85, 0.0, 0.85]);
+
     for (let mi = 0; mi < mMults.length; mi++) {
+      const mVal = mMults[mi] * atmMove;
       for (let si = 0; si < sMults.length; si++) {
-        const cand = solveMs(mMults[mi] * atmMove, Math.max(1e-4, sMults[si] * atmMove));
+        const sVal = Math.max(0.70 * atmMove, sMults[si] * atmMove);
+        const cand = solveMs(mVal, sVal);
         if (cand && (!best || cand.cost < best.cost)) best = cand;
+        for (let ri = 0; ri < rhoList.length; ri++) {
+          const candR = solveMsRho(mVal, sVal, rhoList[ri]);
+          if (candR && (!best || candR.cost < best.cost)) best = candR;
+        }
       }
     }
 
     if (best) {
       const m0 = best.m;
       const s0 = best.s;
+      const refineRhos = Number.isFinite(best.rho)
+        ? Array.from(new Set([...rhoList, Math.max(-0.99, Math.min(0.99, best.rho))]))
+        : rhoList;
       const dmList = [-0.30, -0.15, 0.0, 0.15, 0.30];
-      const dsList = [0.75, 0.88, 1.0, 1.14, 1.30];
+      const dsList = [0.80, 0.90, 1.0, 1.14, 1.30];
       for (let i = 0; i < dmList.length; i++) {
+        const mCand = m0 + dmList[i] * atmMove;
         for (let j = 0; j < dsList.length; j++) {
-          const cand = solveMs(m0 + dmList[i] * atmMove, Math.max(1e-4, s0 * dsList[j]));
+          const sCand = Math.max(0.70 * atmMove, s0 * dsList[j]);
+          const cand = solveMs(mCand, sCand);
           if (cand && cand.cost < best.cost) best = cand;
+          for (let ri = 0; ri < refineRhos.length; ri++) {
+            const candR = solveMsRho(mCand, sCand, refineRhos[ri]);
+            if (candR && candR.cost < best.cost) best = candR;
+          }
         }
       }
     }
@@ -464,7 +549,7 @@
     if (!best) {
       for (let mi = 0; mi < mMults.length; mi++) {
         for (let si = 0; si < sMults.length; si++) {
-          const cand = solveMsClampedV(mMults[mi] * atmMove, Math.max(1e-4, sMults[si] * atmMove));
+          const cand = solveMsClampedV(mMults[mi] * atmMove, Math.max(0.70 * atmMove, sMults[si] * atmMove));
           if (cand && (!best || cand.cost < best.cost)) best = cand;
         }
       }
@@ -484,10 +569,10 @@
     return Math.max(Math.max(0.02, 0.35 * fit.sigAtm), fit.sigAtm * (1 + fit.a * z + fit.b * z * z));
   }
 
-  function runModel() {
-    const F = state.F;
-    const T = Math.max(1, state.days) / DAYS_PER_YEAR;
-    const sigmaAtm = Math.max(0.02, state.atmIv / 100);
+  function runModelWithParams(p) {
+    const F = p.F;
+    const T = Math.max(1, p.days) / DAYS_PER_YEAR;
+    const sigmaAtm = Math.max(0.02, p.atmIv / 100);
     const atmMove = sigmaAtm * Math.sqrt(T);
 
     let sigP;
@@ -495,30 +580,30 @@
     let putStrike = null;
     let atmStrike = null;
     let callStrike = null;
-    if (state.liveSync && state.liveAnchorMeta) {
-      sigP = Math.max(0.02, state.liveAnchorMeta.putIv / 100);
-      sigC = Math.max(0.02, state.liveAnchorMeta.callIv / 100);
-      putStrike = state.liveAnchorMeta.putStrike;
-      atmStrike = state.liveAnchorMeta.atmStrike;
-      callStrike = state.liveAnchorMeta.callStrike;
+    if (p.liveSync && p.liveAnchorMeta) {
+      sigP = Math.max(0.02, p.liveAnchorMeta.putIv / 100);
+      sigC = Math.max(0.02, p.liveAnchorMeta.callIv / 100);
+      putStrike = p.liveAnchorMeta.putStrike;
+      atmStrike = p.liveAnchorMeta.atmStrike;
+      callStrike = p.liveAnchorMeta.callStrike;
     } else {
-      const vols = anchorVolsFromParams(sigmaAtm, state.normRr, state.normBf);
+      const vols = anchorVolsFromParams(sigmaAtm, p.normRr, p.normBf);
       sigP = vols.sigP;
       sigC = vols.sigC;
     }
 
-    const vixTarget = (state.liveSync && typeof state.vixBench === 'number' && state.vixBench > 0)
-      ? state.vixBench / 100
+    const vixTarget = (p.liveSync && typeof p.vixBench === 'number' && p.vixBench > 0)
+      ? p.vixBench / 100
       : null;
 
     let fit = null;
     if (
-      state.liveSync &&
-      state.liveAnchorMeta &&
-      Array.isArray(state.liveAnchorMeta.points5) &&
-      state.liveAnchorMeta.points5.filter((pt) => pt.weight > 0).length >= 4
+      p.liveSync &&
+      p.liveAnchorMeta &&
+      Array.isArray(p.liveAnchorMeta.points5) &&
+      p.liveAnchorMeta.points5.filter((pt) => pt.weight > 0).length >= 4
     ) {
-      fit = fitSVI5Point(F, T, state.liveAnchorMeta.points5, { vixTarget });
+      fit = fitSVI5Point(F, T, p.liveAnchorMeta.points5, { vixTarget });
     }
     if (!fit) {
       fit = fitSVI3Point(F, T, sigmaAtm, sigP, sigC, {
@@ -710,6 +795,10 @@
       impliedSkewness,
       excessKurtosis,
     };
+  }
+
+  function runModel() {
+    return runModelWithParams(state);
   }
 
   // ============================================================
@@ -1497,6 +1586,27 @@
     renderCharts(res);
   }
 
+  function maybeAutoRecenterStrikes(spxSpot, smile, tenorKey) {
+    if (!spxSpot || !smile || !(smile.atm_strike > 0) || state.autoRecenterInFlight) return;
+    const driftPts = Math.abs(Number(spxSpot) - Number(smile.atm_strike));
+    const threshold = tenorKey === 'd1' ? 15 : 25;
+    if (driftPts < threshold) return;
+    const now = Date.now();
+    if (now - state.lastAutoRecenterTs < 90000) return;
+
+    state.autoRecenterInFlight = true;
+    state.lastAutoRecenterTs = now;
+    fetch('/api/recalibrate_25d_skew', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ asset: 'SPX', mode: 'spot' }),
+    })
+      .catch(() => {})
+      .finally(() => {
+        state.autoRecenterInFlight = false;
+      });
+  }
+
   function extractTenorSnapshot(tenorKey, payload, meta) {
     const m = meta || {};
     const pair = m.assetPair || 'SPX';
@@ -1532,15 +1642,15 @@
       const sigP = Number(smile.put_iv) / 100;
       const sigC = Number(smile.call_iv) / 100;
 
-      const kP = (smile.put_strike && smile.put_strike > 0 && smile.put_strike < F)
-        ? Math.log(smile.put_strike / F)
-        : (-0.6745 * sigP * sqrtT + 0.5 * sigP * sigP * T);
-      const kC = (smile.call_strike && smile.call_strike > F)
-        ? Math.log(smile.call_strike / F)
-        : (0.6745 * sigC * sqrtT + 0.5 * sigC * sigC * T);
-
       const hasAtmStrike = typeof smile.atm_strike === 'number' && smile.atm_strike > 0;
       const kAtm = hasAtmStrike ? Math.log(smile.atm_strike / F) : 0;
+
+      const kP = (smile.put_strike && smile.put_strike > 0 && (hasAtmStrike ? smile.put_strike < smile.atm_strike : smile.put_strike < F))
+        ? Math.log(smile.put_strike / F)
+        : (-0.6745 * sigP * sqrtT + 0.5 * sigP * sigP * T);
+      const kC = (smile.call_strike && smile.call_strike > 0 && (hasAtmStrike ? smile.call_strike > smile.atm_strike : smile.call_strike > F))
+        ? Math.log(smile.call_strike / F)
+        : (0.6745 * sigC * sqrtT + 0.5 * sigC * sigC * T);
 
       const points5 = [
         { label: '25Δ Put', k: kP, sig: sigP, weight: 3.0 },
@@ -1562,7 +1672,8 @@
       const add10dLeg = (label, kStrike, ivPct, delVal, midVal, liqFlag, spreadPct, zEst) => {
         if (!(typeof ivPct === 'number' && ivPct > 0)) return;
         const sig = ivPct / 100;
-        const isValidStrike = kStrike && kStrike > 0 && (zEst < 0 ? kStrike < F : kStrike > F);
+        const refBase = hasAtmStrike ? smile.atm_strike : F;
+        const isValidStrike = kStrike && kStrike > 0 && (zEst < 0 ? kStrike < refBase : kStrike > refBase);
         const kLog = isValidStrike ? Math.log(kStrike / F) : (zEst * sig * sqrtT + 0.5 * sig * sig * T);
         const effStrike = isValidStrike ? kStrike : F * Math.exp(kLog);
         const isLiq = liqFlag !== false;
@@ -1752,6 +1863,9 @@
     );
 
     if (hasLiveSmile) {
+      if (!isHistorical && !m.skipAutoRecenter) {
+        maybeAutoRecenterStrikes(spxSpot, smile, tenorKey);
+      }
       const bundle = buildSmileAnchorsBundle(smile, F, defaultDays);
       const modePrefix = isHistorical ? 'Replay' : (isGthSpx ? 'GTH' : 'Live');
       const ptsSuffix = bundle.has5Pt ? '5-Pt' : '25Δ';
@@ -2073,12 +2187,159 @@
     });
   }
 
+  function summarizeModelResult(tenorKey, params, res) {
+    const mfIvPct = res.sigmaMF * 100;
+    const atmIvPct = res.sigmaAtm * 100;
+    const flatLeft = res.pLeftFlat * 100;
+    const flatRight = res.pRightFlat * 100;
+    const smileLeft = res.pLeftSmile * 100;
+    const smileRight = res.pRightSmile * 100;
+    const r2 = (v) => (typeof v === 'number' && Number.isFinite(v)) ? Number(v.toFixed(2)) : null;
+    const r4 = (v) => (typeof v === 'number' && Number.isFinite(v)) ? Number(v.toFixed(4)) : null;
+    const modeK = res.K[res.modeSmileIdx];
+    const modePct = res.pctMove[res.modeSmileIdx];
+    return {
+      tenor: tenorKey.toUpperCase(),
+      days: params.days,
+      F: r2(res.F),
+      atmIv: r2(atmIvPct),
+      normRr: r4(params.normRr),
+      normBf: r4(params.normBf),
+      vixBench: (typeof params.vixBench === 'number' && params.vixBench > 0) ? r2(params.vixBench) : null,
+      vixLabel: params.vixLabel || null,
+      sourceBadge: params.sourceBadge || null,
+      atmMovePct: r2(res.oneSigPct),
+      atmMovePts: Math.round(res.F * res.atmMove),
+      straddle: r2(res.atmStraddle),
+      p16Pct: r2(res.p16Pct),
+      p84Pct: r2(res.p84Pct),
+      p16K: Math.round(res.p16K),
+      p84K: Math.round(res.p84K),
+      p16Pts: Math.round(res.p16Pts),
+      p84Pts: Math.round(res.p84Pts),
+      fullSmileSpanPct: r2(res.fullSmileSpanPct),
+      mfIvPct: r2(mfIvPct),
+      mfVsAtm: r2(mfIvPct - atmIvPct),
+      mfVsBench: (typeof params.vixBench === 'number' && params.vixBench > 0) ? r2(mfIvPct - params.vixBench) : null,
+      modePct: r2(modePct),
+      modeK: Math.round(modeK),
+      modePts: Math.round(modeK - res.F),
+      leftTailPct: r2(smileLeft),
+      leftTailFlatPct: r2(flatLeft),
+      leftTailMult: flatLeft > 0 ? r2(smileLeft / flatLeft) : null,
+      rightTailPct: r2(smileRight),
+      rightTailFlatPct: r2(flatRight),
+      rightTailMult: flatRight > 0 ? r2(smileRight / flatRight) : null,
+      inside1SigPct: r2(res.pInsideSmile * 100),
+      inside1SigFlatPct: r2(res.pInsideFlat * 100),
+      skewness: r2(res.impliedSkewness),
+      exKurtosis: r2(res.excessKurtosis),
+      fitModel: res.fit ? res.fit.model : null,
+      hasButterflyArb: Boolean(res.hasButterflyArb),
+      sviParams: res.fit && (res.fit.model === 'svi' || res.fit.model === 'svi_5pt')
+        ? {
+            u: r4(res.fit.u),
+            v: r4(res.fit.v),
+            r: r4(res.fit.r),
+            m: r4(res.fit.m),
+            s: r4(res.fit.s),
+            rho: r4(res.fit.rho),
+            rmse: typeof res.fit.rmse === 'number' ? r4(res.fit.rmse) : null,
+          }
+        : null,
+      anchors: params.anchors || null,
+      anchors10d: params.anchors10d || null,
+    };
+  }
+
+  function getReportSummary() {
+    const activeRes = runModelWithParams(state);
+    const activeSummary = summarizeModelResult(state.activeTenor || 'd30', state, activeRes);
+    const tenors = {};
+    if (state.lastPayload && state.assetPair !== 'NDX') {
+      const safeMeta = { ...(state.lastMeta || {}), skipAutoRecenter: true };
+      ['d1', 'd9', 'd30', 'd90'].forEach((tKey) => {
+        const snap = extractTenorSnapshot(tKey, state.lastPayload, safeMeta);
+        if (snap) {
+          const p = { ...snap, liveSync: true };
+          const r = runModelWithParams(p);
+          tenors[tKey] = summarizeModelResult(tKey, p, r);
+        }
+      });
+    }
+    return {
+      assetPair: state.assetPair,
+      activeTenor: state.activeTenor,
+      liveSync: state.liveSync,
+      xAxisMode: state.xAxisMode,
+      activeView: activeSummary,
+      tenors,
+    };
+  }
+
+  function getUiSnapshot() {
+    return {
+      activeTenor: state.activeTenor,
+      liveSync: state.liveSync,
+      F: state.F,
+      days: state.days,
+      atmIv: state.atmIv,
+      normRr: state.normRr,
+      normBf: state.normBf,
+      vixBench: state.vixBench,
+      vixLabel: state.vixLabel,
+      spotHint: state.spotHint,
+      sourceBadge: state.sourceBadge,
+      anchors: state.anchors,
+      anchors10d: state.anchors10d,
+      wing10Meta: state.wing10Meta,
+      liveAnchorMeta: state.liveAnchorMeta,
+      customExpirySlot: state.customExpirySlot,
+    };
+  }
+
+  function renderTenorForReport(tenorKey) {
+    if (!state.initialized || !state.lastPayload || state.assetPair === 'NDX') return false;
+    const snap = extractTenorSnapshot(tenorKey, state.lastPayload, { ...(state.lastMeta || {}), skipAutoRecenter: true });
+    if (!snap) return false;
+    state.activeTenor = tenorKey;
+    state.liveSync = true;
+    state.F = snap.F;
+    state.days = snap.days;
+    state.atmIv = snap.atmIv;
+    state.normRr = snap.normRr;
+    state.normBf = snap.normBf;
+    state.vixBench = snap.vixBench;
+    state.vixLabel = snap.vixLabel;
+    state.spotHint = snap.spotHint || 'Carry-adjusted forward (r=4.5%, q=1.3%)';
+    state.anchors = snap.anchors;
+    state.anchors10d = snap.anchors10d || null;
+    state.wing10Meta = snap.wing10Meta || null;
+    state.liveAnchorMeta = snap.liveAnchorMeta;
+    state.sourceBadge = snap.sourceBadge;
+    syncForwardBounds(state.F);
+    updateAll();
+    return true;
+  }
+
+  function restoreUiSnapshot(saved) {
+    if (!saved || !state.initialized) return;
+    Object.assign(state, saved);
+    state.lastSyncSig = '';
+    syncForwardBounds(state.F);
+    updateAll();
+  }
+
   window.OvervixProbDist = {
     init,
     updateFromDashboard,
     inspectTenor,
     inspectExpirySlot,
     resize,
+    getReportSummary,
+    getUiSnapshot,
+    renderTenorForReport,
+    restoreUiSnapshot,
     // Expose pure math helpers for diagnostics/testing if needed
     _fitSVI3Point: fitSVI3Point,
     _runModel: runModel,
