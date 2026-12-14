@@ -7189,6 +7189,23 @@ async def broadcast_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global background_broadcast_task
+    loop = asyncio.get_running_loop()
+    prev_handler = loop.get_exception_handler()
+
+    def _proactor_safe_exception_handler(lp, context):
+        exc = context.get("exception")
+        handle_repr = str(context.get("handle", "")) + " " + str(context.get("message", ""))
+        if isinstance(exc, OSError) and "_ProactorBasePipeTransport._call_connection_lost" in handle_repr:
+            winerr = getattr(exc, "winerror", None)
+            if isinstance(exc, ConnectionResetError) or winerr in (10054, 10053, 10038):
+                return
+        if prev_handler is not None:
+            prev_handler(lp, context)
+        else:
+            lp.default_exception_handler(context)
+
+    loop.set_exception_handler(_proactor_safe_exception_handler)
+
     print("\n" + "=" * 65)
     print("STARTING OVERVIX & VIX/VIX3M UNIFIED DASHBOARD")
     print("=" * 65)
