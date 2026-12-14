@@ -413,7 +413,7 @@ body {
   cursor: pointer !important;
 }
 #eq-ribbon-rot-chart .nsewdrag {
-  cursor: default !important;
+  cursor: crosshair !important;
 }
 @media (max-height: 700px) {
   #card-panel-eq-ribbon.chart-card-fullscreen {

@@ -28,7 +28,8 @@
     xScaleMode: 'cat', // 'cat' | 'sqrt'
     rrMetric: 'raw', // 'raw' | 'norm'
     show10dWings: false,
-    ghostMode: '2h', // 'off' | '1h' | '2h' | 'open'
+    ghostMode: '2h', // 'off' | '1h' | '2h' | 'open' | 'custom'
+    customRefTs: null,
     showRotationPanel: true,
     rotSegment: null, // null -> auto-follow Playbook leader ('1_9' | '9_30' | '30_90')
     assetPair: 'SPX',
@@ -42,6 +43,9 @@
     lastRenderedRows: [],
     lastRenderedX: [],
     lastInspectClickTs: 0,
+    lastRotRenderedSamples: [],
+    lastRotRenderedXMs: [],
+    lastRotClickTs: 0,
     rotHistorySamples: [],
     rotHistorySessionDate: '',
     rotHistoryLastFetchTs: 0,
@@ -74,6 +78,7 @@
       'btn-ribbon-ghost-1h',
       'btn-ribbon-ghost-2h',
       'btn-ribbon-ghost-open',
+      'btn-ribbon-ghost-custom',
       'btn-ribbon-toggle-rot',
       'eq-ribbon-rot-panel',
       'btn-rot-seg-1_9',
@@ -259,9 +264,117 @@
     }
   }
 
+  function formatEtHHMM(epochSec) {
+    const et = formatEtDateTime(epochSec);
+    return et && et.length >= 16 ? et.slice(11, 16) : '--:--';
+  }
+
+  function parsePlotlyDateX(val) {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && val.trim()) {
+      const norm = val.trim().replace(' ', 'T');
+      const ms = Date.parse(norm.endsWith('Z') ? norm : `${norm}Z`);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    return null;
+  }
+
+  function getActiveSamplesPool(rot) {
+    if (rot && rot.history_api && state.rotHistorySamples.length >= 1) {
+      return state.rotHistorySamples;
+    }
+    if (state.rotHistorySamples.length >= 1) {
+      return state.rotHistorySamples;
+    }
+    return state.clientFallbackSamples;
+  }
+
+  function findRotationSampleByTs(targetTs, rot = null) {
+    if (!isFiniteNum(targetTs)) return null;
+    const pool = getActiveSamplesPool(rot);
+    if (!pool || pool.length === 0) return null;
+    let best = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < pool.length; i += 1) {
+      const s = pool[i];
+      if (!s || !isFiniteNum(s.ts)) continue;
+      const dist = Math.abs(Number(s.ts) - Number(targetTs));
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  function setCustomReference(tsVal) {
+    if (!isFiniteNum(tsVal)) return;
+    const now = Date.now();
+    if (now - state.lastRotClickTs < 180) return;
+    state.lastRotClickTs = now;
+    state.customRefTs = Number(tsVal);
+    state.ghostMode = 'custom';
+    renderAll(true);
+  }
+
+  function clearCustomReference(nextMode = '2h') {
+    state.customRefTs = null;
+    state.ghostMode = nextMode || '2h';
+    renderAll(true);
+  }
+
   function resolveGhostOverlay(surface, rot, mode) {
     if (!mode || mode === 'off' || !rot || !rot.available || !surface || surface.rows.length < 2) {
       return null;
+    }
+
+    if (mode === 'custom') {
+      const sample = findRotationSampleByTs(state.customRefTs, rot);
+      if (!sample) return null;
+      const hhmm = formatEtHHMM(sample.ts);
+
+      const exactByKey = {};
+      surface.rows.forEach((r) => {
+        const p = Number(sample[`${r.key}_put`]);
+        const a = Number(sample[`${r.key}_atm`]);
+        const c = Number(sample[`${r.key}_call`]);
+        if (!isFinitePos(p) || !isFinitePos(a) || !isFinitePos(c)) return;
+        const rawRr = p - c;
+        const normRr = a > 0 ? rawRr / a : null;
+        const butterfly = 0.5 * (p + c) - a;
+        const normBf = a > 0 ? butterfly / a : null;
+        exactByKey[r.key] = { key: r.key, putIv: p, atmIv: a, callIv: c, rawRr, normRr, butterfly, normBf };
+      });
+      if (Object.keys(exactByKey).length >= 2) {
+        return { mode, exactIv: true, label: `${hhmm} ET`, ageMin: null, byKey: exactByKey };
+      }
+
+      const r30c = surface.rows.find((r) => r.key === 'd30');
+      if (!r30c) return null;
+      const sVal = (k) => (isFiniteNum(sample[k]) ? Number(sample[k]) : null);
+      const legFromSlopes = (cur30, s19, s930, s3090) => {
+        const d9 = isFiniteNum(s930) ? (cur30 + s930) : null;
+        const d1 = (d9 !== null && isFiniteNum(s19)) ? (d9 + s19) : null;
+        const d90 = isFiniteNum(s3090) ? (cur30 - s3090) : null;
+        return { d1, d9, d30: cur30, d90 };
+      };
+      const pMap = legFromSlopes(r30c.putIv, sVal('put_1_9'), sVal('put_9_30'), sVal('put_30_90'));
+      const aMap = legFromSlopes(r30c.atmIv, sVal('atm_1_9'), sVal('atm_9_30'), sVal('atm_30_90'));
+      const cMap = legFromSlopes(r30c.callIv, sVal('call_1_9'), sVal('call_9_30'), sVal('call_30_90'));
+      const anchByKey = {};
+      surface.rows.forEach((r) => {
+        const p = pMap[r.key];
+        const a = aMap[r.key];
+        const c = cMap[r.key];
+        if (!isFinitePos(p) || !isFinitePos(a) || !isFinitePos(c)) return;
+        const rawRr = p - c;
+        const normRr = a > 0 ? rawRr / a : null;
+        const butterfly = 0.5 * (p + c) - a;
+        const normBf = a > 0 ? butterfly / a : null;
+        anchByKey[r.key] = { key: r.key, putIv: p, atmIv: a, callIv: c, rawRr, normRr, butterfly, normBf };
+      });
+      if (Object.keys(anchByKey).length < 2) return null;
+      return { mode, exactIv: false, label: `${hhmm} Tilt (30D-anch)`, ageMin: null, byKey: anchByKey };
     }
 
     const snaps = rot.snapshots || null;
@@ -355,7 +468,7 @@
     const rotSig = rot
       ? `${rot.available ? 1 : 0}:${rot.sample_count || 0}:${rot.max_abs_delta || 0}:${rot.dominant_metric || ''}:${rot.history_api ? 1 : 0}`
       : '0';
-    return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${state.ghostMode}|${state.showRotationPanel ? 1 : 0}|${seg}|${surface.isGth ? 1 : 0}|${rowSig}|${rotSig}|h${state.rotHistorySamples.length}|c${state.clientFallbackSamples.length}`;
+    return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${state.ghostMode}|${state.customRefTs || 0}|${state.showRotationPanel ? 1 : 0}|${seg}|${surface.isGth ? 1 : 0}|${rowSig}|${rotSig}|h${state.rotHistorySamples.length}|c${state.clientFallbackSamples.length}`;
   }
 
   function syncToggleButtons(surface, rot) {
@@ -394,6 +507,13 @@
         active ? activeCls : 'text-slate-400 hover:text-white border border-transparent'
       }`;
     });
+    if (els['btn-ribbon-ghost-custom']) {
+      const isCustom = state.ghostMode === 'custom' && isFiniteNum(state.customRefTs);
+      els['btn-ribbon-ghost-custom'].classList.toggle('hidden', !isCustom);
+      if (isCustom) {
+        els['btn-ribbon-ghost-custom'].textContent = `@ ${formatEtHHMM(state.customRefTs)} ×`;
+      }
+    }
 
     if (els['btn-ribbon-toggle-rot']) {
       els['btn-ribbon-toggle-rot'].className = `px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold transition cursor-pointer whitespace-nowrap border ${
@@ -1299,6 +1419,99 @@
       });
   }
 
+  function bindRotPlotClick(el) {
+    if (!el || el._eqRotPlotClickBound || typeof el.on !== 'function') return;
+    el._eqRotPlotClickBound = true;
+    el.on('plotly_click', (evt) => {
+      const pts = evt && Array.isArray(evt.points) ? evt.points : [];
+      for (let i = 0; i < pts.length; i += 1) {
+        const pt = pts[i];
+        const tsCustom = pt && isFiniteNum(pt.customdata) ? Number(pt.customdata) : null;
+        if (tsCustom !== null) {
+          setCustomReference(tsCustom);
+          return;
+        }
+        const xMs = pt ? parsePlotlyDateX(pt.x) : null;
+        if (xMs !== null && state.lastRotRenderedSamples.length) {
+          let bestIdx = -1;
+          let bestDist = Infinity;
+          for (let j = 0; j < state.lastRotRenderedXMs.length; j += 1) {
+            const d = Math.abs(state.lastRotRenderedXMs[j] - xMs);
+            if (d < bestDist) {
+              bestDist = d;
+              bestIdx = j;
+            }
+          }
+          if (bestIdx !== -1 && state.lastRotRenderedSamples[bestIdx]) {
+            setCustomReference(state.lastRotRenderedSamples[bestIdx].ts);
+            return;
+          }
+        }
+      }
+    });
+  }
+
+  function bindRotContainerClick(el) {
+    if (!el || el._eqRotDomClickBound) return;
+    el._eqRotDomClickBound = true;
+    let downX = 0;
+    let downY = 0;
+    let pointerActive = false;
+
+    el.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) {
+        pointerActive = false;
+        return;
+      }
+      pointerActive = true;
+      downX = e.clientX;
+      downY = e.clientY;
+    });
+
+    el.addEventListener('click', (e) => {
+      if (pointerActive && Math.hypot(e.clientX - downX, e.clientY - downY) > 6) {
+        pointerActive = false;
+        return;
+      }
+      pointerActive = false;
+
+      if (e.target && typeof e.target.closest === 'function' && e.target.closest('.legend, .legendtoggle, .modebar, button')) {
+        return;
+      }
+      if (!state.lastRotRenderedSamples.length || !state.lastRotRenderedXMs.length) return;
+
+      const fl = el._fullLayout;
+      const xaxis = fl && fl.xaxis;
+      const yaxis = fl && fl.yaxis;
+      if (!xaxis || !yaxis || typeof xaxis.p2d !== 'function') return;
+
+      const svgEl = el.querySelector('.main-svg') || el;
+      const rect = svgEl.getBoundingClientRect();
+      const relX = e.clientX - rect.left - xaxis._offset;
+      const relY = e.clientY - rect.top - yaxis._offset;
+      if (relX < -10 || relX > xaxis._length + 10 || relY < -10 || relY > yaxis._length + 24) {
+        return;
+      }
+
+      const rawX = xaxis.p2d(relX);
+      const xMs = parsePlotlyDateX(rawX);
+      if (xMs === null) return;
+
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < state.lastRotRenderedXMs.length; i += 1) {
+        const d = Math.abs(state.lastRotRenderedXMs[i] - xMs);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx !== -1 && state.lastRotRenderedSamples[bestIdx]) {
+        setCustomReference(state.lastRotRenderedSamples[bestIdx].ts);
+      }
+    });
+  }
+
   function renderRotationChart(rot) {
     const chartEl = els['eq-ribbon-rot-chart'];
     if (!chartEl || typeof Plotly === 'undefined' || !state.showRotationPanel) return;
@@ -1317,6 +1530,8 @@
     const atmArr = [];
     const callArr = [];
     const tsNums = [];
+    const xMsArr = [];
+    const validSamples = [];
 
     (samples || []).forEach((s) => {
       if (!s || !isFiniteNum(s.ts)) return;
@@ -1324,15 +1539,23 @@
       const aVal = isFiniteNum(s[atmKey]) ? Number(s[atmKey]) : null;
       const cVal = isFiniteNum(s[callKey]) ? Number(s[callKey]) : null;
       if (pVal === null && aVal === null && cVal === null) return;
-      tsNums.push(Number(s.ts));
-      xArr.push(formatEtDateTime(Number(s.ts)));
+      const tsNum = Number(s.ts);
+      const etStr = formatEtDateTime(tsNum);
+      const msVal = parsePlotlyDateX(etStr);
+      tsNums.push(tsNum);
+      xArr.push(etStr);
+      xMsArr.push(msVal !== null ? msVal : tsNum * 1000);
+      validSamples.push(s);
       putArr.push(pVal);
       atmArr.push(aVal);
       callArr.push(cVal);
     });
 
     if (xArr.length === 0) {
+      state.lastRotRenderedSamples = [];
+      state.lastRotRenderedXMs = [];
       Plotly.purge(chartEl);
+      chartEl._eqRotPlotClickBound = false;
       if (els['eq-ribbon-rot-meta']) {
         els['eq-ribbon-rot-meta'].textContent = state.isHistorical
           ? `${segLabel} · Historical replay (live 25Δ history unavailable)`
@@ -1340,6 +1563,9 @@
       }
       return;
     }
+
+    state.lastRotRenderedSamples = validSamples;
+    state.lastRotRenderedXMs = xMsArr;
 
     const validVals = [...putArr, ...atmArr, ...callArr].filter(isFiniteNum);
     const minY = validVals.length ? Math.min(...validVals, 0) : -1;
@@ -1426,7 +1652,82 @@
 
     const firstTs = tsNums[0];
     const lastTs = tsNums[tsNums.length - 1];
-    if (lastTs - firstTs >= 900) {
+    const customSample = (state.ghostMode === 'custom' && isFiniteNum(state.customRefTs))
+      ? findRotationSampleByTs(state.customRefTs, rot)
+      : null;
+
+    if (customSample) {
+      const xRef = formatEtDateTime(customSample.ts);
+      const refHhmm = formatEtHHMM(customSample.ts);
+      shapes.push({
+        type: 'line',
+        xref: 'x',
+        x0: xRef,
+        x1: xRef,
+        yref: 'paper',
+        y0: 0,
+        y1: 1,
+        line: { color: 'rgba(251, 191, 36, 0.85)', width: 1.8, dash: 'dash' },
+      });
+      annotations.push({
+        xref: 'x',
+        x: xRef,
+        xanchor: 'left',
+        yref: 'paper',
+        y: 0.98,
+        yanchor: 'top',
+        text: ` Ref ${refHhmm}`,
+        showarrow: false,
+        font: { family: 'monospace', size: 9.5, color: '#fcd34d' },
+      });
+    } else if (state.ghostMode === '1h' && lastTs - firstTs >= 900) {
+      const target1h = Math.max(firstTs, lastTs - 3600);
+      const x1h = formatEtDateTime(target1h);
+      shapes.push({
+        type: 'line',
+        xref: 'x',
+        x0: x1h,
+        x1: x1h,
+        yref: 'paper',
+        y0: 0,
+        y1: 1,
+        line: { color: 'rgba(45, 212, 191, 0.55)', width: 1.3, dash: 'dash' },
+      });
+      annotations.push({
+        xref: 'x',
+        x: x1h,
+        xanchor: 'left',
+        yref: 'paper',
+        y: 0.98,
+        yanchor: 'top',
+        text: target1h > firstTs + 120 ? ' -1h' : ' Start',
+        showarrow: false,
+        font: { family: 'monospace', size: 9.5, color: '#5eead4' },
+      });
+    } else if (state.ghostMode === 'open' && lastTs - firstTs >= 60) {
+      const xOpen = formatEtDateTime(firstTs);
+      shapes.push({
+        type: 'line',
+        xref: 'x',
+        x0: xOpen,
+        x1: xOpen,
+        yref: 'paper',
+        y0: 0,
+        y1: 1,
+        line: { color: 'rgba(45, 212, 191, 0.55)', width: 1.3, dash: 'dash' },
+      });
+      annotations.push({
+        xref: 'x',
+        x: xOpen,
+        xanchor: 'left',
+        yref: 'paper',
+        y: 0.98,
+        yanchor: 'top',
+        text: ' Open',
+        showarrow: false,
+        font: { family: 'monospace', size: 9.5, color: '#5eead4' },
+      });
+    } else if (lastTs - firstTs >= 900) {
       const target2h = Math.max(firstTs, lastTs - 7200);
       const x2h = formatEtDateTime(target2h);
       shapes.push({
@@ -1462,6 +1763,7 @@
         connectgaps: true,
         line: { color: '#fb7185', width: 2.2 },
         marker: { color: '#fb7185', size: 6 },
+        customdata: tsNums,
         hovertemplate: '25Δ Put: <b>%{y:+.2f} pt</b><extra></extra>',
       },
       {
@@ -1473,6 +1775,7 @@
         connectgaps: true,
         line: { color: '#34d399', width: 1.9, dash: 'dash' },
         marker: { color: '#34d399', size: 5 },
+        customdata: tsNums,
         hovertemplate: 'ATM: <b>%{y:+.2f} pt</b><extra></extra>',
       },
       {
@@ -1484,9 +1787,44 @@
         connectgaps: true,
         line: { color: '#22d3ee', width: 2.2 },
         marker: { color: '#22d3ee', size: 6 },
+        customdata: tsNums,
         hovertemplate: '25Δ Call: <b>%{y:+.2f} pt</b><extra></extra>',
       },
     ];
+
+    if (customSample) {
+      const refXStr = formatEtDateTime(customSample.ts);
+      const markX = [];
+      const markY = [];
+      const markColor = [];
+      [
+        [putKey, '#fb7185'],
+        [atmKey, '#34d399'],
+        [callKey, '#22d3ee'],
+      ].forEach(([mk, clr]) => {
+        if (isFiniteNum(customSample[mk])) {
+          markX.push(refXStr);
+          markY.push(Number(customSample[mk]));
+          markColor.push(clr);
+        }
+      });
+      if (markX.length > 0) {
+        traces.push({
+          x: markX,
+          y: markY,
+          name: 'Pinned Ref',
+          showlegend: false,
+          type: 'scatter',
+          mode: 'markers',
+          marker: {
+            size: 9,
+            color: markColor,
+            line: { color: '#fbbf24', width: 2 },
+          },
+          hoverinfo: 'skip',
+        });
+      }
+    }
 
     const layout = {
       autosize: true,
@@ -1533,7 +1871,9 @@
       annotations,
     };
 
-    Plotly.react(chartEl, traces, layout, { responsive: true, displayModeBar: false, scrollZoom: false, doubleClick: false });
+    bindRotContainerClick(chartEl);
+    Promise.resolve(Plotly.react(chartEl, traces, layout, { responsive: true, displayModeBar: false, scrollZoom: false, doubleClick: false }))
+      .then(() => bindRotPlotClick(chartEl));
 
     if (els['eq-ribbon-rot-meta']) {
       const maxD = rot && isFiniteNum(rot.max_abs_delta) ? Number(rot.max_abs_delta).toFixed(2) : '--';
@@ -1541,7 +1881,10 @@
       const srcStr = isArchive
         ? `${rot.sample_count || xArr.length}m archive`
         : 'Open → -2h → Live (restart server for full 1m archive)';
-      els['eq-ribbon-rot-meta'].textContent = `${segLabel} · ${srcStr} · Max Δ ${maxD} · Rng ${maxR}`;
+      const refHint = customSample
+        ? `Ref ${formatEtHHMM(customSample.ts)} ET`
+        : 'Click chart to set ref';
+      els['eq-ribbon-rot-meta'].textContent = `${segLabel} · ${srcStr} · Max Δ ${maxD} · Rng ${maxR} · ${refHint}`;
     }
   }
 
@@ -1598,6 +1941,26 @@
       }" title="Show ${seg.label} on Intraday Slope Rotation chart">${seg.label}</button>`;
     }).join('');
 
+    const customSample = (state.ghostMode === 'custom' && isFiniteNum(state.customRefTs))
+      ? findRotationSampleByTs(state.customRefTs, rot)
+      : null;
+    const snap1hSlopes = (state.ghostMode === '1h' && rot.snapshots && rot.snapshots['1h'] && rot.snapshots['1h'].slopes)
+      ? rot.snapshots['1h'].slopes
+      : null;
+
+    let refModeLabel = 'Δ2h';
+    let footerRefNote = '+ Front bid / − Front crush';
+    if (customSample) {
+      refModeLabel = 'ΔRef';
+      footerRefNote = `Δ vs ${formatEtHHMM(customSample.ts)} ET (pinned)`;
+    } else if (state.ghostMode === '1h' && snap1hSlopes) {
+      refModeLabel = 'Δ1h';
+      footerRefNote = 'Δ vs 1h ago';
+    } else if (state.ghostMode === 'open') {
+      refModeLabel = 'ΔOpn';
+      footerRefNote = 'Δ vs Session Open';
+    }
+
     const deltaRows = [
       { key: 'put', label: '25Δ Put', labelCls: 'text-rose-300' },
       { key: 'atm', label: 'ATM', labelCls: 'text-emerald-300' },
@@ -1606,20 +1969,34 @@
       const cells = ROT_SEGMENTS.map((seg) => {
         const mk = `${dRow.key}_${seg.key}`;
         const m = metrics[mk] || {};
-        const curVal = isFiniteNum(m.current) ? fmtSigned(Number(m.current), 2) : '--';
-        const d2h = isFiniteNum(m.delta_2h) ? Number(m.delta_2h) : (isFiniteNum(m.session_delta) ? Number(m.session_delta) : null);
-        const d2hTxt = isFiniteNum(d2h) ? `Δ2h ${fmtSigned(d2h, 2)}` : 'Δ2h --';
+        const curNum = isFiniteNum(m.current) ? Number(m.current) : null;
+        const curVal = curNum !== null ? fmtSigned(curNum, 2) : '--';
+
+        let refDelta = null;
+        if (customSample && curNum !== null && isFiniteNum(customSample[mk])) {
+          refDelta = curNum - Number(customSample[mk]);
+        } else if (state.ghostMode === '1h' && snap1hSlopes && curNum !== null && isFiniteNum(snap1hSlopes[mk])) {
+          refDelta = curNum - Number(snap1hSlopes[mk]);
+        } else if (state.ghostMode === 'open') {
+          refDelta = isFiniteNum(m.session_delta) ? Number(m.session_delta) : null;
+        } else {
+          refDelta = isFiniteNum(m.delta_2h)
+            ? Number(m.delta_2h)
+            : (isFiniteNum(m.session_delta) ? Number(m.session_delta) : null);
+        }
+
+        const refTxt = isFiniteNum(refDelta) ? `${refModeLabel} ${fmtSigned(refDelta, 2)}` : `${refModeLabel} --`;
         const dSessTxt = isFiniteNum(m.session_delta) ? fmtSigned(Number(m.session_delta), 1) : '--';
         const rngTxt = isFiniteNum(m.intraday_range) ? Number(m.intraday_range).toFixed(1) : '--';
         const isDom = mk === domKey;
         const isAct = seg.key === activeSeg;
-        const tone = shiftCellTone(d2h, isAct, isDom);
-        return `<button type="button" data-matrix-seg="${seg.key}" class="text-left rounded-lg border px-2 py-1.5 transition hover:brightness-110 cursor-pointer ${tone.cls}" title="${m.label || mk}&#10;Current: ${curVal}&#10;2h Shift: ${d2hTxt}&#10;Session Shift: ${dSessTxt}&#10;Intraday Range: ${rngTxt}">
+        const tone = shiftCellTone(refDelta, isAct, isDom);
+        return `<button type="button" data-matrix-seg="${seg.key}" class="text-left rounded-lg border px-2 py-1.5 transition hover:brightness-110 cursor-pointer ${tone.cls}" title="${m.label || mk}&#10;Current: ${curVal}&#10;Ref Shift: ${refTxt}&#10;Session Shift: ${dSessTxt}&#10;Intraday Range: ${rngTxt}">
           <div class="flex items-center justify-between gap-1">
             <span class="font-bold text-slate-100 text-[11px]">${curVal}</span>
             ${isDom ? '<span class="text-emerald-300 text-[9px]" title="Playbook Dominant Shift">★</span>' : ''}
           </div>
-          <div class="text-[9.5px] font-semibold ${tone.txt}">${d2hTxt}</div>
+          <div class="text-[9.5px] font-semibold ${tone.txt}">${refTxt}</div>
           <div class="text-[8.5px] text-slate-400">S:${dSessTxt} · R:${rngTxt}</div>
         </button>`;
       }).join('');
@@ -1636,7 +2013,7 @@
         ${deltaRows}
       </div>
       <div class="mt-2 pt-1.5 border-t border-slate-800/70 flex items-center justify-between text-[9px] text-slate-500">
-        <span>+ Front bid / − Front crush</span>
+        <span>${footerRefNote}</span>
         <span>Click col to plot</span>
       </div>
     `;
@@ -1735,6 +2112,7 @@
 
   function inspectRotation(dominantMetric = null) {
     if (!state.initialized) init();
+    state.customRefTs = null;
     state.ghostMode = '2h';
     state.showRotationPanel = true;
     const parsedSeg = parseSegmentFromMetric(dominantMetric);
@@ -1752,6 +2130,7 @@
     bindContainerClick(els['eq-ribbon-iv-chart']);
     bindContainerClick(els['eq-ribbon-rr-chart']);
     bindContainerClick(els['eq-ribbon-bf-chart']);
+    bindRotContainerClick(els['eq-ribbon-rot-chart']);
     if (els['btn-ribbon-scale-cat']) {
       els['btn-ribbon-scale-cat'].addEventListener('click', () => {
         if (state.xScaleMode !== 'cat') {
@@ -1795,12 +2174,16 @@
       const btn = els[`btn-ribbon-ghost-${m}`];
       if (!btn) return;
       btn.addEventListener('click', () => {
-        if (state.ghostMode !== m) {
-          state.ghostMode = m;
-          renderAll(true);
+        if (state.ghostMode !== m || state.customRefTs !== null) {
+          clearCustomReference(m);
         }
       });
     });
+    if (els['btn-ribbon-ghost-custom']) {
+      els['btn-ribbon-ghost-custom'].addEventListener('click', () => {
+        clearCustomReference('2h');
+      });
+    }
     if (els['btn-ribbon-toggle-rot']) {
       els['btn-ribbon-toggle-rot'].addEventListener('click', () => {
         state.showRotationPanel = !state.showRotationPanel;
