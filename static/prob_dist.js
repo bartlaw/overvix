@@ -999,11 +999,11 @@
 
     const smileLayout = {
       autosize: true,
-      height: getChartH(els['prob-smile-chart'], 245),
+      height: getChartH(els['prob-smile-chart'], 380),
       paper_bgcolor: 'rgba(0,0,0,0)',
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
-      margin: { t: 24, r: 16, b: 32, l: 54 },
+      margin: { t: 54, r: 12, b: 44, l: 48 },
       hovermode: 'x unified',
       hoverlabel: {
         bgcolor: '#131a2a',
@@ -1011,6 +1011,11 @@
         font: { family: 'monospace', size: 11, color: '#f1f5f9' },
       },
       xaxis: {
+        title: {
+          text: isPct ? '% Move from Forward' : `${state.assetPair} Price Level (K)`,
+          font: { size: 11, color: '#cbd5e1' },
+          standoff: 8,
+        },
         range: [xMinView, xMaxView],
         ticksuffix: isPct ? '%' : '',
         gridcolor: '#162032',
@@ -1029,8 +1034,9 @@
       legend: {
         orientation: 'h',
         x: 0,
-        y: 1.16,
-        font: { size: 10.5, color: '#cbd5e1' },
+        y: 1.07,
+        yanchor: 'bottom',
+        font: { size: 9.5, color: '#cbd5e1' },
         bgcolor: 'rgba(0,0,0,0)',
       },
       shapes: smileShapes,
@@ -1215,7 +1221,7 @@
 
     const pdfLayout = {
       autosize: true,
-      height: getChartH(els['prob-pdf-chart'], 375),
+      height: getChartH(els['prob-pdf-chart'], 380),
       paper_bgcolor: 'rgba(0,0,0,0)',
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
@@ -1389,7 +1395,9 @@
     if (els['prob-smile-meta']) {
       const modeStr = state.liveSync ? `${state.assetPair} ${state.activeTenor.toUpperCase()} SVI Calibration` : 'Manual What-If Smile';
       const has5pt = Boolean(state.liveSync && state.wing10Meta && state.wing10Meta.activeCount > 0);
-      els['prob-smile-meta'].textContent = `${modeStr} · ${has5pt ? '10Δ / 25Δ / ATM · 5-Pt Fit' : '25Δ Put / ATM / 25Δ Call'}`;
+      const metaText = `${modeStr} · ${has5pt ? '10Δ / 25Δ / ATM · 5-Pt Fit' : '25Δ Put / ATM / 25Δ Call'}`;
+      els['prob-smile-meta'].textContent = metaText;
+      els['prob-smile-meta'].title = metaText;
     }
   }
 
@@ -1893,8 +1901,24 @@
     state.assetPair = meta.assetPair || 'SPX';
     state.lastGthEnabled = nextGthEnabled;
 
+    const isNdx = state.assetPair === 'NDX';
+    if (els['card-panel-prob-dist']) {
+      els['card-panel-prob-dist'].classList.toggle('hidden', isNdx);
+    }
+    if (isNdx) {
+      if (state.pendingTimer) {
+        clearTimeout(state.pendingTimer);
+        state.pendingTimer = null;
+      }
+      return;
+    }
+
     if (prevPair !== state.assetPair && state.assetPair === 'NDX' && state.activeTenor === 'expiry') {
       state.activeTenor = 'd30';
+    }
+
+    if (prevPair === 'NDX' && !isNdx) {
+      requestAnimationFrame(() => resize());
     }
 
     if (!state.liveSync) return;
@@ -1941,8 +1965,8 @@
     if (typeof Plotly === 'undefined') return;
     const isFs = Boolean(els['card-panel-prob-dist'] && els['card-panel-prob-dist'].classList.contains('chart-card-fullscreen'));
     [
-      ['prob-smile-chart', 245],
-      ['prob-pdf-chart', 375],
+      ['prob-smile-chart', 380],
+      ['prob-pdf-chart', 380],
     ].forEach(([id, defH]) => {
       const el = document.getElementById(id);
       if (!el || !el.data) return;

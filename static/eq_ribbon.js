@@ -1,7 +1,8 @@
 /**
  * Overvix Equal-Delta Term Structure & Volatility Ribbon Module (SPX-Only)
- * Visualizes 1D / 9D / 30D / 90D equal-delta IV curves (25Δ Put, ATM, 25Δ Call)
- * with shaded Put-Call smile ribbon, 25Δ Risk Reversal sub-chart, and Calendar Spreads.
+ * Visualizes 1D / 9D / 30D / 90D equal-delta IV curves (25Δ Put, ATM, 25Δ Call),
+ * 25Δ Risk Reversal skew, and 25Δ Butterfly curvature side-by-side (1/3 each),
+ * plus Calendar Spreads across tenors.
  */
 (function () {
   'use strict';
@@ -9,10 +10,10 @@
   const LIVE_THROTTLE_MS = 900;
 
   const TENOR_DEFS = [
-    { key: 'd1', label: '1D', sub: 'Overnight Event', defaultDte: 1 },
-    { key: 'd9', label: '9D', sub: 'Weekly', defaultDte: 9 },
-    { key: 'd30', label: '30D', sub: 'Standard', defaultDte: 30 },
-    { key: 'd90', label: '90D', sub: 'Quarterly', defaultDte: 90 },
+    { key: 'd1', label: '1D', sub: 'O/N', defaultDte: 1 },
+    { key: 'd9', label: '9D', sub: 'Wkly', defaultDte: 9 },
+    { key: 'd30', label: '30D', sub: 'Std', defaultDte: 30 },
+    { key: 'd90', label: '90D', sub: 'Qtr', defaultDte: 90 },
   ];
 
   const state = {
@@ -28,6 +29,9 @@
     lastSig: '',
     lastRenderTs: 0,
     pendingTimer: null,
+    lastRenderedRows: [],
+    lastRenderedX: [],
+    lastInspectClickTs: 0,
   };
 
   const els = {};
@@ -41,6 +45,9 @@
       'eq-ribbon-rr-title',
       'eq-ribbon-rr-meta',
       'eq-ribbon-rr-chart',
+      'eq-ribbon-bf-title',
+      'eq-ribbon-bf-meta',
+      'eq-ribbon-bf-chart',
       'eq-ribbon-spreads-bar',
       'btn-ribbon-scale-cat',
       'btn-ribbon-scale-sqrt',
@@ -118,6 +125,9 @@
       const butterfly = isFiniteNum(obj.butterfly)
         ? Number(obj.butterfly)
         : (0.5 * (putIv + callIv) - atmIv);
+      const normBf = isFiniteNum(obj.norm_bf)
+        ? Number(obj.norm_bf)
+        : (atmIv > 0 ? butterfly / atmIv : null);
 
       rows.push({
         key: def.key,
@@ -132,6 +142,7 @@
         rawRr,
         normRr,
         butterfly,
+        normBf,
         putStrike: isFinitePos(obj.put_strike) ? Number(obj.put_strike) : null,
         atmStrike: isFinitePos(obj.atm_strike) ? Number(obj.atm_strike) : null,
         callStrike: isFinitePos(obj.call_strike) ? Number(obj.call_strike) : null,
@@ -158,6 +169,7 @@
         atm: a.atmIv - b.atmIv,
         call: a.callIv - b.callIv,
         rr: a.rawRr - b.rawRr,
+        bf: a.butterfly - b.butterfly,
       });
     }
 
@@ -173,7 +185,7 @@
 
   function computeSurfaceSig(surface) {
     const rowSig = surface.rows
-      .map((r) => `${r.key}:${r.dte}:${r.putIv.toFixed(2)}:${r.atmIv.toFixed(2)}:${r.callIv.toFixed(2)}:${r.rawRr.toFixed(2)}:${r.put10Iv || 0}:${r.call10Iv || 0}`)
+      .map((r) => `${r.key}:${r.dte}:${r.putIv.toFixed(2)}:${r.atmIv.toFixed(2)}:${r.callIv.toFixed(2)}:${r.rawRr.toFixed(2)}:${r.butterfly.toFixed(2)}:${r.put10Iv || 0}:${r.call10Iv || 0}`)
       .join('|');
     return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${surface.isGth ? 1 : 0}|${rowSig}`;
   }
@@ -234,8 +246,13 @@
 
     if (els['eq-ribbon-rr-title']) {
       els['eq-ribbon-rr-title'].textContent = isRaw
-        ? '25Δ Risk Reversal (Put − Call Skew)'
-        : 'Normalized 25Δ Risk Reversal (RR / ATM IV)';
+        ? '25Δ Risk Reversal (Skew)'
+        : 'Norm 25Δ RR (RR / ATM)';
+    }
+    if (els['eq-ribbon-bf-title']) {
+      els['eq-ribbon-bf-title'].textContent = isRaw
+        ? '25Δ Butterfly (Curvature)'
+        : 'Norm 25Δ BF (BF / ATM)';
     }
   }
 
@@ -250,10 +267,15 @@
       return;
     }
 
-    const fmtSpreadMetric = (lbl, val, invertColor = false) => {
-      const cls = invertColor
-        ? (val < 0 ? 'text-amber-300' : 'text-emerald-300')
-        : (val >= 0.75 ? 'text-rose-300' : (val <= -0.75 ? 'text-emerald-300' : 'text-slate-200'));
+    const fmtSpreadMetric = (lbl, val, mode = 'std') => {
+      let cls;
+      if (mode === 'rr') {
+        cls = val < 0 ? 'text-amber-300' : 'text-emerald-300';
+      } else if (mode === 'bf') {
+        cls = val >= 0.05 ? 'text-fuchsia-300' : (val <= -0.05 ? 'text-sky-300' : 'text-slate-200');
+      } else {
+        cls = val >= 0.75 ? 'text-rose-300' : (val <= -0.75 ? 'text-emerald-300' : 'text-slate-200');
+      }
       return `${lbl} <span class="${cls} font-semibold">${fmtSigned(val, 2)}</span>`;
     };
 
@@ -263,7 +285,8 @@
       `${fmtSpreadMetric('Put', sp.put)} ` +
       `<span class="text-slate-600">|</span> ${fmtSpreadMetric('ATM', sp.atm)} ` +
       `<span class="text-slate-600">|</span> ${fmtSpreadMetric('Call', sp.call)} ` +
-      `<span class="text-slate-600">|</span> ${fmtSpreadMetric('RR', sp.rr, true)}` +
+      `<span class="text-slate-600">|</span> ${fmtSpreadMetric('RR', sp.rr, 'rr')} ` +
+      `<span class="text-slate-600">|</span> ${fmtSpreadMetric('BF', sp.bf, 'bf')}` +
       `</span>`
     ));
 
@@ -272,14 +295,120 @@
       segs.join('<span class="text-slate-700 mx-1">&bull;</span>');
   }
 
+  function inspectTenorFromRibbon(tenorKey) {
+    if (!tenorKey || !window.OvervixProbDist || typeof window.OvervixProbDist.inspectTenor !== 'function') return;
+    const now = Date.now();
+    if (now - state.lastInspectClickTs < 250) return;
+    state.lastInspectClickTs = now;
+
+    const card = els['card-panel-eq-ribbon'];
+    if (card && card.classList.contains('chart-card-fullscreen')) {
+      const fsBtn = card.querySelector('.btn-chart-fs');
+      if (fsBtn) fsBtn.click();
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.OvervixProbDist.inspectTenor(tenorKey);
+        });
+      });
+      return;
+    }
+
+    window.OvervixProbDist.inspectTenor(tenorKey);
+  }
+
   function bindPlotClick(el) {
     if (!el || el._eqRibbonClickBound || typeof el.on !== 'function') return;
     el._eqRibbonClickBound = true;
     el.on('plotly_click', (evt) => {
-      const pt = evt && evt.points && evt.points[0];
-      const tenorKey = pt && Array.isArray(pt.customdata) ? pt.customdata[0] : null;
-      if (tenorKey && window.OvervixProbDist && typeof window.OvervixProbDist.inspectTenor === 'function') {
-        window.OvervixProbDist.inspectTenor(tenorKey);
+      const pts = evt && Array.isArray(evt.points) ? evt.points : [];
+      for (let i = 0; i < pts.length; i += 1) {
+        const pt = pts[i];
+        const customKey = pt && Array.isArray(pt.customdata) ? pt.customdata[0] : null;
+        const rowKey = customKey || (typeof pt?.pointIndex === 'number' && state.lastRenderedRows[pt.pointIndex] ? state.lastRenderedRows[pt.pointIndex].key : null);
+        if (rowKey) {
+          inspectTenorFromRibbon(rowKey);
+          return;
+        }
+      }
+    });
+  }
+
+  function bindContainerClick(el) {
+    if (!el || el._eqRibbonDomClickBound) return;
+    el._eqRibbonDomClickBound = true;
+    let downX = 0;
+    let downY = 0;
+    let pointerActive = false;
+
+    el.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) {
+        pointerActive = false;
+        return;
+      }
+      pointerActive = true;
+      downX = e.clientX;
+      downY = e.clientY;
+    });
+
+    el.addEventListener('click', (e) => {
+      if (pointerActive && Math.hypot(e.clientX - downX, e.clientY - downY) > 6) {
+        pointerActive = false;
+        return;
+      }
+      pointerActive = false;
+
+      if (e.target && typeof e.target.closest === 'function' && e.target.closest('.legend, .legendtoggle, .modebar, button')) {
+        return;
+      }
+      if (!state.lastRenderedRows.length || !state.lastRenderedX.length) return;
+
+      const tickEl = e.target && typeof e.target.closest === 'function' ? e.target.closest('.xtick') : null;
+      if (tickEl) {
+        const txt = String(tickEl.textContent || '').toUpperCase();
+        const m = txt.match(/\b(1D|9D|30D|90D)\b/);
+        if (m) {
+          const matchedRow = state.lastRenderedRows.find((r) => r.label.toUpperCase() === m[1]);
+          if (matchedRow) {
+            inspectTenorFromRibbon(matchedRow.key);
+            return;
+          }
+        }
+      }
+
+      const fl = el._fullLayout;
+      const xaxis = fl && fl.xaxis;
+      const yaxis = fl && fl.yaxis;
+      if (!xaxis || !yaxis || typeof xaxis.p2d !== 'function') return;
+
+      const svgEl = el.querySelector('.main-svg') || el;
+      const rect = svgEl.getBoundingClientRect();
+      const relX = e.clientX - rect.left - xaxis._offset;
+      const relY = e.clientY - rect.top - yaxis._offset;
+      if (relX < -24 || relX > xaxis._length + 24 || relY < -12 || relY > yaxis._length + 56) {
+        return;
+      }
+
+      const dataX = xaxis.p2d(relX);
+      if (!isFiniteNum(dataX)) return;
+
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < state.lastRenderedX.length; i += 1) {
+        const d = Math.abs(state.lastRenderedX[i] - dataX);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) return;
+
+      const threshold = state.lastRenderedX.length <= 1
+        ? Infinity
+        : (state.xScaleMode === 'cat'
+          ? 0.45
+          : Math.max(1, state.lastRenderedX[state.lastRenderedX.length - 1] - state.lastRenderedX[0]) * 0.28);
+      if (bestDist <= threshold) {
+        inspectTenorFromRibbon(state.lastRenderedRows[bestIdx].key);
       }
     });
   }
@@ -287,14 +416,22 @@
   function renderCharts(surface) {
     const ivEl = els['eq-ribbon-iv-chart'];
     const rrEl = els['eq-ribbon-rr-chart'];
-    if (!ivEl || !rrEl || typeof Plotly === 'undefined') return;
+    const bfEl = els['eq-ribbon-bf-chart'];
+    if (!ivEl || !rrEl || !bfEl || typeof Plotly === 'undefined') return;
 
     const rows = surface.rows;
     if (rows.length === 0) {
+      state.lastRenderedRows = [];
+      state.lastRenderedX = [];
       Plotly.purge(ivEl);
       Plotly.purge(rrEl);
+      Plotly.purge(bfEl);
+      ivEl._eqRibbonClickBound = false;
+      rrEl._eqRibbonClickBound = false;
+      bfEl._eqRibbonClickBound = false;
       if (els['eq-ribbon-iv-meta']) els['eq-ribbon-iv-meta'].textContent = 'Awaiting live equal-delta term structure feed';
       if (els['eq-ribbon-rr-meta']) els['eq-ribbon-rr-meta'].textContent = '--';
+      if (els['eq-ribbon-bf-meta']) els['eq-ribbon-bf-meta'].textContent = '--';
       return;
     }
 
@@ -302,18 +439,20 @@
     const isRawRr = state.rrMetric === 'raw';
 
     const xVals = rows.map((r, i) => (isCat ? i : Math.sqrt(Math.max(1, r.dte))));
-    const xTickTextIv = rows.map((r) => (
-      `<b>${r.label}</b><br><span style="font-size:9px;color:#64748b">(${r.sub})</span>`
+    state.lastRenderedRows = rows;
+    state.lastRenderedX = xVals;
+    const xTickText = rows.map((r) => (
+      `<b>${r.label}</b><br><span style="font-size:8.5px;color:#64748b">${r.sub}</span>`
     ));
-    const xTickTextRr = rows.map((r) => `<b>${r.label}</b>`);
 
-    const xPad = isCat ? 0.30 : Math.max(0.55, (xVals[xVals.length - 1] - xVals[0]) * 0.08);
+    const xPad = isCat ? 0.38 : Math.max(0.70, (xVals[xVals.length - 1] - xVals[0]) * 0.11);
     const xRange = [xVals[0] - xPad, xVals[xVals.length - 1] + xPad];
 
     const putArr = rows.map((r) => r.putIv);
     const atmArr = rows.map((r) => r.atmIv);
     const callArr = rows.map((r) => r.callIv);
     const rrArr = rows.map((r) => (isRawRr ? r.rawRr : (r.normRr !== null ? r.normRr : 0)));
+    const bfArr = rows.map((r) => (isRawRr ? r.butterfly : (r.normBf !== null ? r.normBf : 0)));
 
     // Position ATM labels inside Put..Call gap without colliding with Put (above) or Call (below)
     const atmPositions = rows.map((r, i) => {
@@ -336,12 +475,13 @@
       (r.putStrike && r.atmStrike && r.callStrike)
         ? `P${fmtStrike(r.putStrike)} / A${fmtStrike(r.atmStrike)} / C${fmtStrike(r.callStrike)}`
         : '--',
+      isFiniteNum(r.normBf) ? `${r.normBf.toFixed(3)}x` : '--',
     ]);
 
     const ivHover =
       '<b>%{customdata[1]}</b><br>' +
       '25Δ Put: <b style="color:#fb7185">%{customdata[2]}</b> · ATM: <b style="color:#34d399">%{customdata[3]}</b> · 25Δ Call: <b style="color:#22d3ee">%{customdata[4]}</b><br>' +
-      '25Δ RR: <b style="color:#fbbf24">%{customdata[5]}</b> (Norm %{customdata[6]}) · BF: <b>%{customdata[7]}</b><br>' +
+      '25Δ RR: <b style="color:#fbbf24">%{customdata[5]}</b> (%{customdata[6]}) · BF: <b style="color:#e879f9">%{customdata[7]}</b><br>' +
       'Strikes: %{customdata[8]}<extra></extra>';
 
     // Draw 25Δ Call first, then 25Δ Put with tonexty so shading always stays strictly Put <-> Call
@@ -349,21 +489,21 @@
       {
         x: xVals,
         y: callArr,
-        name: '25Δ Call (Upside Vol)',
+        name: '25Δ Call',
         type: 'scatter',
         mode: 'lines+markers+text',
         line: { color: '#22d3ee', width: 2.6, shape: 'spline', smoothing: 0.75 },
         marker: { color: '#22d3ee', size: 8, line: { color: '#0b0f19', width: 1.5 } },
         text: callArr.map((v) => `${v.toFixed(1)}%`),
         textposition: 'bottom center',
-        textfont: { family: 'monospace', size: 11, color: '#22d3ee' },
+        textfont: { family: 'monospace', size: 10, color: '#22d3ee' },
         customdata: customData,
         hoverinfo: 'skip',
       },
       {
         x: xVals,
         y: putArr,
-        name: '25Δ Put (Downside Vol)',
+        name: '25Δ Put',
         type: 'scatter',
         mode: 'lines+markers+text',
         line: { color: '#fb7185', width: 2.6, shape: 'spline', smoothing: 0.75 },
@@ -372,21 +512,21 @@
         marker: { color: '#fb7185', size: 8, line: { color: '#0b0f19', width: 1.5 } },
         text: putArr.map((v) => `${v.toFixed(1)}%`),
         textposition: 'top center',
-        textfont: { family: 'monospace', size: 11, color: '#fb7185' },
+        textfont: { family: 'monospace', size: 10, color: '#fb7185' },
         customdata: customData,
         hovertemplate: ivHover,
       },
       {
         x: xVals,
         y: atmArr,
-        name: 'ATM (At-The-Money Vol)',
+        name: 'ATM',
         type: 'scatter',
         mode: 'lines+markers+text',
         line: { color: '#34d399', width: 2.1, dash: 'dash', shape: 'spline', smoothing: 0.75 },
         marker: { color: '#34d399', size: 7, line: { color: '#0b0f19', width: 1.5 } },
         text: atmArr.map((v) => `${v.toFixed(1)}%`),
         textposition: atmPositions,
-        textfont: { family: 'monospace', size: 11, color: '#6ee7b7' },
+        textfont: { family: 'monospace', size: 10, color: '#6ee7b7' },
         customdata: customData,
         hoverinfo: 'skip',
       },
@@ -400,12 +540,13 @@
         ivTraces.push({
           x: xVals,
           y: p10Arr,
-          name: '10Δ Put (Tail)',
+          name: '10Δ Put',
           type: 'scatter',
           mode: 'lines+markers',
           connectgaps: true,
           line: { color: '#f43f5e', width: 1.5, dash: 'dot', shape: 'spline', smoothing: 0.75 },
           marker: { color: '#f43f5e', size: 6, symbol: 'star', line: { color: '#0b0f19', width: 1 } },
+          customdata: customData,
           hovertemplate: '<b>10Δ Put IV:</b> %{y:.2f}%<extra></extra>',
         });
         p10Arr.forEach((v) => { if (v !== null) yValuesForRange.push(v); });
@@ -414,12 +555,13 @@
         ivTraces.push({
           x: xVals,
           y: c10Arr,
-          name: '10Δ Call (Tail)',
+          name: '10Δ Call',
           type: 'scatter',
           mode: 'lines+markers',
           connectgaps: true,
           line: { color: '#38bdf8', width: 1.5, dash: 'dot', shape: 'spline', smoothing: 0.75 },
           marker: { color: '#38bdf8', size: 6, symbol: 'star', line: { color: '#0b0f19', width: 1 } },
+          customdata: customData,
           hovertemplate: '<b>10Δ Call IV:</b> %{y:.2f}%<extra></extra>',
         });
         c10Arr.forEach((v) => { if (v !== null) yValuesForRange.push(v); });
@@ -440,19 +582,17 @@
       const r9 = rows[idxD9];
       const diff19 = r1.atmIv - r9.atmIv;
       const frontTxt = diff19 >= 0.75
-        ? 'Backwardation<br><span style="color:#94a3b8">(1D spiked across all deltas)</span>'
-        : (diff19 <= -0.75
-          ? 'Front Contango<br><span style="color:#94a3b8">(1D calm below 9D)</span>'
-          : 'Front Flat<br><span style="color:#94a3b8">(1D ≈ 9D across surface)</span>');
+        ? 'Backwardation'
+        : (diff19 <= -0.75 ? 'Front Contango' : 'Front Flat');
       const midX = 0.5 * (xVals[idxD1] + xVals[idxD9]);
-      const midY = Math.min(ivRange[1] - 0.6, Math.max(r1.putIv, r9.putIv) + ivSpan * 0.12);
+      const midY = Math.min(ivRange[1] - 0.6, Math.max(r1.putIv, r9.putIv) + ivSpan * 0.14);
       ivAnnotations.push({
         x: midX,
         y: midY,
         text: frontTxt,
         showarrow: false,
-        align: 'left',
-        font: { family: 'Inter, -apple-system, sans-serif', size: 10, color: diff19 >= 0.75 ? '#fda4af' : '#cbd5e1' },
+        align: 'center',
+        font: { family: 'Inter, -apple-system, sans-serif', size: 9.5, color: diff19 >= 0.75 ? '#fda4af' : '#cbd5e1' },
       });
     }
 
@@ -463,8 +603,8 @@
       const r90 = rows[idxD90];
       const diff3090 = r30.atmIv - r90.atmIv;
       const backTxt = diff3090 >= 0.75
-        ? 'Back Inversion<br><span style="color:#94a3b8">(30D elevated vs 90D)</span>'
-        : 'Contango / Flat<br><span style="color:#94a3b8">(30D–90D baseline)</span>';
+        ? 'Back Inversion'
+        : 'Contango / Flat';
       const midX = 0.5 * (xVals[idxD30] + xVals[idxD90]);
       const ribbonMid = 0.25 * (r30.putIv + r30.atmIv + r90.putIv + r90.atmIv);
       ivAnnotations.push({
@@ -473,17 +613,17 @@
         text: backTxt,
         showarrow: false,
         align: 'center',
-        font: { family: 'Inter, -apple-system, sans-serif', size: 10, color: diff3090 >= 0.75 ? '#fbbf24' : '#94a3b8' },
+        font: { family: 'Inter, -apple-system, sans-serif', size: 9.5, color: diff3090 >= 0.75 ? '#fbbf24' : '#94a3b8' },
       });
     }
 
     const ivLayout = {
       autosize: true,
-      height: getChartH(ivEl, 365),
+      height: getChartH(ivEl, 360),
       paper_bgcolor: 'rgba(0,0,0,0)',
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
-      margin: { t: 18, r: 22, b: 48, l: 54 },
+      margin: { t: 44, r: 12, b: 44, l: 46 },
       hovermode: 'x unified',
       hoverlabel: {
         bgcolor: '#131a2a',
@@ -494,14 +634,14 @@
         type: 'linear',
         range: xRange,
         tickvals: xVals,
-        ticktext: xTickTextIv,
+        ticktext: xTickText,
         gridcolor: '#162032',
         zeroline: false,
         linecolor: '#1e293b',
-        tickfont: { family: 'monospace', size: 11, color: '#cbd5e1' },
+        tickfont: { family: 'monospace', size: 10.5, color: '#cbd5e1' },
       },
       yaxis: {
-        title: { text: 'Implied Volatility (IV %)', font: { size: 11, color: '#94a3b8' } },
+        title: { text: 'IV (%)', font: { size: 10.5, color: '#94a3b8' } },
         range: ivRange,
         ticksuffix: '%',
         gridcolor: '#162032',
@@ -510,56 +650,57 @@
         tickfont: { family: 'monospace', size: 10 },
       },
       legend: {
-        orientation: 'v',
-        x: 0.99,
-        xanchor: 'right',
-        y: 0.98,
-        yanchor: 'top',
-        font: { size: 10.5, color: '#cbd5e1' },
-        bgcolor: 'rgba(11, 15, 25, 0.85)',
-        bordercolor: '#1e293b',
-        borderwidth: 1,
+        orientation: 'h',
+        x: 0,
+        xanchor: 'left',
+        y: 1.03,
+        yanchor: 'bottom',
+        font: { size: 9.5, color: '#cbd5e1' },
+        bgcolor: 'rgba(0,0,0,0)',
       },
       annotations: ivAnnotations,
     };
 
-    Plotly.react(ivEl, ivTraces, ivLayout, { responsive: true, displayModeBar: false });
-    bindPlotClick(ivEl);
+    bindContainerClick(ivEl);
+    Promise.resolve(Plotly.react(ivEl, ivTraces, ivLayout, { responsive: true, displayModeBar: false }))
+      .then(() => bindPlotClick(ivEl));
 
     if (els['eq-ribbon-iv-meta']) {
-      const dteSummary = rows.map((r) => `${r.label}: ${r.dte}d`).join(' · ');
-      const spotStr = surface.refSpot ? ` · SPX Ref ${surface.refSpot.toFixed(2)}` : '';
-      els['eq-ribbon-iv-meta'].textContent = `${dteSummary}${spotStr} · Scale: ${isCat ? 'Categorical' : '√DTE'}`;
+      const dteSummary = rows.map((r) => `${r.label}:${r.dte}d`).join(' · ');
+      const spotStr = surface.refSpot ? ` · Ref ${surface.refSpot.toFixed(0)}` : '';
+      const ivMetaTxt = `${dteSummary}${spotStr} · ${isCat ? 'Cat' : '√DTE'}`;
+      els['eq-ribbon-iv-meta'].textContent = ivMetaTxt;
+      els['eq-ribbon-iv-meta'].title = ivMetaTxt;
     }
 
-    // Lower Sub-Chart: 25Δ Risk Reversal Curve
-    const rrLabels = rrArr.map((v) => (isRawRr ? fmtSigned(v, 2, ' pt') : `${v.toFixed(2)}x`));
+    // Middle Chart (1/3): 25Δ Risk Reversal Curve
+    const rrLabels = rrArr.map((v) => (isRawRr ? fmtSigned(v, 2) : `${v.toFixed(2)}x`));
     const minRr = Math.min(...rrArr);
     const maxRr = Math.max(...rrArr);
     const rrSpan = Math.max(isRawRr ? 2.0 : 0.14, maxRr - minRr);
     const rrPadBot = rrSpan * 0.25;
-    const rrPadTop = rrSpan * 0.42;
+    const rrPadTop = rrSpan * 0.48;
     const rrRange = [minRr >= 0 ? Math.max(0, minRr - rrPadBot) : (minRr - rrPadBot), maxRr + rrPadTop];
 
     const rrAnnotations = [];
     if (rows.length >= 2) {
       const firstVal = rrArr[0];
       const lastVal = rrArr[rows.length - 1];
-      const fStr = isRawRr ? fmtSigned(firstVal, 2, ' pt') : `${firstVal.toFixed(2)}x`;
-      const lStr = isRawRr ? fmtSigned(lastVal, 2, ' pt') : `${lastVal.toFixed(2)}x`;
+      const fStr = isRawRr ? fmtSigned(firstVal, 2, 'pt') : `${firstVal.toFixed(2)}x`;
+      const lStr = isRawRr ? fmtSigned(lastVal, 2, 'pt') : `${lastVal.toFixed(2)}x`;
       const thr = isRawRr ? 0.35 : 0.03;
       const slopeTxt = (lastVal - firstVal) > thr
-        ? `Skew steepens as tenor extends<br><span style="color:#94a3b8">(${rows[0].label} ${fStr} → ${rows[rows.length - 1].label} ${lStr})</span>`
+        ? `Skew steepens (${rows[0].label} ${fStr} → ${rows[rows.length - 1].label} ${lStr})`
         : ((firstVal - lastVal) > thr
-          ? `Front-end skew spike<br><span style="color:#94a3b8">(${rows[0].label} ${fStr} > ${rows[rows.length - 1].label} ${lStr})</span>`
-          : `Flat 25Δ skew across term<br><span style="color:#94a3b8">(${rows[0].label} ${fStr} ≈ ${rows[rows.length - 1].label} ${lStr})</span>`);
+          ? `Front-end skew spike (${rows[0].label} ${fStr} > ${rows[rows.length - 1].label} ${lStr})`
+          : `Flat 25Δ skew (${rows[0].label} ${fStr} ≈ ${rows[rows.length - 1].label} ${lStr})`);
       rrAnnotations.push({
-        x: 0.5 * (xVals[0] + xVals[1]),
-        y: rrRange[0] + (rrRange[1] - rrRange[0]) * 0.62,
+        x: 0.5 * (xVals[0] + xVals[rows.length - 1]),
+        y: rrRange[0] + (rrRange[1] - rrRange[0]) * 0.90,
         text: slopeTxt,
         showarrow: false,
-        align: 'left',
-        font: { family: 'Inter, -apple-system, sans-serif', size: 10, color: '#cbd5e1' },
+        align: 'center',
+        font: { family: 'Inter, -apple-system, sans-serif', size: 9.5, color: '#cbd5e1' },
       });
     }
 
@@ -567,7 +708,7 @@
       {
         x: xVals,
         y: rrArr,
-        name: isRawRr ? '25Δ RR (Put − Call)' : 'Norm 25Δ RR',
+        name: isRawRr ? '25Δ RR' : 'Norm 25Δ RR',
         type: 'scatter',
         mode: 'lines+markers+text',
         line: { color: '#fbbf24', width: 2.6, shape: 'spline', smoothing: 0.75 },
@@ -576,7 +717,7 @@
         marker: { color: '#fbbf24', size: 8, line: { color: '#0b0f19', width: 1.5 } },
         text: rrLabels,
         textposition: 'top center',
-        textfont: { family: 'monospace', size: 11, color: '#fde68a' },
+        textfont: { family: 'monospace', size: 10, color: '#fde68a' },
         customdata: customData,
         hovertemplate:
           '<b>%{customdata[1]}</b><br>' +
@@ -587,11 +728,11 @@
 
     const rrLayout = {
       autosize: true,
-      height: getChartH(rrEl, 185),
+      height: getChartH(rrEl, 360),
       paper_bgcolor: 'rgba(0,0,0,0)',
       plot_bgcolor: '#0b0f19',
       font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
-      margin: { t: 16, r: 22, b: 30, l: 54 },
+      margin: { t: 44, r: 12, b: 44, l: 48 },
       hovermode: 'x unified',
       hoverlabel: {
         bgcolor: '#131a2a',
@@ -602,7 +743,7 @@
         type: 'linear',
         range: xRange,
         tickvals: xVals,
-        ticktext: xTickTextRr,
+        ticktext: xTickText,
         gridcolor: '#162032',
         zeroline: false,
         linecolor: '#1e293b',
@@ -621,8 +762,9 @@
       annotations: rrAnnotations,
     };
 
-    Plotly.react(rrEl, rrTraces, rrLayout, { responsive: true, displayModeBar: false });
-    bindPlotClick(rrEl);
+    bindContainerClick(rrEl);
+    Promise.resolve(Plotly.react(rrEl, rrTraces, rrLayout, { responsive: true, displayModeBar: false }))
+      .then(() => bindPlotClick(rrEl));
 
     if (els['eq-ribbon-rr-meta']) {
       const rFirst = rows[0];
@@ -630,6 +772,108 @@
       const fVal = isRawRr ? fmtSigned(rFirst.rawRr, 2, ' pt') : `${(rFirst.normRr || 0).toFixed(2)}x`;
       const lVal = isRawRr ? fmtSigned(rLast.rawRr, 2, ' pt') : `${(rLast.normRr || 0).toFixed(2)}x`;
       els['eq-ribbon-rr-meta'].textContent = `${rFirst.label} ${fVal} → ${rLast.label} ${lVal}`;
+    }
+
+    // Right Chart (1/3): 25Δ Butterfly Curvature Curve
+    const bfLabels = bfArr.map((v) => (isRawRr ? fmtSigned(v, 2) : `${v.toFixed(3)}x`));
+    const minBf = Math.min(...bfArr);
+    const maxBf = Math.max(...bfArr);
+    const bfSpan = Math.max(isRawRr ? 0.45 : 0.025, maxBf - minBf);
+    const bfPadBot = bfSpan * 0.28;
+    const bfPadTop = bfSpan * 0.48;
+    const bfRange = [minBf >= 0 ? Math.max(0, minBf - bfPadBot) : (minBf - bfPadBot), maxBf + bfPadTop];
+
+    const bfAnnotations = [];
+    if (rows.length >= 2) {
+      const firstBf = bfArr[0];
+      const lastBf = bfArr[rows.length - 1];
+      const fStr = isRawRr ? fmtSigned(firstBf, 2, 'pt') : `${firstBf.toFixed(3)}x`;
+      const lStr = isRawRr ? fmtSigned(lastBf, 2, 'pt') : `${lastBf.toFixed(3)}x`;
+      const thr = isRawRr ? 0.12 : 0.008;
+      const bfSlopeTxt = (lastBf - firstBf) > thr
+        ? `Convexity expands (${rows[0].label} ${fStr} → ${rows[rows.length - 1].label} ${lStr})`
+        : ((firstBf - lastBf) > thr
+          ? `Front wing spike (${rows[0].label} ${fStr} > ${rows[rows.length - 1].label} ${lStr})`
+          : `Flat wing convexity (${rows[0].label} ${fStr} ≈ ${rows[rows.length - 1].label} ${lStr})`);
+      bfAnnotations.push({
+        x: 0.5 * (xVals[0] + xVals[rows.length - 1]),
+        y: bfRange[0] + (bfRange[1] - bfRange[0]) * 0.90,
+        text: bfSlopeTxt,
+        showarrow: false,
+        align: 'center',
+        font: { family: 'Inter, -apple-system, sans-serif', size: 9.5, color: '#cbd5e1' },
+      });
+    }
+
+    const bfTraces = [
+      {
+        x: xVals,
+        y: bfArr,
+        name: isRawRr ? '25Δ BF' : 'Norm 25Δ BF',
+        type: 'scatter',
+        mode: 'lines+markers+text',
+        line: { color: '#d946ef', width: 2.6, shape: 'spline', smoothing: 0.75 },
+        fill: 'tozeroy',
+        fillcolor: 'rgba(217, 70, 239, 0.15)',
+        marker: { color: '#e879f9', size: 8, line: { color: '#0b0f19', width: 1.5 } },
+        text: bfLabels,
+        textposition: 'top center',
+        textfont: { family: 'monospace', size: 10, color: '#f5d0fe' },
+        customdata: customData,
+        hovertemplate:
+          '<b>%{customdata[1]}</b><br>' +
+          '25Δ BF: <b style="color:#e879f9">%{customdata[7]}</b> · Norm: <b>%{customdata[9]}</b><br>' +
+          'Put %{customdata[2]} · ATM %{customdata[3]} · Call %{customdata[4]}<br>' +
+          'Strikes: %{customdata[8]}<extra></extra>',
+      },
+    ];
+
+    const bfLayout = {
+      autosize: true,
+      height: getChartH(bfEl, 360),
+      paper_bgcolor: 'rgba(0,0,0,0)',
+      plot_bgcolor: '#0b0f19',
+      font: { family: 'Inter, -apple-system, sans-serif', color: '#94a3b8', size: 11 },
+      margin: { t: 44, r: 12, b: 44, l: 50 },
+      hovermode: 'x unified',
+      hoverlabel: {
+        bgcolor: '#131a2a',
+        bordercolor: '#2d3c54',
+        font: { family: 'monospace', size: 11, color: '#f1f5f9' },
+      },
+      xaxis: {
+        type: 'linear',
+        range: xRange,
+        tickvals: xVals,
+        ticktext: xTickText,
+        gridcolor: '#162032',
+        zeroline: false,
+        linecolor: '#1e293b',
+        tickfont: { family: 'monospace', size: 10.5, color: '#cbd5e1' },
+      },
+      yaxis: {
+        title: { text: isRawRr ? '25Δ BF (Curv pt)' : 'Norm BF (x)', font: { size: 10.5, color: '#94a3b8' } },
+        range: bfRange,
+        ticksuffix: isRawRr ? '' : 'x',
+        gridcolor: '#162032',
+        zeroline: false,
+        linecolor: '#1e293b',
+        tickfont: { family: 'monospace', size: 10 },
+      },
+      showlegend: false,
+      annotations: bfAnnotations,
+    };
+
+    bindContainerClick(bfEl);
+    Promise.resolve(Plotly.react(bfEl, bfTraces, bfLayout, { responsive: true, displayModeBar: false }))
+      .then(() => bindPlotClick(bfEl));
+
+    if (els['eq-ribbon-bf-meta']) {
+      const rFirst = rows[0];
+      const rLast = rows[rows.length - 1];
+      const fVal = isRawRr ? fmtSigned(rFirst.butterfly, 2, ' pt') : `${(rFirst.normBf || 0).toFixed(3)}x`;
+      const lVal = isRawRr ? fmtSigned(rLast.butterfly, 2, ' pt') : `${(rLast.normBf || 0).toFixed(3)}x`;
+      els['eq-ribbon-bf-meta'].textContent = `${rFirst.label} ${fVal} → ${rLast.label} ${lVal}`;
     }
   }
 
@@ -688,8 +932,9 @@
     const card = els['card-panel-eq-ribbon'];
     const isFs = Boolean(card && card.classList.contains('chart-card-fullscreen'));
     [
-      ['eq-ribbon-iv-chart', 365],
-      ['eq-ribbon-rr-chart', 185],
+      ['eq-ribbon-iv-chart', 360],
+      ['eq-ribbon-rr-chart', 360],
+      ['eq-ribbon-bf-chart', 360],
     ].forEach(([id, defH]) => {
       const el = document.getElementById(id);
       if (!el || !el.data) return;
@@ -715,6 +960,9 @@
   }
 
   function bindEvents() {
+    bindContainerClick(els['eq-ribbon-iv-chart']);
+    bindContainerClick(els['eq-ribbon-rr-chart']);
+    bindContainerClick(els['eq-ribbon-bf-chart']);
     if (els['btn-ribbon-scale-cat']) {
       els['btn-ribbon-scale-cat'].addEventListener('click', () => {
         if (state.xScaleMode !== 'cat') {

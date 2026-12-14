@@ -23,7 +23,7 @@
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="/static/styles.css?v=10.55">
+  <link rel="stylesheet" href="/static/styles.css?v=10.59">
   
   <script>
     tailwind.config = {
@@ -1752,22 +1752,22 @@
         </div>
       </div>
 
-      <!-- SYNCHRONIZED DUAL CHARTS STACK -->
-      <div id="prob-charts-stack" class="flex flex-col gap-3">
-        <div class="prob-chart-card prob-chart-card-smile bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
-            <span class="text-xs font-semibold text-slate-200">Implied Volatility Smile &sigma;(K)</span>
-            <span id="prob-smile-meta" class="font-mono text-[10px] text-slate-400">SPX D30 SVI Calibration &middot; 25&Delta; Put / ATM / 25&Delta; Call</span>
+      <!-- SYNCHRONIZED DUAL CHARTS (1/3 SMILE | 2/3 PDF) -->
+      <div id="prob-charts-stack" class="prob-charts-grid grid grid-cols-1 lg:grid-cols-3 gap-3 items-stretch">
+        <div class="prob-chart-card prob-chart-card-smile lg:col-span-1 flex flex-col min-w-0 bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1 min-w-0">
+            <span class="text-xs font-semibold text-slate-200 whitespace-nowrap">Implied Volatility Smile &sigma;(K)</span>
+            <span id="prob-smile-meta" class="font-mono text-[10px] text-slate-400 truncate max-w-full">SPX D30 SVI Calibration &middot; 25&Delta; Put / ATM / 25&Delta; Call</span>
           </div>
-          <div id="prob-smile-chart" class="w-full" style="height: 245px;"></div>
+          <div id="prob-smile-chart" class="w-full flex-1" style="height: 380px;"></div>
         </div>
 
-        <div class="prob-chart-card prob-chart-card-pdf bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
-            <span class="text-xs font-semibold text-slate-200">Implied Probability Distribution (Breeden-Litzenberger PDF)</span>
-            <span id="prob-pdf-meta" class="font-mono text-[10px] text-slate-400">p(K) = &part;&sup2;C / &part;K&sup2; &middot; 68% band (16th&ndash;84th pct) &middot; Shaded tails beyond &plusmn;2&sigma;<sub>ATM</sub> &middot; Hover for P(&lt;K) / P(&gt;K)</span>
+        <div class="prob-chart-card prob-chart-card-pdf lg:col-span-2 flex flex-col min-w-0 bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1 min-w-0">
+            <span class="text-xs font-semibold text-slate-200 whitespace-nowrap">Implied Probability Distribution (Breeden-Litzenberger PDF)</span>
+            <span id="prob-pdf-meta" class="font-mono text-[10px] text-slate-400 truncate max-w-full">p(K) = &part;&sup2;C / &part;K&sup2; &middot; 68% band (16th&ndash;84th pct) &middot; Shaded tails beyond &plusmn;2&sigma;<sub>ATM</sub> &middot; Hover for P(&lt;K) / P(&gt;K)</span>
           </div>
-          <div id="prob-pdf-chart" class="w-full" style="height: 375px;"></div>
+          <div id="prob-pdf-chart" class="w-full flex-1" style="height: 380px;"></div>
         </div>
       </div>
     </section>
@@ -1781,7 +1781,7 @@
             <h2 class="text-sm font-bold text-white uppercase tracking-tight">Vol Term Structure vs. Equal-Delta Ribbon</h2>
             <span id="eq-ribbon-status-pill" class="text-[10px] font-mono font-bold tracking-wider px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">STANDBY</span>
           </div>
-          <p class="text-xs text-slate-400">25&Delta; Put &middot; ATM &middot; 25&Delta; Call Term Structure with Implied Volatility Ribbon &amp; 25&Delta; Risk Reversal Skew (click any tenor to inspect PDF)</p>
+          <p class="text-xs text-slate-400">3-Factor Vol Decomposition: Level (Ribbon) &middot; Skew (25&Delta; RR) &middot; Curvature (25&Delta; BF) &mdash; click any tenor to inspect PDF</p>
         </div>
 
         <div class="ml-auto flex flex-wrap items-center gap-2 flex-shrink-0">
@@ -1791,38 +1791,46 @@
             <button id="btn-ribbon-scale-sqrt" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold text-slate-400 hover:text-white border border-transparent transition cursor-pointer whitespace-nowrap" title="Square-root DTE horizontal spacing">&radic;DTE</button>
           </div>
 
-          <!-- RR Metric Toggle -->
-          <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800" role="group" aria-label="Risk Reversal Metric">
-            <button id="btn-ribbon-rr-raw" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/50 transition cursor-pointer whitespace-nowrap">Raw RR</button>
-            <button id="btn-ribbon-rr-norm" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold text-slate-400 hover:text-white border border-transparent transition cursor-pointer whitespace-nowrap">Norm RR</button>
+          <!-- RR / BF Metric Toggle -->
+          <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800" role="group" aria-label="Skew and Curvature Metric">
+            <button id="btn-ribbon-rr-raw" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/50 transition cursor-pointer whitespace-nowrap" title="Show raw 25Δ Risk Reversal and 25Δ Butterfly in vol points (switches both RR &amp; BF)">Raw (pt)</button>
+            <button id="btn-ribbon-rr-norm" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold text-slate-400 hover:text-white border border-transparent transition cursor-pointer whitespace-nowrap" title="Show ATM-normalized 25Δ RR / ATM and 25Δ BF / ATM ratios (switches both RR &amp; BF)">Norm (/ATM)</button>
           </div>
 
           <!-- 10Δ Tail Wing Toggle -->
           <button id="btn-ribbon-toggle-10d" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-slate-900 text-slate-400 border border-slate-700 hover:text-rose-300 transition cursor-pointer whitespace-nowrap" title="Overlay live 10Δ Put &amp; 10Δ Call tail curves">+ 10&Delta;</button>
 
           <!-- Fullscreen Button -->
-          <button class="btn-chart-fs w-6 h-6 rounded-md flex items-center justify-center text-slate-500 hover:text-cyan-300 hover:bg-slate-800/80 border border-transparent hover:border-slate-700/80 transition flex-shrink-0 cursor-pointer" type="button" title="Fullscreen" aria-label="Toggle Fullscreen" data-fs-card="card-panel-eq-ribbon" data-fs-chart="eq-ribbon-iv-chart,eq-ribbon-rr-chart">
+          <button class="btn-chart-fs w-6 h-6 rounded-md flex items-center justify-center text-slate-500 hover:text-cyan-300 hover:bg-slate-800/80 border border-transparent hover:border-slate-700/80 transition flex-shrink-0 cursor-pointer" type="button" title="Fullscreen" aria-label="Toggle Fullscreen" data-fs-card="card-panel-eq-ribbon" data-fs-chart="eq-ribbon-iv-chart,eq-ribbon-rr-chart,eq-ribbon-bf-chart">
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2H2v4M10 2h4v4M6 14H2v-4M10 14h4v-4"/></svg>
           </button>
         </div>
       </div>
 
-      <!-- DUAL STACKED RIBBON + RR CHARTS -->
-      <div id="eq-ribbon-charts-stack" class="flex flex-col gap-2.5">
-        <div class="eq-ribbon-card eq-ribbon-card-iv bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
-            <span class="text-xs font-semibold text-slate-200 uppercase tracking-wider">Equal-Delta Term Structure &amp; Volatility Ribbon (1D &rarr; 90D)</span>
-            <span id="eq-ribbon-iv-meta" class="font-mono text-[10px] text-slate-400">1D / 9D / 30D / 90D</span>
+      <!-- 3-COLUMN EQUAL-WIDTH TERM STRUCTURE CHARTS (1/3 RIBBON | 1/3 25Δ RR | 1/3 25Δ BF) -->
+      <div id="eq-ribbon-charts-stack" class="grid grid-cols-1 lg:grid-cols-3 gap-3 items-stretch">
+        <div class="eq-ribbon-card eq-ribbon-card-iv flex flex-col min-w-0 bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1 min-w-0">
+            <span class="text-xs font-semibold text-slate-200 uppercase tracking-wider whitespace-nowrap">Equal-Delta Term Structure &amp; Volatility Ribbon (1D &rarr; 90D)</span>
+            <span id="eq-ribbon-iv-meta" class="font-mono text-[10px] text-slate-400 truncate max-w-full">1D / 9D / 30D / 90D</span>
           </div>
-          <div id="eq-ribbon-iv-chart" class="w-full" style="height: 365px;"></div>
+          <div id="eq-ribbon-iv-chart" class="w-full flex-1" style="height: 360px;"></div>
         </div>
 
-        <div class="eq-ribbon-card eq-ribbon-card-rr bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
-            <span id="eq-ribbon-rr-title" class="text-xs font-semibold text-slate-200 uppercase tracking-wider">25&Delta; Risk Reversal (Put &minus; Call Skew)</span>
-            <span id="eq-ribbon-rr-meta" class="font-mono text-[10px] text-amber-300">--</span>
+        <div class="eq-ribbon-card eq-ribbon-card-rr flex flex-col min-w-0 bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1 min-w-0">
+            <span id="eq-ribbon-rr-title" class="text-xs font-semibold text-slate-200 uppercase tracking-wider whitespace-nowrap">25&Delta; Risk Reversal (Skew)</span>
+            <span id="eq-ribbon-rr-meta" class="font-mono text-[10px] text-amber-300 truncate max-w-full">--</span>
           </div>
-          <div id="eq-ribbon-rr-chart" class="w-full" style="height: 185px;"></div>
+          <div id="eq-ribbon-rr-chart" class="w-full flex-1" style="height: 360px;"></div>
+        </div>
+
+        <div class="eq-ribbon-card eq-ribbon-card-bf flex flex-col min-w-0 bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1 min-w-0">
+            <span id="eq-ribbon-bf-title" class="text-xs font-semibold text-slate-200 uppercase tracking-wider whitespace-nowrap">25&Delta; Butterfly (Curvature)</span>
+            <span id="eq-ribbon-bf-meta" class="font-mono text-[10px] text-fuchsia-300 truncate max-w-full">--</span>
+          </div>
+          <div id="eq-ribbon-bf-chart" class="w-full flex-1" style="height: 360px;"></div>
         </div>
       </div>
 
@@ -2569,9 +2577,9 @@
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + PROB DIST + DASHBOARD SCRIPT -->
   <script src="/static/trade_book.js?v=1.0"></script>
   <script src="/static/spread_calc.js?v=2.6"></script>
-  <script src="/static/prob_dist.js?v=1.7"></script>
-  <script src="/static/eq_ribbon.js?v=1.1"></script>
-  <script src="/static/dashboard.js?v=11.18"></script>
+  <script src="/static/prob_dist.js?v=1.9"></script>
+  <script src="/static/eq_ribbon.js?v=1.3"></script>
+  <script src="/static/dashboard.js?v=11.20"></script>
 
   <!-- PWA Service Worker & Install Handler -->
   <script>

@@ -334,21 +334,22 @@ body {
 #card-panel-prob-dist.chart-card-fullscreen #prob-charts-stack {
   flex: 1 1 0% !important;
   min-height: 0 !important;
-  display: flex !important;
-  flex-direction: column !important;
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
   gap: 8px !important;
 }
 #card-panel-prob-dist.chart-card-fullscreen .prob-chart-card {
   display: flex !important;
   flex-direction: column !important;
   min-height: 0 !important;
+  min-width: 0 !important;
+  height: 100% !important;
   padding: 6px 10px !important;
 }
-#card-panel-prob-dist.chart-card-fullscreen .prob-chart-card-smile {
-  flex: 42 1 0% !important;
-}
-#card-panel-prob-dist.chart-card-fullscreen .prob-chart-card-pdf {
-  flex: 58 1 0% !important;
+@media (max-width: 1023px) {
+  #card-panel-prob-dist.chart-card-fullscreen #prob-charts-stack {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
 }
 #card-panel-prob-dist.chart-card-fullscreen #prob-smile-chart,
 #card-panel-prob-dist.chart-card-fullscreen #prob-pdf-chart {
@@ -375,27 +376,34 @@ body {
 #card-panel-eq-ribbon.chart-card-fullscreen #eq-ribbon-charts-stack {
   flex: 1 1 0% !important;
   min-height: 0 !important;
-  display: flex !important;
-  flex-direction: column !important;
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
   gap: 8px !important;
 }
 #card-panel-eq-ribbon.chart-card-fullscreen .eq-ribbon-card {
   display: flex !important;
   flex-direction: column !important;
   min-height: 0 !important;
+  min-width: 0 !important;
+  height: 100% !important;
   padding: 8px 10px !important;
 }
-#card-panel-eq-ribbon.chart-card-fullscreen .eq-ribbon-card-iv {
-  flex: 62 1 0% !important;
-}
-#card-panel-eq-ribbon.chart-card-fullscreen .eq-ribbon-card-rr {
-  flex: 38 1 0% !important;
-}
 #card-panel-eq-ribbon.chart-card-fullscreen #eq-ribbon-iv-chart,
-#card-panel-eq-ribbon.chart-card-fullscreen #eq-ribbon-rr-chart {
+#card-panel-eq-ribbon.chart-card-fullscreen #eq-ribbon-rr-chart,
+#card-panel-eq-ribbon.chart-card-fullscreen #eq-ribbon-bf-chart {
   flex: 1 1 0% !important;
-  min-height: 120px !important;
+  min-height: 150px !important;
   height: 100% !important;
+}
+@media (max-width: 1023px) {
+  #card-panel-eq-ribbon.chart-card-fullscreen #eq-ribbon-charts-stack {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+#card-panel-eq-ribbon .nsewdrag,
+#card-panel-eq-ribbon .xtick,
+#card-panel-eq-ribbon .xtick text {
+  cursor: pointer !important;
 }
 @media (max-height: 700px) {
   #card-panel-eq-ribbon.chart-card-fullscreen {

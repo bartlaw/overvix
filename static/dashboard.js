@@ -1142,6 +1142,9 @@ function updateSkewCardVisibilityForAsset(isNdx) {
   const btnToggleFwd = document.getElementById('btn-toggle-fwd-vol');
   const btnPlaybook = document.getElementById('btn-vol-playbook');
   const popPlaybook = document.getElementById('popover-vol-playbook');
+  const cardOptTs = document.getElementById('card-panel-opt-ts');
+  const cardProbDist = document.getElementById('card-panel-prob-dist');
+  const cardEqRibbon = document.getElementById('card-panel-eq-ribbon');
 
   if (isNdx) {
     if (cardSecVol) cardSecVol.classList.remove('hidden');
@@ -1170,6 +1173,9 @@ function updateSkewCardVisibilityForAsset(isNdx) {
     if (tagOvConf) tagOvConf.classList.add('hidden');
     if (subOvArt) subOvArt.classList.add('hidden');
     if (cardOv) cardOv.classList.remove('cursor-pointer');
+    if (cardOptTs) cardOptTs.classList.add('hidden');
+    if (cardProbDist) cardProbDist.classList.add('hidden');
+    if (cardEqRibbon) cardEqRibbon.classList.add('hidden');
     if (gridEl) {
       gridEl.classList.remove('kpi-grid-spx', 'xl:grid-cols-8', 'xl:grid-cols-7', 'lg:grid-cols-8', 'lg:grid-cols-7', 'lg:grid-cols-6', 'lg:grid-cols-5', 'md:grid-cols-4', 'grid-cols-2');
       gridEl.classList.add('kpi-grid-ndx');
@@ -1195,6 +1201,9 @@ function updateSkewCardVisibilityForAsset(isNdx) {
     if (btnOvInfo) btnOvInfo.classList.remove('hidden');
     if (subOvArt) subOvArt.classList.remove('hidden');
     if (cardOv) cardOv.classList.add('cursor-pointer');
+    if (cardOptTs) cardOptTs.classList.remove('hidden');
+    if (cardProbDist) cardProbDist.classList.remove('hidden');
+    if (cardEqRibbon) cardEqRibbon.classList.remove('hidden');
     if (gridEl) {
       gridEl.classList.remove('kpi-grid-ndx', 'lg:grid-cols-5', 'lg:grid-cols-6', 'lg:grid-cols-7', 'lg:grid-cols-8', 'xl:grid-cols-8', 'md:grid-cols-4', 'grid-cols-2');
       gridEl.classList.add('kpi-grid-spx');
@@ -1355,6 +1364,24 @@ function switchAssetPair(pair) {
   renderFairVixMonitorChart(currentFvTf);
     updateUI(liveOrActive);
     syncProbDistModule(liveOrActive);
+  }
+  if (pair === 'SPX') {
+    requestAnimationFrame(() => {
+      if (optTsData) {
+        updateOptTermStructureHUD();
+        renderOptTermStructureChart();
+      }
+      const optEl = document.getElementById('opt-term-structure-chart');
+      if (optEl && optEl.data && typeof Plotly !== 'undefined') {
+        try { Plotly.Plots.resize(optEl); } catch (e) {}
+      }
+      if (window.OvervixProbDist && typeof window.OvervixProbDist.resize === 'function') {
+        window.OvervixProbDist.resize();
+      }
+      if (window.OvervixEqRibbon && typeof window.OvervixEqRibbon.resize === 'function') {
+        window.OvervixEqRibbon.resize();
+      }
+    });
   }
 }
 
@@ -12352,7 +12379,7 @@ function setupChartFullscreenButtons() {
       });
       return;
     }
-    if (chartId === 'eq-ribbon-iv-chart,eq-ribbon-rr-chart' || chartId === 'eq-ribbon-iv-chart' || chartId === 'eq-ribbon-rr-chart') {
+    if (chartId && chartId.includes('eq-ribbon-')) {
       const runRibbonResize = () => {
         if (window.OvervixEqRibbon && typeof window.OvervixEqRibbon.resize === 'function') {
           window.OvervixEqRibbon.resize();
@@ -12736,6 +12763,7 @@ function updateOptTermStructureHUD() {
 function renderOptTermStructureChart() {
   const chartEl = document.getElementById('opt-term-structure-chart');
   if (!chartEl || typeof Plotly === 'undefined') return;
+  if (currentAssetPair === 'NDX') return;
 
   const snap = optTsData && optTsData.snapshot;
   const prevSnap = optTsData && optTsData.prev_close;
