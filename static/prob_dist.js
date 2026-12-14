@@ -197,6 +197,12 @@
       a = (rP * zC * zC - rC * zP * zP) / det;
       b = (zP * rC - zC * rP) / det;
     }
+    // Never draw an inverted concave parabola into the tails if live quotes dip slightly
+    if (b < 0) {
+      b = 0;
+      const denom = zP * zP + zC * zC;
+      a = denom > 1e-12 ? (rP * zP + rC * zC) / denom : 0;
+    }
     return { model: 'damped_poly', a, b, sigAtm, atmMove, kP, kC, exact: true };
   }
 
@@ -210,6 +216,8 @@
     const kC = (opts.callStrike && opts.callStrike > F)
       ? Math.log(opts.callStrike / F)
       : (+0.6745 * sigC * sqrtT + 0.5 * sigC * sigC * T);
+    const rawKA = (opts.atmStrike && opts.atmStrike > 0) ? Math.log(opts.atmStrike / F) : 0;
+    const kA = (rawKA > kP + 1e-4 && rawKA < kC - 1e-4) ? rawKA : 0;
 
     const w0 = sigAtm * sigAtm * T;
     const wp = sigP * sigP * T;
@@ -242,17 +250,19 @@
       for (let si = 0; si < sMults.length; si++) {
         const sm = sMults[si];
         const s = Math.max(1e-4, sm * atmMove);
-        const sq0 = Math.hypot(m, s);
+        const sqa = Math.hypot(kA - m, s);
         const sqp = Math.hypot(kP - m, s);
         const sqc = Math.hypot(kC - m, s);
-        const dp = sqp - sq0;
-        const dc = sqc - sq0;
-        const det = kP * dc - kC * dp;
+        const dp = sqp - sqa;
+        const dc = sqc - sqa;
+        const kpA = kP - kA;
+        const kcA = kC - kA;
+        const det = kpA * dc - kcA * dp;
         if (Math.abs(det) < 1e-15) continue;
 
         const rPar = ((wp - w0) * dc - (wc - w0) * dp) / det;
-        const vPar = (kP * (wc - w0) - kC * (wp - w0)) / det;
-        const uPar = w0 + rPar * m - vPar * sq0;
+        const vPar = (kpA * (wc - w0) - kcA * (wp - w0)) / det;
+        const uPar = w0 - rPar * (kA - m) - vPar * sqa;
         if (vPar < 0) continue;
 
         const rho = vPar > 1e-12 ? rPar / vPar : 0;
@@ -305,58 +315,37 @@
   }
 
   function fitSVI5Point(F, T, points, opts = {}) {
-    // Weighted 5-point Raw SVI fit pinning w(0) = w0 exactly (reduces each (m, s) to 2x2 closed form).
-    const atmPt = points.find((pt) => Math.abs(pt.k) < 1e-9);
+    // Unpinned normalized 3x3 weighted least squares Raw SVI fit across all live strike quotes.
+    const atmPt = points.find((pt) => pt.label === 'ATM') || points.find((pt) => Math.abs(pt.k) < 1e-6) || points[0];
     if (!atmPt) return null;
-    const w0 = atmPt.sig * atmPt.sig * T;
+    const wRef = Math.max(1e-9, atmPt.sig * atmPt.sig * T);
     const atmMove = Math.max(1e-4, atmPt.sig * Math.sqrt(T));
-    const nonAtm = points
-      .filter((pt) => Math.abs(pt.k) >= 1e-9 && pt.weight > 0)
+    const activePts = points
+      .filter((pt) => pt && Number.isFinite(pt.k) && pt.sig > 0 && pt.weight > 0)
       .map((pt) => ({
         k: pt.k,
-        dw: pt.sig * pt.sig * T - w0,
+        yNorm: (pt.sig * pt.sig * T) / wRef,
         ivObs: pt.sig * 100,
         wt: pt.weight,
       }));
-    if (nonAtm.length < 3) return null;
+    if (activePts.length < 4) return null;
 
     const vixTarget = (typeof opts.vixTarget === 'number' && opts.vixTarget > 0) ? opts.vixTarget : null;
 
-    const solveMs = (m, s) => {
-      const sq0 = Math.hypot(m, s);
-      let a11 = 0;
-      let a12 = 0;
-      let a22 = 0;
-      let b1 = 0;
-      let b2 = 0;
-      for (let i = 0; i < nonAtm.length; i++) {
-        const pt = nonAtm[i];
-        const phi = Math.hypot(pt.k - m, s) - sq0;
-        a11 += pt.wt * pt.k * pt.k;
-        a12 += pt.wt * pt.k * phi;
-        a22 += pt.wt * phi * phi;
-        b1 += pt.wt * pt.k * pt.dw;
-        b2 += pt.wt * phi * pt.dw;
-      }
-      const det = a11 * a22 - a12 * a12;
-      if (Math.abs(det) < 1e-20) return null;
-      const rPar = (b1 * a22 - b2 * a12) / det;
-      const vPar = (a11 * b2 - a12 * b1) / det;
-      const uPar = w0 + rPar * m - vPar * sq0;
-      if (vPar < 0) return null;
-
+    const evalCandidate = (uPar, rPar, vPar, m, s) => {
+      if (!Number.isFinite(uPar) || !Number.isFinite(rPar) || !Number.isFinite(vPar) || vPar < 0) return null;
       const rho = vPar > 1e-12 ? rPar / vPar : 0;
       if (Math.abs(rho) > 0.995) return null;
 
       const minW = uPar + vPar * s * Math.sqrt(Math.max(0, 1.0 - Math.min(0.999999, rho * rho)));
-      if (minW <= 0.03 * w0) return null;
-      if ((vPar + Math.abs(rPar)) > 1.90) return null;
+      if (minW <= 0.03 * wRef) return null;
+      if ((vPar + Math.abs(rPar)) > 1.95) return null;
       if (evalGatheralMinG(atmMove, uPar, rPar, vPar, m, s) < 0) return null;
 
       let errSum = 0;
       let wSum = 0;
-      for (let i = 0; i < nonAtm.length; i++) {
-        const pt = nonAtm[i];
+      for (let i = 0; i < activePts.length; i++) {
+        const pt = activePts[i];
         const wHat = Math.max(1e-8, uPar + rPar * (pt.k - m) + vPar * Math.hypot(pt.k - m, s));
         const ivHat = Math.sqrt(wHat / T) * 100;
         const diff = ivHat - pt.ivObs;
@@ -365,16 +354,92 @@
       }
       const rmse = Math.sqrt(errSum / Math.max(1e-9, wSum));
       let cost = rmse + 0.02 * (vPar + Math.abs(rPar));
-      if (vixTarget !== null && nonAtm.length < 4) {
+      if (vixTarget !== null && activePts.length < 5) {
         const mfFast = fastCarrMadanMfIv(F, T, uPar, rPar, vPar, m, s, atmMove);
         cost += 0.08 * Math.abs(mfFast - vixTarget) * 100;
       }
       return { model: 'svi_5pt', u: uPar, v: vPar, r: rPar, m, s, rho, rmse, cost, exact: false };
     };
 
+    const solveMs = (m, s) => {
+      let a11 = 0, a12 = 0, a13 = 0, a22 = 0, a23 = 0, a33 = 0;
+      let b1 = 0, b2 = 0, b3 = 0;
+      for (let i = 0; i < activePts.length; i++) {
+        const pt = activePts[i];
+        const wt = pt.wt;
+        const x2 = (pt.k - m) / atmMove;
+        const x3 = Math.hypot(pt.k - m, s) / atmMove;
+        const y = pt.yNorm;
+        a11 += wt;
+        a12 += wt * x2;
+        a13 += wt * x3;
+        a22 += wt * x2 * x2;
+        a23 += wt * x2 * x3;
+        a33 += wt * x3 * x3;
+        b1 += wt * y;
+        b2 += wt * x2 * y;
+        b3 += wt * x3 * y;
+      }
+      const c11 = a22 * a33 - a23 * a23;
+      const c12 = a13 * a23 - a12 * a33;
+      const c13 = a12 * a23 - a13 * a22;
+      const det = a11 * c11 + a12 * c12 + a13 * c13;
+      if (Math.abs(det) < 1e-12) return null;
+
+      const c22 = a11 * a33 - a13 * a13;
+      const c23 = a12 * a13 - a11 * a23;
+      const c33 = a11 * a22 - a12 * a12;
+
+      const uNorm = (b1 * c11 + b2 * c12 + b3 * c13) / det;
+      const rNorm = (b1 * c12 + b2 * c22 + b3 * c23) / det;
+      const vNorm = (b1 * c13 + b2 * c23 + b3 * c33) / det;
+
+      const uPar = uNorm * wRef;
+      const rPar = (rNorm * wRef) / atmMove;
+      const vPar = (vNorm * wRef) / atmMove;
+      return evalCandidate(uPar, rPar, vPar, m, s);
+    };
+
+    const solveMsClampedV = (m, s) => {
+      const vMults = [0.02, 0.06, 0.14, 0.28, 0.50];
+      let bestC = null;
+      let s00 = 0, s01 = 0, s11 = 0;
+      for (let i = 0; i < activePts.length; i++) {
+        const pt = activePts[i];
+        const x2 = (pt.k - m) / atmMove;
+        s00 += pt.wt;
+        s01 += pt.wt * x2;
+        s11 += pt.wt * x2 * x2;
+      }
+      const det2 = s00 * s11 - s01 * s01;
+      if (Math.abs(det2) < 1e-12) return null;
+
+      for (let vi = 0; vi < vMults.length; vi++) {
+        const vNorm = vMults[vi];
+        let t0 = 0, t1 = 0;
+        for (let i = 0; i < activePts.length; i++) {
+          const pt = activePts[i];
+          const x2 = (pt.k - m) / atmMove;
+          const x3 = Math.hypot(pt.k - m, s) / atmMove;
+          const z = pt.yNorm - vNorm * x3;
+          t0 += pt.wt * z;
+          t1 += pt.wt * x2 * z;
+        }
+        let uNorm = (t0 * s11 - t1 * s01) / det2;
+        let rNorm = (s00 * t1 - s01 * t0) / det2;
+        if (Math.abs(rNorm) > 0.99 * vNorm) {
+          rNorm = Math.sign(rNorm) * 0.99 * vNorm;
+          uNorm = (t0 - rNorm * s01) / s00;
+        }
+        const cand = evalCandidate(uNorm * wRef, (rNorm * wRef) / atmMove, (vNorm * wRef) / atmMove, m, s);
+        if (cand && (!bestC || cand.cost < bestC.cost)) bestC = cand;
+      }
+      return bestC;
+    };
+
     let best = null;
-    const mMults = [-1.5, -0.8, -0.3, 0.0, 0.3, 0.7, 1.1, 1.6, 2.2];
-    const sMults = [0.4, 0.7, 1.05, 1.5, 2.1, 2.9];
+    const mMults = [-2.0, -1.2, -0.6, -0.2, 0.2, 0.6, 1.0, 1.5, 2.0, 2.6];
+    const sMults = [0.25, 0.45, 0.75, 1.15, 1.7, 2.4, 3.3];
     for (let mi = 0; mi < mMults.length; mi++) {
       for (let si = 0; si < sMults.length; si++) {
         const cand = solveMs(mMults[mi] * atmMove, Math.max(1e-4, sMults[si] * atmMove));
@@ -395,6 +460,16 @@
       }
     }
 
+    // Convexity-guaranteed fallback pass if noisy live butterfly dipped negative
+    if (!best) {
+      for (let mi = 0; mi < mMults.length; mi++) {
+        for (let si = 0; si < sMults.length; si++) {
+          const cand = solveMsClampedV(mMults[mi] * atmMove, Math.max(1e-4, sMults[si] * atmMove));
+          if (cand && (!best || cand.cost < best.cost)) best = cand;
+        }
+      }
+    }
+
     return best;
   }
 
@@ -406,7 +481,7 @@
     }
     const zRaw = Math.log(K / F) / fit.atmMove;
     const z = 4.2 * Math.tanh(zRaw / 4.2);
-    return Math.max(0.02, fit.sigAtm * (1 + fit.a * z + fit.b * z * z));
+    return Math.max(Math.max(0.02, 0.35 * fit.sigAtm), fit.sigAtm * (1 + fit.a * z + fit.b * z * z));
   }
 
   function runModel() {
@@ -418,11 +493,13 @@
     let sigP;
     let sigC;
     let putStrike = null;
+    let atmStrike = null;
     let callStrike = null;
     if (state.liveSync && state.liveAnchorMeta) {
       sigP = Math.max(0.02, state.liveAnchorMeta.putIv / 100);
       sigC = Math.max(0.02, state.liveAnchorMeta.callIv / 100);
       putStrike = state.liveAnchorMeta.putStrike;
+      atmStrike = state.liveAnchorMeta.atmStrike;
       callStrike = state.liveAnchorMeta.callStrike;
     } else {
       const vols = anchorVolsFromParams(sigmaAtm, state.normRr, state.normBf);
@@ -446,6 +523,7 @@
     if (!fit) {
       fit = fitSVI3Point(F, T, sigmaAtm, sigP, sigC, {
         putStrike,
+        atmStrike,
         callStrike,
         vixTarget,
       });
@@ -1461,9 +1539,12 @@
         ? Math.log(smile.call_strike / F)
         : (0.6745 * sigC * sqrtT + 0.5 * sigC * sigC * T);
 
+      const hasAtmStrike = typeof smile.atm_strike === 'number' && smile.atm_strike > 0;
+      const kAtm = hasAtmStrike ? Math.log(smile.atm_strike / F) : 0;
+
       const points5 = [
         { label: '25Δ Put', k: kP, sig: sigP, weight: 3.0 },
-        { label: 'ATM', k: 0, sig: sigAtm, weight: 10.0 },
+        { label: 'ATM', k: kAtm, sig: sigAtm, weight: 8.0 },
         { label: '25Δ Call', k: kC, sig: sigC, weight: 3.0 },
       ];
 
@@ -1544,6 +1625,7 @@
         wing10Meta,
         liveAnchorMeta: {
           putStrike: smile.put_strike || null,
+          atmStrike: hasAtmStrike ? smile.atm_strike : null,
           callStrike: smile.call_strike || null,
           putIv: Number(smile.put_iv),
           atmIv: Number(smile.atm_iv),
