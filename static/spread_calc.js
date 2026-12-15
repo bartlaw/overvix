@@ -24,6 +24,7 @@
     isOpen: false,
     expirations: [], // [{ key, exp, iso_date, dte_days, dteFrac, trading_class, settlement, atm_iv, atm_iv_var, base_iv_var, fiv_var, atm_strike, mid, catalyst, events }]
     skewByKey: {},   // key ("YYYYMMDD_TC") -> smile object from optTsSelectedSlots
+    surfaceSmiles: [], // [{ dte, smile }] from dashboard risk_reversal surface (1D/9D/30D/90D)
     frontKey: '',
     backKey: '',
     activePreset: 'atm_call_cal',
@@ -304,50 +305,7 @@
   }
 
   function _legInfoForDelta(expObj, optType, absDelta) {
-    if (!expObj) return { strike: _snapStrike(sc.spot, 5), iv: 18.0, mid: null };
-    const type = optType === 'put' ? 'put' : 'call';
-    const smile = sc.skewByKey[expObj.key];
-    const dAbs = Math.min(0.95, Math.max(0.05, Number(absDelta || 0.5)));
-
-    if (Math.abs(dAbs - 0.5) < 0.02) {
-      const atm = _legInfoForExpiry(expObj, 'atm');
-      return { strike: atm.strike, iv: atm.iv, mid: type === 'call' ? atm.mid : null };
-    }
-    if (Math.abs(dAbs - 0.25) < 0.02) {
-      return _legInfoForExpiry(expObj, type === 'put' ? 'put25' : 'call25');
-    }
-
-    const step = _strikeStep(expObj);
-    const atmBaseIV = Number(expObj.atm_iv || expObj.atm_iv_var || 18.0);
-    const tYr = Math.max(expObj.dteFrac / 365.0, 0.25 / 365.0);
-    const fwd = sc.spot * Math.exp((RISK_FREE_RATE - DIV_YIELD) * tYr);
-    const discQ = Math.exp(DIV_YIELD * tYr);
-
-    const targetN = type === 'call' ? Math.min(0.99, Math.max(0.01, dAbs * discQ)) : Math.min(0.99, Math.max(0.01, (1 - dAbs) * discQ));
-    const d1 = normInv(targetN);
-
-    let estIV = atmBaseIV;
-    if (smile && typeof smile.atm_iv === 'number') {
-      const aIv = Number(smile.atm_iv);
-      if (type === 'put' && typeof smile.put_iv === 'number') {
-        const slope = (Number(smile.put_iv) - aIv) / 0.25;
-        estIV = dAbs <= 0.5 ? aIv + (0.5 - dAbs) * slope : aIv - (dAbs - 0.5) * Math.max(3, slope * 0.4);
-      } else if (type === 'call' && typeof smile.call_iv === 'number') {
-        const slope = (Number(smile.call_iv) - aIv) / 0.25;
-        estIV = dAbs <= 0.5 ? aIv + (0.5 - dAbs) * slope : aIv - (dAbs - 0.5) * Math.min(-3, slope * 0.4);
-      }
-    } else {
-      if (type === 'put') {
-        estIV = dAbs <= 0.5 ? atmBaseIV + (0.5 - dAbs) * 12.0 : atmBaseIV - (dAbs - 0.5) * 6.0;
-      } else {
-        estIV = dAbs <= 0.5 ? atmBaseIV - (0.5 - dAbs) * 6.0 : atmBaseIV + (dAbs - 0.5) * 12.0;
-      }
-    }
-    estIV = Math.min(120, Math.max(5, +estIV.toFixed(1)));
-    const sig = estIV / 100.0;
-    const sqT = Math.sqrt(tYr);
-    const rawK = fwd * Math.exp(-d1 * sig * sqT + 0.5 * sig * sig * tYr);
-    return { strike: _snapStrike(rawK, step), iv: estIV, mid: null };
+    return _solveLegForTargetDelta(expObj, optType, Number(absDelta || 0.5) * 100);
   }
 
   function _currentBsmDeltaPts(strike, dteDays, ivPct, optType, expObj = null) {
@@ -394,14 +352,22 @@
       if (exact !== null) return { iv: exact, hasLive: true };
     }
 
-    const loadedEntries = Object.entries(sc.skewByKey || {})
-      .filter(([, sm]) => sm && typeof sm.atm_iv === 'number')
-      .map(([k, sm]) => {
+    const loadedEntries = [];
+    Object.entries(sc.skewByKey || {}).forEach(([k, sm]) => {
+      if (sm && typeof sm.atm_iv === 'number') {
         const expMeta = _getExpByKey(k);
-        const smDte = Number(sm.dte ?? expMeta?.dteFrac ?? effDte);
-        return { sm, dteDiff: Math.abs(smDte - effDte) };
-      })
-      .sort((a, b) => a.dteDiff - b.dteDiff);
+        const smDte = Number(sm.dte_exact || sm.dte || expMeta?.dteFrac || effDte);
+        loadedEntries.push({ sm, dteDiff: Math.abs(smDte - effDte) });
+      }
+    });
+    (sc.surfaceSmiles || []).forEach((entry) => {
+      const sm = entry && entry.smile;
+      if (sm && typeof sm.atm_iv === 'number') {
+        const smDte = Number(entry.dte || sm.dte_exact || sm.dte || effDte);
+        loadedEntries.push({ sm, dteDiff: Math.abs(smDte - effDte) });
+      }
+    });
+    loadedEntries.sort((a, b) => a.dteDiff - b.dteDiff);
     if (loadedEntries.length) {
       for (let i = 0; i < loadedEntries.length; i++) {
         const cand = interpOne(loadedEntries[i].sm, atmBaseIV);
@@ -3486,6 +3452,30 @@
       ];
     }
 
+    // Seed live 1D/9D/30D/90D skew surface from risk_reversal without overwriting Row 4 selSlots
+    sc.surfaceSmiles = [];
+    const rr = ctx && ctx.riskReversal ? ctx.riskReversal : null;
+    if (rr && typeof rr === 'object') {
+      if (typeof rr.atm_iv === 'number' && (typeof rr.put_iv === 'number' || typeof rr.call_iv === 'number')) {
+        sc.surfaceSmiles.push({ dte: Number(rr.dte || 30), smile: rr });
+      }
+      const tenors = rr.tenors && typeof rr.tenors === 'object' ? rr.tenors : {};
+      [['d1', 1], ['d9', 9], ['d90', 90]].forEach(([tKey, fbDte]) => {
+        const sm = tenors[tKey];
+        if (sm && typeof sm === 'object' && typeof sm.atm_iv === 'number') {
+          sc.surfaceSmiles.push({ dte: Number(sm.dte_exact || sm.dte || fbDte), smile: sm });
+          const cleanExp = String(sm.expiration || '').replace(/-/g, '').slice(0, 8);
+          if (/^\d{8}$/.test(cleanExp)) {
+            const matched = sc.expirations.find((e) => e && e.exp === cleanExp && e.trading_class === (sm.settlement === 'AM' ? 'SPX' : 'SPXW'))
+              || sc.expirations.find((e) => e && e.exp === cleanExp);
+            if (matched && !sc.skewByKey[matched.key]) {
+              sc.skewByKey[matched.key] = sm;
+            }
+          }
+        }
+      });
+    }
+
     const spotVal = Number((ctx && ctx.liveSpot) || (snap && snap.spot) || (_tb() ? _tb().getLiveSpot() : 7200) || 7200);
     sc.spot = +(spotVal.toFixed(2));
     if (ctx && typeof ctx.spotVolBeta === 'number' && isFinite(ctx.spotVolBeta) && Math.abs(ctx.spotVolBeta) > 0.1) {
@@ -3589,14 +3579,41 @@
     document.getElementById('sc-tws-drawer')?.classList.add('hidden');
     exitTrackingMode(true);
 
+    const isDeltaPlay = Boolean(
+      spec.mode === 'double' ||
+      typeof spec.frontDelta === 'number' ||
+      typeof spec.backDelta === 'number' ||
+      (Array.isArray(spec.legsSpec) && spec.legsSpec.some((ls) => typeof ls.delta === 'number'))
+    );
+    sc.strikeInputMode = isDeltaPlay ? 'delta' : 'strike';
+
     if (spec.mode === 'double') {
-      applyPreset('double_cal_25d');
-      sc.activePreset = '';
+      sc.mode = 'double';
+      sc.dblPutTargetDelta = 25;
+      sc.dblCallTargetDelta = 25;
+      const putFront = _solveLegForTargetDelta(frontExp, 'put', 25, sc.shortDTE);
+      const putBackIv = _estimateIvAtStrikeForExp(backExp, 'put', putFront.strike, sc.longDTE);
+      const callFront = _solveLegForTargetDelta(frontExp, 'call', 25, sc.shortDTE);
+      const callBackIv = _estimateIvAtStrikeForExp(backExp, 'call', callFront.strike, sc.longDTE);
+      sc.dblPutStrike = putFront.strike;
+      sc.dblPutShortIV = putFront.iv;
+      sc.dblPutLongIV = putBackIv;
+      sc.dblPutShortOverride = putFront.mid;
+      sc.dblPutLongOverride = null;
+      sc.dblCallStrike = callFront.strike;
+      sc.dblCallShortIV = callFront.iv;
+      sc.dblCallLongIV = callBackIv;
+      sc.dblCallShortOverride = callFront.mid;
+      sc.dblCallLongOverride = null;
     } else if (spec.mode === 'single') {
       sc.mode = 'single';
       sc.type = spec.type === 'put' ? 'put' : 'call';
-      const fLeg = _legInfoForDelta(frontExp, sc.type, spec.frontDelta || 0.50);
-      const bLeg = _legInfoForDelta(backExp, sc.type, spec.backDelta || 0.50);
+      const fDeltaPts = Math.round((spec.frontDelta || 0.50) * 100);
+      const bDeltaPts = Math.round((spec.backDelta || 0.50) * 100);
+      sc.shortTargetDelta = fDeltaPts;
+      sc.longTargetDelta = bDeltaPts;
+      const fLeg = _solveLegForTargetDelta(frontExp, sc.type, fDeltaPts, sc.shortDTE);
+      const bLeg = _solveLegForTargetDelta(backExp, sc.type, bDeltaPts, sc.longDTE);
       sc.shortStrike = fLeg.strike;
       sc.shortIV = fLeg.iv;
       sc.shortOverride = fLeg.mid;
@@ -3608,20 +3625,25 @@
       const fExpObj = _getExpByKey(sc.frontKey);
       const bExpObj = _getExpByKey(sc.backKey);
       sc.customLegs = (spec.legsSpec || []).map((ls, idx) => {
-        const useExp = ls.bucket === 'back' ? bExpObj : fExpObj;
-        const info = _legInfoForDelta(useExp, ls.type, ls.delta);
+        const isBack = ls.bucket === 'back';
+        const useExp = isBack ? bExpObj : fExpObj;
+        const legDte = isBack ? sc.longDTE : sc.shortDTE;
+        const targetD = Math.round((ls.delta || 0.50) * 100);
+        const info = _solveLegForTargetDelta(useExp, ls.type, targetD, legDte);
         return {
           id: `c${idx + 1}`,
           side: ls.side < 0 ? -1 : 1,
           ratio: Math.max(1, Number(ls.ratio || 1)),
-          bucket: ls.bucket === 'back' ? 'back' : 'front',
+          bucket: isBack ? 'back' : 'front',
           type: ls.type === 'put' ? 'put' : 'call',
           strike: info.strike,
+          targetDelta: targetD,
           iv: info.iv,
           override: info.mid,
         };
       });
 
+      const origStrikes = sc.customLegs.map((l) => l.strike);
       const step = _strikeStep(fExpObj);
       if (spec.brokenWingCallFly && sc.customLegs.length === 3) {
         const [l0, l1, l2] = sc.customLegs;
@@ -3634,6 +3656,15 @@
         const l1 = sc.customLegs[1];
         l1.strike = l1.type === 'put' ? Math.max(100, l1.strike - step) : l1.strike + step;
       }
+      sc.customLegs.forEach((leg, i) => {
+        if (leg.strike !== origStrikes[i]) {
+          const useExp = leg.bucket === 'back' ? bExpObj : fExpObj;
+          const legDte = leg.bucket === 'back' ? sc.longDTE : sc.shortDTE;
+          leg.iv = _estimateIvAtStrikeForExp(useExp, leg.type, leg.strike, legDte);
+          leg.targetDelta = _currentBsmDeltaPts(leg.strike, legDte, leg.iv, leg.type, useExp);
+          leg.override = null;
+        }
+      });
       renderCustomLegsUI();
     }
 
@@ -3645,7 +3676,7 @@
     sc.spotMovePct = typeof spec.spotMove === 'number' ? spec.spotMove : 0.0;
     sc.evalTimePct = typeof spec.evalTimePct === 'number' ? spec.evalTimePct : 55;
     sc.heatmapMode = spec.heatmapMode || 'back';
-    _syncTargetDeltasFromCurrentStrikes();
+    if (!isDeltaPlay) _syncTargetDeltasFromCurrentStrikes();
 
     ensureStrikesVisibleRange();
     syncInputsFromState();

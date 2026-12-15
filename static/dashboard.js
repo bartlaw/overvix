@@ -8783,11 +8783,16 @@ function getSpreadCalcContext(source = 'Term Structure') {
     ? optTsData.snapshot.spot
     : (Number.isFinite(hudSpot) ? hudSpot : 7200);
   const slopeVal = parseFloat(document.getElementById('param-slope')?.textContent);
+  const activePayload = (currentViewMode === 'historical' && cachedHistoricalData)
+    ? cachedHistoricalData
+    : (lastLiveUpdatePayload || cachedBootstrap);
+  const riskReversal = activePayload && activePayload.risk_reversal ? activePayload.risk_reversal : null;
   return {
     optTsData,
     selectedSlots: optTsSelectedSlots,
     liveSpot,
     spotVolBeta: Number.isFinite(slopeVal) ? slopeVal : undefined,
+    riskReversal,
     source,
   };
 }
