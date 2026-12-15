@@ -33,6 +33,11 @@
     externalExpirySlots: [],
     showRotationPanel: true,
     rotSegment: null, // null -> auto-follow Playbook leader ('1_9' | '9_30' | '30_90')
+    selectedMatrixKey: null,
+    lastMatrixClickKey: null,
+    lastMatrixClickTs: 0,
+    lastRot: null,
+    lastSurface: null,
     assetPair: 'SPX',
     isHistorical: false,
     isGthEnabled: false,
@@ -2060,7 +2065,155 @@
     }
   }
 
-  function renderRotationMatrix(rot) {
+  const ROT_SEG_CALC_META = {
+    '1_9':   { frontKey: 'd1',  backKey: 'd9',  frontDte: 1,  frontMin: 1,  frontMax: 4,  backDte: 9,  backMin: 5,  backMax: 15,  frontLbl: '1D',  backLbl: '9D',  segLbl: '1D–9D' },
+    '9_30':  { frontKey: 'd9',  backKey: 'd30', frontDte: 9,  frontMin: 5,  frontMax: 15, backDte: 30, backMin: 21, backMax: 45,  frontLbl: '9D',  backLbl: '30D', segLbl: '9D–30D' },
+    '30_90': { frontKey: 'd30', backKey: 'd90', frontDte: 30, frontMin: 21, frontMax: 45, backDte: 90, backMin: 60, backMax: 120, frontLbl: '30D', backLbl: '90D', segLbl: '30D–90D' },
+  };
+
+  function getMatrixRefDelta(metricKey, m, rot) {
+    const curNum = (m && isFiniteNum(m.current)) ? Number(m.current) : null;
+    const customSample = (state.ghostMode === 'custom' && isFiniteNum(state.customRefTs))
+      ? findRotationSampleByTs(state.customRefTs, rot)
+      : null;
+    const snap1hSlopes = (state.ghostMode === '1h' && rot && rot.snapshots && rot.snapshots['1h'] && rot.snapshots['1h'].slopes)
+      ? rot.snapshots['1h'].slopes
+      : null;
+
+    if (customSample && curNum !== null && isFiniteNum(customSample[metricKey])) {
+      return curNum - Number(customSample[metricKey]);
+    }
+    if (state.ghostMode === '1h' && snap1hSlopes && curNum !== null && isFiniteNum(snap1hSlopes[metricKey])) {
+      return curNum - Number(snap1hSlopes[metricKey]);
+    }
+    if (state.ghostMode === 'open') {
+      return (m && isFiniteNum(m.session_delta)) ? Number(m.session_delta) : null;
+    }
+    if (m && isFiniteNum(m.delta_2h)) return Number(m.delta_2h);
+    return (m && isFiniteNum(m.session_delta)) ? Number(m.session_delta) : null;
+  }
+
+  function buildRotationTradeSpec(metricKey, rot, surface) {
+    const match = String(metricKey || '').match(/^(put|atm|call)_(1_9|9_30|30_90)$/);
+    if (!match) return null;
+    const rowKey = match[1];
+    const segKey = match[2];
+    const segCfg = ROT_SEG_CALC_META[segKey];
+    if (!segCfg) return null;
+
+    const metrics = (rot && rot.metrics) ? rot.metrics : {};
+    const m = metrics[metricKey] || {};
+    const curNum = isFiniteNum(m.current) ? Number(m.current) : null;
+    const refDelta = getMatrixRefDelta(metricKey, m, rot);
+    const isReverse = (curNum !== null && curNum <= -0.8) || (curNum !== null && curNum < 0 && refDelta !== null && refDelta <= -0.75);
+
+    const optType = rowKey === 'put' ? 'put' : 'call';
+    const delta = rowKey === 'atm' ? 0.50 : 0.25;
+    const deltaLbl = rowKey === 'put' ? '25Δ Put' : (rowKey === 'call' ? '25Δ Call' : 'ATM');
+    const shortWing = rowKey === 'put' ? 'Put' : (rowKey === 'call' ? 'Call' : 'ATM');
+
+    const baseRows = (surface && Array.isArray(surface.baseRows)) ? surface.baseRows : [];
+    const frontRow = baseRows.find((r) => r && r.key === segCfg.frontKey) || null;
+    const backRow = baseRows.find((r) => r && r.key === segCfg.backKey) || null;
+
+    const extractRowStrikeIv = (row) => {
+      if (!row || row.isConstant) return { expStr: null, strike: null, iv: null };
+      const expStr = /^\d{8}$/.test(String(row.expiration || '')) ? String(row.expiration) : null;
+      const strike = rowKey === 'put' ? row.putStrike : (rowKey === 'call' ? row.callStrike : row.atmStrike);
+      const iv = rowKey === 'put' ? row.putIv : (rowKey === 'call' ? row.callIv : row.atmIv);
+      return {
+        expStr,
+        strike: isFinitePos(strike) ? Number(strike) : null,
+        iv: isFinitePos(iv) ? Number(iv) : null,
+      };
+    };
+
+    const fMeta = extractRowStrikeIv(frontRow);
+    const bMeta = extractRowStrikeIv(backRow);
+    const curTxt = curNum !== null ? fmtSigned(curNum, 2) : '--';
+    const dteRatioLabel = `${segCfg.frontLbl}/${segCfg.backLbl}`;
+
+    const baseSpec = {
+      metricKey,
+      segKey,
+      rowKey,
+      segLbl: segCfg.segLbl,
+      deltaLbl,
+      curNum,
+      curTxt,
+      isReverse,
+      frontDte: segCfg.frontDte,
+      frontMin: segCfg.frontMin,
+      frontMax: segCfg.frontMax,
+      backDte: segCfg.backDte,
+      backMin: segCfg.backMin,
+      backMax: segCfg.backMax,
+      frontExpStr: fMeta.expStr,
+      frontStrike: fMeta.strike,
+      frontIv: fMeta.iv,
+      backExpStr: bMeta.expStr,
+      backStrike: bMeta.strike,
+      backIv: bMeta.iv,
+      setupTitle: '3×3 Rotation Matrix',
+      status: isReverse ? 'FRONT CRUSHED' : (curNum !== null && curNum >= 0.75 ? 'FRONT RICH' : 'ROTATION'),
+    };
+
+    if (isReverse) {
+      return {
+        ...baseSpec,
+        mode: 'custom',
+        legsSpec: [
+          { side: 1, ratio: 1, bucket: 'front', type: optType, delta },
+          { side: -1, ratio: 1, bucket: 'back', type: optType, delta },
+        ],
+        spotMove: 0.0,
+        evalTimePct: 50,
+        frontIvShift: 1.5,
+        ivShift: 0.0,
+        heatmapMode: 'front',
+        shortAction: `Buy ${segCfg.frontLbl} / Sell ${segCfg.backLbl} ${shortWing}`,
+        strategyLabel: `Rev ${dteRatioLabel} ${shortWing}`,
+        structureText: `${segCfg.segLbl} ${deltaLbl} (${curTxt}): Buy ${segCfg.frontLbl} / Sell ${segCfg.backLbl}`,
+        hint: `Buy ${segCfg.frontLbl} ${deltaLbl} / Sell ${segCfg.backLbl} ${deltaLbl} (Front Crushed ${curTxt})`,
+      };
+    }
+
+    return {
+      ...baseSpec,
+      mode: 'single',
+      type: optType,
+      frontDelta: delta,
+      backDelta: delta,
+      spotMove: 0.0,
+      evalTimePct: segKey === '30_90' ? 45 : 50,
+      frontIvShift: -1.5,
+      ivShift: -0.5,
+      heatmapMode: 'back',
+      shortAction: `Sell ${segCfg.frontLbl} / Buy ${segCfg.backLbl} ${shortWing}`,
+      strategyLabel: `${dteRatioLabel} ${shortWing} ${delta === 0.5 ? 'Cal' : 'Diag'}`,
+      structureText: `${segCfg.segLbl} ${deltaLbl} (${curTxt}): Sell ${segCfg.frontLbl} / Buy ${segCfg.backLbl}`,
+      hint: `Sell ${segCfg.frontLbl} ${deltaLbl} / Buy ${segCfg.backLbl} ${deltaLbl} (Slope ${curTxt})`,
+    };
+  }
+
+  function openRotationCellInCalc(metricKey) {
+    const spec = buildRotationTradeSpec(metricKey, state.lastRot, state.lastSurface);
+    if (!spec || !window.OvervixSpreadCalc || typeof window.OvervixSpreadCalc.openRotationTrade !== 'function') return;
+
+    const launch = () => window.OvervixSpreadCalc.openRotationTrade(spec);
+    const card = els['card-panel-eq-ribbon'];
+    if (card && card.classList.contains('chart-card-fullscreen')) {
+      const fsBtn = card.querySelector('.btn-chart-fs');
+      if (fsBtn) fsBtn.click();
+      requestAnimationFrame(() => {
+        requestAnimationFrame(launch);
+      });
+      return;
+    }
+    launch();
+  }
+
+  function renderRotationMatrix(rot, surface) {
     const container = els['eq-ribbon-rot-matrix'];
     const leaderBadge = els['eq-ribbon-matrix-leader'];
     if (!container) return;
@@ -2088,22 +2241,33 @@
       }
     }
 
-    const shiftCellTone = (shiftVal, isActiveCol, isDom) => {
-      let bg = 'bg-slate-950/70 border-slate-800/80';
+    const shiftCellTone = (shiftVal, isActiveCol, isDom, isSel) => {
+      let bg = 'bg-slate-950/70';
+      let border = 'border-slate-800/80';
       let txt = 'text-slate-300';
       if (isFiniteNum(shiftVal)) {
         const absV = Math.abs(shiftVal);
         if (shiftVal >= 0.75) {
-          bg = absV >= 1.5 ? 'bg-rose-950/55 border-rose-700/70' : 'bg-rose-950/30 border-rose-800/50';
+          bg = absV >= 1.5 ? 'bg-rose-950/55' : 'bg-rose-950/30';
+          border = absV >= 1.5 ? 'border-rose-700/70' : 'border-rose-800/50';
           txt = 'text-rose-300';
         } else if (shiftVal <= -0.75) {
-          bg = absV >= 1.5 ? 'bg-emerald-950/55 border-emerald-700/70' : 'bg-emerald-950/30 border-emerald-800/50';
+          bg = absV >= 1.5 ? 'bg-emerald-950/55' : 'bg-emerald-950/30';
+          border = absV >= 1.5 ? 'border-emerald-700/70' : 'border-emerald-800/50';
           txt = 'text-emerald-300';
         }
       }
-      const colRing = isActiveCol && !isDom ? 'border-cyan-500/45' : '';
-      const domRing = isDom ? 'ring-1 ring-emerald-400/80 border-emerald-400/80' : '';
-      return { cls: `${bg} ${colRing} ${domRing}`.trim(), txt };
+      let ring = '';
+      if (isSel) {
+        border = 'border-cyan-400';
+        ring = 'ring-1 ring-cyan-400/90';
+      } else if (isDom) {
+        border = 'border-emerald-400/80';
+        ring = 'ring-1 ring-emerald-400/80';
+      } else if (isActiveCol) {
+        border = 'border-cyan-500/45';
+      }
+      return { cls: `${bg} ${border} ${ring}`.trim(), txt };
     };
 
     const headerCols = ROT_SEGMENTS.map((seg) => {
@@ -2121,17 +2285,19 @@
       : null;
 
     let refModeLabel = 'Δ2h';
-    let footerRefNote = '+ Front bid / − Front crush';
     if (customSample) {
       refModeLabel = 'ΔRef';
-      footerRefNote = `Δ vs ${formatEtHHMM(customSample.ts)} ET (pinned)`;
     } else if (state.ghostMode === '1h' && snap1hSlopes) {
       refModeLabel = 'Δ1h';
-      footerRefNote = 'Δ vs 1h ago';
     } else if (state.ghostMode === 'open') {
       refModeLabel = 'ΔOpn';
-      footerRefNote = 'Δ vs Session Open';
     }
+
+    const fallbackKey = domKey && metrics[domKey] ? domKey : `call_${activeSeg}`;
+    const selectedKey = (state.selectedMatrixKey && /^(put|atm|call)_(1_9|9_30|30_90)$/.test(state.selectedMatrixKey))
+      ? state.selectedMatrixKey
+      : fallbackKey;
+    const selectedSpec = buildRotationTradeSpec(selectedKey, rot, surface);
 
     const deltaRows = [
       { key: 'put', label: '25Δ Put', labelCls: 'text-rose-300' },
@@ -2143,34 +2309,28 @@
         const m = metrics[mk] || {};
         const curNum = isFiniteNum(m.current) ? Number(m.current) : null;
         const curVal = curNum !== null ? fmtSigned(curNum, 2) : '--';
-
-        let refDelta = null;
-        if (customSample && curNum !== null && isFiniteNum(customSample[mk])) {
-          refDelta = curNum - Number(customSample[mk]);
-        } else if (state.ghostMode === '1h' && snap1hSlopes && curNum !== null && isFiniteNum(snap1hSlopes[mk])) {
-          refDelta = curNum - Number(snap1hSlopes[mk]);
-        } else if (state.ghostMode === 'open') {
-          refDelta = isFiniteNum(m.session_delta) ? Number(m.session_delta) : null;
-        } else {
-          refDelta = isFiniteNum(m.delta_2h)
-            ? Number(m.delta_2h)
-            : (isFiniteNum(m.session_delta) ? Number(m.session_delta) : null);
-        }
+        const refDelta = getMatrixRefDelta(mk, m, rot);
 
         const refTxt = isFiniteNum(refDelta) ? `${refModeLabel} ${fmtSigned(refDelta, 2)}` : `${refModeLabel} --`;
         const dSessTxt = isFiniteNum(m.session_delta) ? fmtSigned(Number(m.session_delta), 1) : '--';
         const rngTxt = isFiniteNum(m.intraday_range) ? Number(m.intraday_range).toFixed(1) : '--';
         const isDom = mk === domKey;
+        const isSel = mk === selectedKey;
         const isAct = seg.key === activeSeg;
-        const tone = shiftCellTone(refDelta, isAct, isDom);
-        return `<button type="button" data-matrix-seg="${seg.key}" class="text-left rounded-lg border px-2 py-1.5 transition hover:brightness-110 cursor-pointer ${tone.cls}" title="${m.label || mk}&#10;Current: ${curVal}&#10;Ref Shift: ${refTxt}&#10;Session Shift: ${dSessTxt}&#10;Intraday Range: ${rngTxt}">
+        const tone = shiftCellTone(refDelta, isAct, isDom, isSel);
+        const cellSpec = buildRotationTradeSpec(mk, rot, surface);
+        const propLine = cellSpec ? `&#10;Proposed: ${cellSpec.shortAction} (Click ↗ or dbl-click)` : '';
+        return `<div role="button" tabindex="0" data-matrix-seg="${seg.key}" data-matrix-key="${mk}" class="group relative text-left rounded-lg border px-2 py-1.5 transition hover:brightness-110 cursor-pointer ${tone.cls}" title="${m.label || mk}&#10;Current: ${curVal}&#10;Ref Shift: ${refTxt}&#10;Session Shift: ${dSessTxt}&#10;Intraday Range: ${rngTxt}${propLine}">
           <div class="flex items-center justify-between gap-1">
             <span class="font-bold text-slate-100 text-[11px]">${curVal}</span>
-            ${isDom ? '<span class="text-emerald-300 text-[9px]" title="Playbook Dominant Shift">★</span>' : ''}
+            <span class="flex items-center gap-0.5">
+              ${isDom ? '<span class="text-emerald-300 text-[9px]" title="Playbook Dominant Shift">★</span>' : ''}
+              <button type="button" data-matrix-calc="${mk}" class="text-[9.5px] leading-none px-1 py-0.5 rounded text-slate-400 hover:text-cyan-200 hover:bg-cyan-950/90 transition cursor-pointer" title="Open ${cellSpec ? cellSpec.shortAction : mk} in Scenario Calculator">↗</button>
+            </span>
           </div>
           <div class="text-[9.5px] font-semibold ${tone.txt}">${refTxt}</div>
           <div class="text-[8.5px] text-slate-400">S:${dSessTxt} · R:${rngTxt}</div>
-        </button>`;
+        </div>`;
       }).join('');
       return `
         <div class="flex items-center font-bold ${dRow.labelCls} text-[10px] pl-1">${dRow.label}</div>
@@ -2178,15 +2338,19 @@
       `;
     }).join('');
 
+    const footerSummary = selectedSpec
+      ? `<span class="truncate min-w-0"><span class="text-slate-300 font-semibold">${selectedSpec.segLbl} ${selectedSpec.deltaLbl}</span> <span class="text-slate-600">·</span> <span class="${selectedSpec.isReverse ? 'text-emerald-300' : 'text-cyan-300'}">${selectedSpec.shortAction}</span></span>
+         <button type="button" data-matrix-open-selected="${selectedKey}" class="px-2 py-0.5 rounded bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-600/70 text-cyan-200 hover:text-white text-[9.5px] font-semibold transition cursor-pointer whitespace-nowrap flex-shrink-0" title="Open ${selectedSpec.shortAction} in SPX Scenario Calculator">Open in Calc ↗</button>`
+      : `<span class="text-slate-500">Click cell to plot &amp; select</span>`;
+
     container.innerHTML = `
       <div class="grid grid-cols-4 gap-1.5 items-stretch flex-1">
         <div class="flex items-center text-[9px] uppercase tracking-wider text-slate-500 pl-1">Delta</div>
         ${headerCols}
         ${deltaRows}
       </div>
-      <div class="mt-2 pt-1.5 border-t border-slate-800/70 flex items-center justify-between text-[9px] text-slate-500">
-        <span>${footerRefNote}</span>
-        <span>Click col to plot</span>
+      <div class="mt-2 pt-1.5 border-t border-slate-800/70 flex items-center justify-between gap-2 text-[9px]">
+        ${footerSummary}
       </div>
     `;
   }
@@ -2208,6 +2372,8 @@
       isHistorical: state.isHistorical,
       isGthEnabled: state.isGthEnabled,
     });
+    state.lastRot = rot;
+    state.lastSurface = surface;
     const sig = computeSurfaceSig(surface, rot);
     syncToggleButtons(surface, rot);
     if (!force && sig === state.lastSig) return;
@@ -2216,7 +2382,7 @@
     renderCharts(surface, rot);
     if (state.showRotationPanel) {
       renderRotationChart(rot);
-      renderRotationMatrix(rot);
+      renderRotationMatrix(rot, surface);
     }
   }
 
@@ -2379,6 +2545,35 @@
     });
     if (els['eq-ribbon-rot-matrix']) {
       els['eq-ribbon-rot-matrix'].addEventListener('click', (e) => {
+        const calcBtn = e.target && typeof e.target.closest === 'function'
+          ? (e.target.closest('[data-matrix-calc]') || e.target.closest('[data-matrix-open-selected]'))
+          : null;
+        if (calcBtn) {
+          e.stopPropagation();
+          const mk = calcBtn.getAttribute('data-matrix-calc') || calcBtn.getAttribute('data-matrix-open-selected');
+          if (mk) openRotationCellInCalc(mk);
+          return;
+        }
+        const cellEl = e.target && typeof e.target.closest === 'function'
+          ? e.target.closest('[data-matrix-key]')
+          : null;
+        if (cellEl) {
+          const mk = cellEl.getAttribute('data-matrix-key');
+          const segKey = cellEl.getAttribute('data-matrix-seg');
+          const nowTs = Date.now();
+          if (mk && state.lastMatrixClickKey === mk && (nowTs - state.lastMatrixClickTs) <= 380) {
+            state.lastMatrixClickKey = null;
+            state.lastMatrixClickTs = 0;
+            openRotationCellInCalc(mk);
+            return;
+          }
+          state.lastMatrixClickKey = mk || null;
+          state.lastMatrixClickTs = nowTs;
+          if (mk) state.selectedMatrixKey = mk;
+          if (segKey && ROT_SEGMENTS.some((s) => s.key === segKey)) state.rotSegment = segKey;
+          renderAll(true);
+          return;
+        }
         const targetBtn = e.target && typeof e.target.closest === 'function'
           ? e.target.closest('[data-matrix-seg]')
           : null;

@@ -3152,6 +3152,125 @@
     requestAnimationFrame(() => resizeCanvas());
   }
 
+  function openRotationTrade(spec, ctx) {
+    if (!spec) {
+      open(ctx);
+      return;
+    }
+    const baseCtx = typeof sc.contextProvider === 'function' ? sc.contextProvider() : {};
+    const effectiveCtx = { ...baseCtx, ...(ctx || {}), source: 'Rotation Matrix', returnToPopover: null };
+    _seedContext(effectiveCtx);
+    _populateExpiryDropdowns();
+
+    let frontExp = null;
+    let frontMatchedExact = false;
+    if (spec.frontExpStr && /^\d{8}$/.test(String(spec.frontExpStr))) {
+      frontExp = sc.expirations.find((e) => e && e.exp === String(spec.frontExpStr)) || null;
+      frontMatchedExact = Boolean(frontExp);
+    }
+    if (!frontExp) {
+      frontExp = _findClosestExpiry(spec.frontDte || 9, spec.frontMin || 1, spec.frontMax || 15, null) || sc.expirations[0];
+    }
+    sc.frontKey = frontExp ? frontExp.key : sc.frontKey;
+
+    let backExp = null;
+    let backMatchedExact = false;
+    if (spec.backExpStr && /^\d{8}$/.test(String(spec.backExpStr))) {
+      backExp = sc.expirations.find((e) => e && e.exp === String(spec.backExpStr) && (!frontExp || e.key !== frontExp.key)) || null;
+      backMatchedExact = Boolean(backExp);
+    }
+    if (!backExp) {
+      backExp = _findClosestExpiry(spec.backDte || 30, spec.backMin || 21, spec.backMax || 45, sc.frontKey);
+    }
+    if (frontExp && backExp && backExp.dteFrac <= frontExp.dteFrac) {
+      const later = sc.expirations.filter((e) => e && e.dteFrac > frontExp.dteFrac);
+      if (later.length) {
+        backExp = later.reduce((best, cur) => (Math.abs(cur.dte_days - (spec.backDte || 30)) < Math.abs(best.dte_days - (spec.backDte || 30)) ? cur : best), later[0]);
+        backMatchedExact = Boolean(spec.backExpStr && backExp.exp === String(spec.backExpStr));
+      }
+    }
+    sc.backKey = backExp ? backExp.key : sc.frontKey;
+
+    sc.shortDTE = +(frontExp ? frontExp.dteFrac : 7).toFixed(2);
+    sc.longDTE = +(backExp ? Math.max(frontExp ? frontExp.dteFrac + 0.5 : 14, backExp.dteFrac) : 30).toFixed(2);
+    sc.activePreset = '';
+    sc.launchSource = 'Rotation Matrix';
+    sc.playbookMeta = {
+      setupId: 'EQUAL_DELTA_ROTATION',
+      setupTitle: spec.setupTitle || '3×3 Rotation Matrix',
+      status: spec.status || 'ROTATION',
+      score: null,
+      structureText: spec.structureText || '',
+      strategyLabel: spec.strategyLabel || 'Spread',
+      hint: spec.hint || '',
+    };
+
+    document.getElementById('sc-fetch-status')?.classList.add('hidden');
+    document.getElementById('sc-save-drawer')?.classList.add('hidden');
+    document.getElementById('sc-tws-drawer')?.classList.add('hidden');
+    exitTrackingMode(true);
+
+    const resolveBucketLeg = (bucket, optType, absDelta) => {
+      const expObj = bucket === 'back' ? backExp : frontExp;
+      const matchedExact = bucket === 'back' ? backMatchedExact : frontMatchedExact;
+      const exactK = bucket === 'back' ? spec.backStrike : spec.frontStrike;
+      const exactIv = bucket === 'back' ? spec.backIv : spec.frontIv;
+      const fallback = _legInfoForDelta(expObj, optType, absDelta);
+      if (matchedExact && typeof exactK === 'number' && exactK > 0) {
+        const useIv = (typeof exactIv === 'number' && exactIv > 1 && exactIv < 200) ? +exactIv.toFixed(1) : fallback.iv;
+        return { strike: _snapStrike(exactK, _strikeStep(expObj)), iv: useIv, mid: null };
+      }
+      return fallback;
+    };
+
+    if (spec.mode === 'single') {
+      sc.mode = 'single';
+      sc.type = spec.type === 'put' ? 'put' : 'call';
+      const fLeg = resolveBucketLeg('front', sc.type, spec.frontDelta || 0.50);
+      const bLeg = resolveBucketLeg('back', sc.type, spec.backDelta || 0.50);
+      sc.shortStrike = fLeg.strike;
+      sc.shortIV = fLeg.iv;
+      sc.shortOverride = fLeg.mid;
+      sc.longStrike = bLeg.strike;
+      sc.longIV = bLeg.iv;
+      sc.longOverride = bLeg.mid;
+    } else {
+      sc.mode = 'custom';
+      sc.customLegs = (spec.legsSpec || []).map((ls, idx) => {
+        const bucket = ls.bucket === 'back' ? 'back' : 'front';
+        const info = resolveBucketLeg(bucket, ls.type, ls.delta);
+        return {
+          id: `c${idx + 1}`,
+          side: ls.side < 0 ? -1 : 1,
+          ratio: Math.max(1, Number(ls.ratio || 1)),
+          bucket,
+          type: ls.type === 'put' ? 'put' : 'call',
+          strike: info.strike,
+          iv: info.iv,
+          override: info.mid,
+        };
+      });
+      renderCustomLegsUI();
+    }
+
+    const fExp = _getExpByKey(sc.frontKey);
+    const bExp = _getExpByKey(sc.backKey);
+    sc.defaultFrontCrush = _estimateDefaultFrontCrush(fExp, bExp);
+    sc.frontIvShift = typeof spec.frontIvShift === 'number' ? spec.frontIvShift : sc.defaultFrontCrush;
+    sc.ivShift = typeof spec.ivShift === 'number' ? spec.ivShift : -1.0;
+    sc.spotMovePct = typeof spec.spotMove === 'number' ? spec.spotMove : 0.0;
+    sc.evalTimePct = typeof spec.evalTimePct === 'number' ? spec.evalTimePct : 55;
+    sc.heatmapMode = spec.heatmapMode || 'back';
+
+    ensureStrikesVisibleRange();
+    syncInputsFromState();
+    recalculateAll();
+
+    sc.isOpen = true;
+    document.getElementById('modal-spread-calc')?.classList.remove('hidden');
+    requestAnimationFrame(() => resizeCanvas());
+  }
+
   function openSavedTrade(tradeOrId, ctx) {
     const effectiveCtx = ctx || (typeof sc.contextProvider === 'function' ? sc.contextProvider() : {});
     _seedContext(effectiveCtx);
@@ -3518,6 +3637,7 @@
     close,
     openSavedTrade,
     openPlaybookTrade,
+    openRotationTrade,
     canOpenPlaybookTrade,
     setContextProvider,
   };
