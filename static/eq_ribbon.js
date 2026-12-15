@@ -2470,8 +2470,8 @@
         heatmapMode: 'front',
         shortAction: `Buy ${segCfg.frontLbl} / Sell ${segCfg.backLbl} ${shortWing}`,
         strategyLabel: `Rev ${dteRatioLabel} ${shortWing}`,
-        structureText: `${segCfg.segLbl} ${deltaLbl} (${clockLbl} ${curTxt}): Buy ${segCfg.frontLbl} / Sell ${segCfg.backLbl}${flowNote}`,
-        hint: `Buy ${segCfg.frontLbl} ${deltaLbl} / Sell ${segCfg.backLbl} ${deltaLbl} (${clockLbl} ${curTxt} · ${alignmentTag})`,
+        structureText: `${segCfg.segLbl} ${deltaLbl} (Signal ${clockLbl} ${curTxt}): Buy ${segCfg.frontLbl} / Sell ${segCfg.backLbl}${flowNote}`,
+        hint: `Buy ${segCfg.frontLbl} ${deltaLbl} / Sell ${segCfg.backLbl} ${deltaLbl} (Signal: ${clockLbl} ${curTxt} · ${alignmentTag}${useVar ? ' · Priced in Cal BS' : ''})`,
       };
     }
 
@@ -2488,8 +2488,8 @@
       heatmapMode: 'back',
       shortAction: `Sell ${segCfg.frontLbl} / Buy ${segCfg.backLbl} ${shortWing}`,
       strategyLabel: `${dteRatioLabel} ${shortWing} ${delta === 0.5 ? 'Cal' : 'Diag'}`,
-      structureText: `${segCfg.segLbl} ${deltaLbl} (${clockLbl} ${curTxt}): Sell ${segCfg.frontLbl} / Buy ${segCfg.backLbl}${flowNote}`,
-      hint: `Sell ${segCfg.frontLbl} ${deltaLbl} / Buy ${segCfg.backLbl} ${deltaLbl} (${clockLbl} ${curTxt} · ${alignmentTag})`,
+      structureText: `${segCfg.segLbl} ${deltaLbl} (Signal ${clockLbl} ${curTxt}): Sell ${segCfg.frontLbl} / Buy ${segCfg.backLbl}${flowNote}`,
+      hint: `Sell ${segCfg.frontLbl} ${deltaLbl} / Buy ${segCfg.backLbl} ${deltaLbl} (Signal: ${clockLbl} ${curTxt} · ${alignmentTag}${useVar ? ' · Priced in Cal BS' : ''})`,
     };
   }
 

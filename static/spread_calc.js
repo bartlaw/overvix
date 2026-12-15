@@ -878,24 +878,26 @@
     sc.shortDTE = +frontExp.dteFrac.toFixed(2);
     sc.longDTE = +Math.max(frontExp.dteFrac + 0.5, backExp.dteFrac).toFixed(2);
 
-    const fAtm = _legInfoForExpiry(frontExp, 'atm');
-    const bAtm = _legInfoForExpiry(backExp, 'atm');
-    const fC25 = _legInfoForExpiry(frontExp, 'call25');
-    const bC25 = _legInfoForExpiry(backExp, 'call25');
-    const fP25 = _legInfoForExpiry(frontExp, 'put25');
-    const bP25 = _legInfoForExpiry(backExp, 'put25');
+    const fAtm = _solveLegForTargetDelta(frontExp, 'call', 50, sc.shortDTE);
+    const bAtm = _solveLegForTargetDelta(backExp, 'call', 50, sc.longDTE);
+    const fC25 = _solveLegForTargetDelta(frontExp, 'call', 25, sc.shortDTE);
+    const bC25 = _solveLegForTargetDelta(backExp, 'call', 25, sc.longDTE);
+    const fP25 = _solveLegForTargetDelta(frontExp, 'put', 25, sc.shortDTE);
+    const bP25 = _solveLegForTargetDelta(backExp, 'put', 25, sc.longDTE);
 
     if (presetId === 'double_cal_25d') {
       sc.mode = 'double';
+      sc.dblPutTargetDelta = 25;
+      sc.dblCallTargetDelta = 25;
       sc.dblPutStrike = fP25.strike;
       sc.dblPutShortIV = fP25.iv;
-      sc.dblPutLongIV = bP25.iv;
+      sc.dblPutLongIV = (bP25.strike === fP25.strike) ? bP25.iv : _estimateIvAtStrikeForExp(backExp, 'put', fP25.strike, sc.longDTE);
       sc.dblPutShortOverride = fP25.mid;
       sc.dblPutLongOverride = (bP25.strike === fP25.strike) ? bP25.mid : null;
 
       sc.dblCallStrike = fC25.strike;
       sc.dblCallShortIV = fC25.iv;
-      sc.dblCallLongIV = bC25.iv;
+      sc.dblCallLongIV = (bC25.strike === fC25.strike) ? bC25.iv : _estimateIvAtStrikeForExp(backExp, 'call', fC25.strike, sc.longDTE);
       sc.dblCallShortOverride = fC25.mid;
       sc.dblCallLongOverride = (bC25.strike === fC25.strike) ? bC25.mid : null;
     } else if (presetId === 'upside_call_cal') {
@@ -905,8 +907,10 @@
       sc.shortIV = fC25.iv;
       sc.shortOverride = fC25.mid;
       sc.longStrike = fC25.strike;
-      sc.longIV = (bC25.strike === fC25.strike) ? bC25.iv : bAtm.iv;
+      sc.longIV = (bC25.strike === fC25.strike) ? bC25.iv : _estimateIvAtStrikeForExp(backExp, 'call', fC25.strike, sc.longDTE);
       sc.longOverride = (bC25.strike === fC25.strike) ? bC25.mid : null;
+      sc.shortTargetDelta = 25;
+      sc.longTargetDelta = _currentBsmDeltaPts(sc.longStrike, sc.longDTE, sc.longIV, 'call', backExp);
     } else if (presetId === 'atm_call_diag') {
       sc.mode = 'single';
       sc.type = 'call';
@@ -914,8 +918,10 @@
       sc.shortIV = fAtm.iv;
       sc.shortOverride = fAtm.mid;
       sc.longStrike = bAtm.strike !== fAtm.strike ? bAtm.strike : fAtm.strike + _strikeStep(backExp);
-      sc.longIV = bAtm.iv;
+      sc.longIV = (sc.longStrike === bAtm.strike) ? bAtm.iv : _estimateIvAtStrikeForExp(backExp, 'call', sc.longStrike, sc.longDTE);
       sc.longOverride = (bAtm.strike === sc.longStrike) ? bAtm.mid : null;
+      sc.shortTargetDelta = 50;
+      sc.longTargetDelta = _currentBsmDeltaPts(sc.longStrike, sc.longDTE, sc.longIV, 'call', backExp);
     } else if (presetId === 'put_25d_diag') {
       sc.mode = 'single';
       sc.type = 'put';
@@ -925,6 +931,8 @@
       sc.longStrike = bP25.strike;
       sc.longIV = bP25.iv;
       sc.longOverride = bP25.mid;
+      sc.shortTargetDelta = 25;
+      sc.longTargetDelta = 25;
     } else {
       // 'atm_call_cal'
       sc.mode = 'single';
@@ -933,10 +941,11 @@
       sc.shortIV = fAtm.iv;
       sc.shortOverride = fAtm.mid;
       sc.longStrike = fAtm.strike;
-      sc.longIV = (bAtm.strike === fAtm.strike) ? bAtm.iv : +Number(backExp.atm_iv || bAtm.iv).toFixed(1);
+      sc.longIV = (bAtm.strike === fAtm.strike) ? bAtm.iv : _estimateIvAtStrikeForExp(backExp, 'call', fAtm.strike, sc.longDTE);
       sc.longOverride = (bAtm.strike === fAtm.strike) ? bAtm.mid : null;
+      sc.shortTargetDelta = 50;
+      sc.longTargetDelta = _currentBsmDeltaPts(sc.longStrike, sc.longDTE, sc.longIV, 'call', backExp);
     }
-    _syncTargetDeltasFromCurrentStrikes();
   }
 
   function clampChartRange(val) {
@@ -3698,10 +3707,8 @@
     _populateExpiryDropdowns();
 
     let frontExp = null;
-    let frontMatchedExact = false;
     if (spec.frontExpStr && /^\d{8}$/.test(String(spec.frontExpStr))) {
       frontExp = sc.expirations.find((e) => e && e.exp === String(spec.frontExpStr)) || null;
-      frontMatchedExact = Boolean(frontExp);
     }
     if (!frontExp) {
       frontExp = _findClosestExpiry(spec.frontDte || 9, spec.frontMin || 1, spec.frontMax || 15, null) || sc.expirations[0];
@@ -3709,10 +3716,8 @@
     sc.frontKey = frontExp ? frontExp.key : sc.frontKey;
 
     let backExp = null;
-    let backMatchedExact = false;
     if (spec.backExpStr && /^\d{8}$/.test(String(spec.backExpStr))) {
       backExp = sc.expirations.find((e) => e && e.exp === String(spec.backExpStr) && (!frontExp || e.key !== frontExp.key)) || null;
-      backMatchedExact = Boolean(backExp);
     }
     if (!backExp) {
       backExp = _findClosestExpiry(spec.backDte || 30, spec.backMin || 21, spec.backMax || 45, sc.frontKey);
@@ -3721,7 +3726,6 @@
       const later = sc.expirations.filter((e) => e && e.dteFrac > frontExp.dteFrac);
       if (later.length) {
         backExp = later.reduce((best, cur) => (Math.abs(cur.dte_days - (spec.backDte || 30)) < Math.abs(best.dte_days - (spec.backDte || 30)) ? cur : best), later[0]);
-        backMatchedExact = Boolean(spec.backExpStr && backExp.exp === String(spec.backExpStr));
       }
     }
     sc.backKey = backExp ? backExp.key : sc.frontKey;
@@ -3744,18 +3748,15 @@
     document.getElementById('sc-save-drawer')?.classList.add('hidden');
     document.getElementById('sc-tws-drawer')?.classList.add('hidden');
     exitTrackingMode(true);
+    sc.strikeInputMode = 'delta';
 
     const resolveBucketLeg = (bucket, optType, absDelta) => {
-      const expObj = bucket === 'back' ? backExp : frontExp;
-      const matchedExact = bucket === 'back' ? backMatchedExact : frontMatchedExact;
-      const exactK = bucket === 'back' ? spec.backStrike : spec.frontStrike;
-      const exactIv = bucket === 'back' ? spec.backIv : spec.frontIv;
-      const fallback = _legInfoForDelta(expObj, optType, absDelta);
-      if (matchedExact && typeof exactK === 'number' && exactK > 0) {
-        const useIv = (typeof exactIv === 'number' && exactIv > 1 && exactIv < 200) ? +exactIv.toFixed(1) : fallback.iv;
-        return { strike: _snapStrike(exactK, _strikeStep(expObj)), iv: useIv, mid: null };
-      }
-      return fallback;
+      const isBack = bucket === 'back';
+      const expObj = isBack ? backExp : frontExp;
+      const legDte = isBack ? sc.longDTE : sc.shortDTE;
+      const targetD = Math.round(Math.abs(Number(absDelta || 0.5)) * 100);
+      const solved = _solveLegForTargetDelta(expObj, optType, targetD, legDte);
+      return { ...solved, targetDelta: targetD };
     };
 
     if (spec.mode === 'single') {
@@ -3764,9 +3765,11 @@
       const fLeg = resolveBucketLeg('front', sc.type, spec.frontDelta || 0.50);
       const bLeg = resolveBucketLeg('back', sc.type, spec.backDelta || 0.50);
       sc.shortStrike = fLeg.strike;
+      sc.shortTargetDelta = fLeg.targetDelta;
       sc.shortIV = fLeg.iv;
       sc.shortOverride = fLeg.mid;
       sc.longStrike = bLeg.strike;
+      sc.longTargetDelta = bLeg.targetDelta;
       sc.longIV = bLeg.iv;
       sc.longOverride = bLeg.mid;
     } else {
@@ -3781,6 +3784,7 @@
           bucket,
           type: ls.type === 'put' ? 'put' : 'call',
           strike: info.strike,
+          targetDelta: info.targetDelta,
           iv: info.iv,
           override: info.mid,
         };
@@ -3796,7 +3800,6 @@
     sc.spotMovePct = typeof spec.spotMove === 'number' ? spec.spotMove : 0.0;
     sc.evalTimePct = typeof spec.evalTimePct === 'number' ? spec.evalTimePct : 55;
     sc.heatmapMode = spec.heatmapMode || 'back';
-    _syncTargetDeltasFromCurrentStrikes();
 
     ensureStrikesVisibleRange();
     syncInputsFromState();
