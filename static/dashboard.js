@@ -34,7 +34,7 @@ let optTsShowPrev = false;
 let optTsShowBase = true;
 let optTsShowFwdMove = true;
 let optTsShowCallouts = true;
-let optTsShowOpex = true;
+let optTsShowEventLabels = true;
 let optTsPollTimer = null;
 let cachedOptTsVersion = null;
 let optTsSelectedSlots = []; // Up to 2 clicked expiries compared side-by-side
@@ -12862,16 +12862,15 @@ function renderOptTermStructureChart() {
   const atmTitle = 'ATM IV';
 
   // Map previous close points by iso_date for delta comparison + optional dashed overlay
-  const prevByDate = new Map();
-  const prevRawPts = (prevSnap && Array.isArray(prevSnap.points)) ? prevSnap.points : [];
-  const prevNonZeroPts = optTsShow0Dte ? prevRawPts : prevRawPts.filter((p) => p && Number(p.dte_days) >= 1);
-  const prevPlotPts = prevNonZeroPts.length ? prevNonZeroPts : prevRawPts;
-  prevPlotPts.forEach((p) => {
-    if (p && p.iso_date) prevByDate.set(p.iso_date, p);
-  });
-
   const firstExp = points[0].iso_date;
   const lastExp = points[points.length - 1].iso_date;
+  const prevByDate = new Map();
+  const prevRawPts = (prevSnap && Array.isArray(prevSnap.points)) ? prevSnap.points : [];
+  prevRawPts.forEach((p) => {
+    if (p && p.iso_date) prevByDate.set(p.iso_date, p);
+  });
+  const prevPlotPts = prevRawPts.filter((p) => p && p.iso_date && p.iso_date >= firstExp && p.iso_date <= lastExp);
+
   const holidayVals = (Array.isArray(optTsData && optTsData.holidays) && optTsData.holidays.length)
     ? optTsData.holidays
     : _computeUsNyseHolidaysForRange(_addIsoDays(firstExp, -5), _addIsoDays(lastExp, 5));
@@ -12946,7 +12945,7 @@ function renderOptTermStructureChart() {
     const catJumpStr = (typeof p.event_move_pct === 'number' && p.event_move_pct > 0)
       ? `±${p.event_move_pct.toFixed(2)}%${p.event_move_pts != null ? ` (±${p.event_move_pts.toFixed(0)} pts)` : ''}`
       : '— (Non-event / Flat)';
-    const filteredIntervalEvs = (p.interval_events || []).filter((ev) => optTsShowOpex || ev.category !== 'opex');
+    const filteredIntervalEvs = (p.interval_events || []).filter(Boolean);
     const evStr = filteredIntervalEvs.length
       ? filteredIntervalEvs.map((ev) => ev.label || ev.short).join(' · ')
       : 'None in interval';
@@ -13146,18 +13145,24 @@ function renderOptTermStructureChart() {
     }
   }
 
+  const prevAtmVals = (optTsShowPrev && prevPlotPts.length)
+    ? prevPlotPts
+        .map((p) => (typeof p[atmKey] === 'number' ? p[atmKey] : p.atm_iv))
+        .filter((v) => typeof v === 'number' && Number.isFinite(v))
+    : [];
+
   if (optTsShowPrev && prevPlotPts.length) {
     const px = prevPlotPts.map((p) => p.iso_date);
     const pyAtm = prevPlotPts.map((p) => (typeof p[atmKey] === 'number' ? p[atmKey] : p.atm_iv));
     const pyFiv = prevPlotPts.map((p) => (typeof p[fivKey] === 'number' ? p[fivKey] : null));
-    const prevLbl = prevSnap.session_date || 'Prev Close';
+    const prevLbl = `${prevSnap.session_date || 'Prev Close'}${prevSnap.is_live_rth === false ? ' GTH' : ''}`;
     traces.push({
       x: px,
       y: pyAtm,
       type: 'scatter',
       mode: 'lines',
       name: `Prev ATM IV (${prevLbl})`,
-      line: { color: 'rgba(77, 232, 214, 0.35)', width: 1.4, dash: 'dot' },
+      line: { color: 'rgba(77, 232, 214, 0.55)', width: 1.7, dash: 'dot' },
       hoverinfo: 'skip',
     });
     traces.push({
@@ -13166,8 +13171,9 @@ function renderOptTermStructureChart() {
       type: 'scatter',
       mode: 'lines',
       connectgaps: false,
+      visible: 'legendonly',
       name: `Prev FIV (${prevLbl})`,
-      line: { color: 'rgba(95, 168, 168, 0.30)', width: 1.2, dash: 'dot' },
+      line: { color: 'rgba(125, 211, 252, 0.42)', width: 1.2, dash: 'dot' },
       hoverinfo: 'skip',
     });
   }
@@ -13212,7 +13218,6 @@ function renderOptTermStructureChart() {
   // Build vertical macro event lines & bottom rotated labels
   const visibleEvents = allEvents.filter((ev) => {
     if (!ev || !ev.date) return false;
-    if (!optTsShowOpex && ev.category === 'opex') return false;
     return ev.date >= firstExp && ev.date <= lastExp;
   });
 
@@ -13243,25 +13248,27 @@ function renderOptTermStructureChart() {
       layer: 'below',
     });
 
-    const bottomText = (evs.length === 1)
-      ? (evs[0].label || evs[0].short).slice(0, 32)
-      : evs.slice(0, 2).map((ev) => ev.short || ev.label).join(' · ');
-    annotations.push({
-      xref: 'x',
-      yref: 'paper',
-      x: dStr,
-      y: 0.015,
-      text: bottomText,
-      textangle: -90,
-      showarrow: false,
-      xanchor: 'right',
-      yanchor: 'bottom',
-      font: {
-        size: 9.5,
-        color: isMajor ? 'rgba(203, 213, 225, 0.72)' : 'rgba(148, 163, 184, 0.56)',
-        family: 'ui-sans-serif, system-ui, sans-serif',
-      },
-    });
+    if (optTsShowEventLabels) {
+      const bottomText = (evs.length === 1)
+        ? (evs[0].label || evs[0].short).slice(0, 32)
+        : evs.slice(0, 2).map((ev) => ev.short || ev.label).join(' · ');
+      annotations.push({
+        xref: 'x',
+        yref: 'paper',
+        x: dStr,
+        y: 0.015,
+        text: bottomText,
+        textangle: -90,
+        showarrow: false,
+        xanchor: 'right',
+        yanchor: 'bottom',
+        font: {
+          size: 9.5,
+          color: isMajor ? 'rgba(203, 213, 225, 0.72)' : 'rgba(148, 163, 184, 0.56)',
+          family: 'ui-sans-serif, system-ui, sans-serif',
+        },
+      });
+    }
   });
 
   // Peak Catalyst Callouts (+ Callouts) snapped onto the FIV curve peak for Tier-1 / Custom events
@@ -13373,7 +13380,7 @@ function renderOptTermStructureChart() {
   }
 
   // Compute y-axis bounds cleanly with extra headroom above highest FIV peak for yellow callouts
-  const allVals = yAtm.concat(yFiv.filter((v) => v != null), optTsShowBase ? yBase.filter((v) => v != null) : []);
+  const allVals = yAtm.concat(yFiv.filter((v) => v != null), optTsShowBase ? yBase.filter((v) => v != null) : [], prevAtmVals);
   const minIv = Math.min(...allVals);
   const maxIv = Math.max(...allVals);
   const ivSpan = Math.max(2.0, maxIv - minIv);
@@ -13732,7 +13739,7 @@ function _buildOptTsSkewCardHtml(slot, sIdx) {
   const dteStr = (typeof (data.dte_days ?? slot.dte_days) === 'number') ? `${data.dte_days ?? slot.dte_days}D` : '--D';
   const classStr = `${data.settlement || slot.settlement || 'PM'} ${data.trading_class || slot.trading_class || 'SPXW'}`;
   const rawEvents = Array.isArray(data.interval_events) ? data.interval_events : ((slot.pt && slot.pt.interval_events) || []);
-  const visEvents = rawEvents.filter((ev) => ev && (optTsShowOpex || ev.category !== 'opex')).slice(0, 3);
+  const visEvents = rawEvents.filter(Boolean).slice(0, 3);
   const eventsHtml = visEvents.map((ev) =>
     `<span class="text-[9px] px-1.5 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-700/60 font-semibold">${_escOptTsHtml(ev.short || ev.label)}</span>`
   ).join('');
@@ -14085,7 +14092,7 @@ function setupOptTermStructureControls() {
   const btnBase = document.getElementById('btn-optts-base');
   const btnFwdMove = document.getElementById('btn-optts-fwdmove');
   const btnCallouts = document.getElementById('btn-optts-callouts');
-  const btnOpex = document.getElementById('btn-optts-opex');
+  const btnEventLabels = document.getElementById('btn-optts-event-labels');
   const btnEvents = document.getElementById('btn-optts-events');
   const popEvents = document.getElementById('popover-optts-events');
   const btnCloseEvents = document.getElementById('btn-close-optts-events');
@@ -14142,7 +14149,7 @@ function setupOptTermStructureControls() {
     setActive(btnBase, optTsShowBase, 'bg-violet-500/85 text-white shadow-sm', 'text-slate-400 hover:text-violet-300');
     setActive(btnFwdMove, optTsShowFwdMove, 'bg-yellow-400/85 text-black shadow-sm', 'text-slate-400 hover:text-yellow-300');
     setActive(btnCallouts, optTsShowCallouts, 'bg-amber-500/90 text-black shadow-sm', 'text-slate-400 hover:text-amber-300');
-    setActive(btnOpex, optTsShowOpex, 'bg-sky-500/90 text-black shadow-sm', 'text-slate-400 hover:text-sky-300');
+    setActive(btnEventLabels, optTsShowEventLabels, 'bg-sky-500/90 text-black shadow-sm', 'text-slate-400 hover:text-sky-300');
   };
 
   if (btn0Dte) {
@@ -14181,9 +14188,9 @@ function setupOptTermStructureControls() {
       renderOptTermStructureChart();
     });
   }
-  if (btnOpex) {
-    btnOpex.addEventListener('click', () => {
-      optTsShowOpex = !optTsShowOpex;
+  if (btnEventLabels) {
+    btnEventLabels.addEventListener('click', () => {
+      optTsShowEventLabels = !optTsShowEventLabels;
       syncOptTsButtons();
       renderOptTermStructureChart();
     });

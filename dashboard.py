@@ -1681,7 +1681,12 @@ async def fetch_spx_option_term_structure(ib_client, max_dte: int = 150) -> Opti
             _, events_by_date = get_events_in_range(min_d, max_d, include_opex=True)
 
             curve_data = compute_term_structure_curve(raw_results, spot_ref, now_et, events_by_date=events_by_date)
-            sess_date = state.active_session_date or now_et.strftime("%Y-%m-%d")
+            today_et_d = now_et.date()
+            today_et_str = today_et_d.isoformat()
+            if today_et_d.weekday() < 5 and today_et_d not in us_nyse_holidays(today_et_d.year):
+                sess_date = today_et_str
+            else:
+                sess_date = state.active_session_date or today_et_str
 
             snapshot = {
                 "as_of_et": now_et.strftime("%H:%M ET"),

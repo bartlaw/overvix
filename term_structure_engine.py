@@ -760,7 +760,12 @@ def save_ts_snapshot(
         return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     history = load_ts_history(path)
-    history[str(session_date_str)[:10]] = snapshot_dict
+    key = str(session_date_str)[:10]
+    existing = history.get(key)
+    # Never overwrite a live RTH close snapshot with an off-hours/GTH/weekend snapshot
+    if isinstance(existing, dict) and existing.get("is_live_rth") is True and not bool(snapshot_dict.get("is_live_rth")):
+        return
+    history[key] = snapshot_dict
 
     sorted_keys = sorted(history.keys())
     if len(sorted_keys) > max_days:
