@@ -2336,20 +2336,27 @@
             </div>
 
             <div class="grid grid-cols-12 gap-2">
-              <div class="col-span-7">
+              <div class="col-span-5">
                 <label for="sc-input-spot" class="block text-[10px] uppercase tracking-wide text-slate-400 mb-1">SPX Spot Ref</label>
                 <input id="sc-input-spot" type="number" step="0.5" value="7220" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-2 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
               </div>
-              <div class="col-span-5">
+              <div class="col-span-3">
                 <label for="sc-input-qty" class="block text-[10px] uppercase tracking-wide text-slate-400 mb-1">Qty</label>
                 <input id="sc-input-qty" type="number" min="1" max="500" step="1" value="1" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-2 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
               </div>
+              <div class="col-span-4">
+                <span class="block text-[10px] uppercase tracking-wide text-slate-400 mb-1">Strikes</span>
+                <div class="grid grid-cols-2 gap-0.5 bg-[#0b0f19] p-0.5 rounded-lg border border-slate-700/80" role="group" aria-label="Strike Input Mode">
+                  <button id="sc-btn-input-strike" type="button" class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold transition-all cursor-pointer" title="Enter option strikes by price">K</button>
+                  <button id="sc-btn-input-delta" type="button" class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold transition-all cursor-pointer" title="Enter option strikes by absolute delta (e.g. 25 = 25Δ)">&Delta;</button>
+                </div>
+              </div>
               <div class="col-span-6">
-                <label id="sc-lbl-front-exp" for="sc-select-front-exp" class="block text-[10px] uppercase tracking-wide text-sky-400 mb-1">Short Expiry A</label>
+                <label id="sc-lbl-front-exp" for="sc-select-front-exp" class="block text-[10px] uppercase tracking-wide text-sky-400 mb-1">Expiry A</label>
                 <select id="sc-select-front-exp" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-1.5 py-1 text-[11px] sc-mono-num text-sky-300 focus:border-sky-400 focus:outline-none cursor-pointer"></select>
               </div>
               <div id="sc-back-exp-wrap" class="col-span-6 transition-opacity">
-                <label id="sc-lbl-back-exp" for="sc-select-back-exp" class="block text-[10px] uppercase tracking-wide text-amber-400 mb-1">Long Expiry B</label>
+                <label id="sc-lbl-back-exp" for="sc-select-back-exp" class="block text-[10px] uppercase tracking-wide text-amber-400 mb-1">Expiry B</label>
                 <select id="sc-select-back-exp" class="w-full bg-[#0b0f19] border border-slate-700/80 rounded-lg px-1.5 py-1 text-[11px] sc-mono-num text-amber-300 focus:border-amber-400 focus:outline-none cursor-pointer"></select>
               </div>
             </div>
@@ -2366,7 +2373,7 @@
                 </div>
                 <div class="grid grid-cols-4 gap-1.5">
                   <div>
-                    <label for="sc-short-strike" class="block text-[10px] uppercase text-slate-400 mb-0.5">Strike</label>
+                    <label id="sc-lbl-short-strike" for="sc-short-strike" class="block text-[10px] uppercase text-slate-400 mb-0.5">Strike</label>
                     <input id="sc-short-strike" type="number" step="5" value="7220" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-2 py-1 text-xs sc-mono-num text-white focus:border-sky-400 focus:outline-none" />
                   </div>
                   <div>
@@ -2394,7 +2401,7 @@
                 </div>
                 <div class="grid grid-cols-4 gap-1.5">
                   <div>
-                    <label for="sc-long-strike" class="block text-[10px] uppercase text-slate-400 mb-0.5">Strike</label>
+                    <label id="sc-lbl-long-strike" for="sc-long-strike" class="block text-[10px] uppercase text-slate-400 mb-0.5">Strike</label>
                     <input id="sc-long-strike" type="number" step="5" value="7220" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-2 py-1 text-xs sc-mono-num text-white focus:border-amber-400 focus:outline-none" />
                   </div>
                   <div>
@@ -2425,7 +2432,7 @@
                 </div>
                 <div class="grid grid-cols-5 gap-1.5">
                   <div>
-                    <label for="sc-dbl-put-strike" class="block text-[9px] uppercase text-slate-400 mb-0.5">Strike</label>
+                    <label id="sc-lbl-dbl-put-strike" for="sc-dbl-put-strike" class="block text-[9px] uppercase text-slate-400 mb-0.5">Strike</label>
                     <input id="sc-dbl-put-strike" type="number" step="5" value="7100" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-white focus:border-rose-400 focus:outline-none" />
                   </div>
                   <div>
@@ -2457,7 +2464,7 @@
                 </div>
                 <div class="grid grid-cols-5 gap-1.5">
                   <div>
-                    <label for="sc-dbl-call-strike" class="block text-[9px] uppercase text-slate-400 mb-0.5">Strike</label>
+                    <label id="sc-lbl-dbl-call-strike" for="sc-dbl-call-strike" class="block text-[9px] uppercase text-slate-400 mb-0.5">Strike</label>
                     <input id="sc-dbl-call-strike" type="number" step="5" value="7325" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-white focus:border-emerald-400 focus:outline-none" />
                   </div>
                   <div>

@@ -29,24 +29,29 @@
     activePreset: 'atm_call_cal',
     mode: 'single',  // 'single' | 'double' | 'custom'
     type: 'call',    // 'call' | 'put'
+    strikeInputMode: 'strike', // 'strike' | 'delta'
     spot: 7220.0,
     qty: 1,
     // Single Spread
     shortStrike: 7220,
+    shortTargetDelta: 50,
     shortIV: 22.0,
     shortDTE: 1.4,
     shortOverride: null,
     longStrike: 7220,
+    longTargetDelta: 50,
     longIV: 18.5,
     longDTE: 13.4,
     longOverride: null,
     // Double Calendar
     dblPutStrike: 7100,
+    dblPutTargetDelta: 25,
     dblPutShortIV: 25.0,
     dblPutLongIV: 21.0,
     dblPutShortOverride: null,
     dblPutLongOverride: null,
     dblCallStrike: 7325,
+    dblCallTargetDelta: 25,
     dblCallShortIV: 20.0,
     dblCallLongIV: 17.5,
     dblCallShortOverride: null,
@@ -226,6 +231,16 @@
     return sc.expirations.find((e) => e.key === key) || sc.savedExpByKey[key] || sc.expirations[0] || null;
   }
 
+  function _divYieldForExp(expObj) {
+    return (expObj && typeof expObj.implied_q === 'number' && isFinite(expObj.implied_q))
+      ? expObj.implied_q
+      : DIV_YIELD;
+  }
+
+  function _divYieldForBucket(bucket) {
+    return _divYieldForExp(_getExpByKey(bucket === 'back' ? sc.backKey : sc.frontKey));
+  }
+
   function _strikeStep(expObj) {
     if (!expObj) return 5;
     if (expObj.trading_class === 'SPX') return 25;
@@ -333,6 +348,229 @@
     const sqT = Math.sqrt(tYr);
     const rawK = fwd * Math.exp(-d1 * sig * sqT + 0.5 * sig * sig * tYr);
     return { strike: _snapStrike(rawK, step), iv: estIV, mid: null };
+  }
+
+  function _currentBsmDeltaPts(strike, dteDays, ivPct, optType, expObj = null) {
+    const tYr = Math.max(0.02, Number(dteDays || 1)) / 365.0;
+    const sig = Math.max(1, Number(ivPct || 18)) / 100.0;
+    const qEff = _divYieldForExp(expObj);
+    const d = bsm(sc.spot, Number(strike || sc.spot), tYr, RISK_FREE_RATE, qEff, sig, optType === 'put' ? 'put' : 'call').delta;
+    return Math.min(99, Math.max(1, Math.round(Math.abs(d) * 100)));
+  }
+
+  function _estimateWingIvFromSmile(smile, atmBaseIV, type, dAbs, effDte = 30) {
+    const interpOne = (sm, baseAtm) => {
+      const aIv = Number(sm.atm_iv);
+      if (!(aIv > 0)) return null;
+      if (Math.abs(dAbs - 0.5) < 1e-6) return baseAtm;
+      const ratio = baseAtm / aIv;
+      if (type === 'put' && typeof sm.put_iv === 'number') {
+        const p25Iv = Number(sm.put_iv);
+        let rawIv;
+        if (dAbs < 0.25 && typeof sm.put10_iv === 'number' && sm.put10_liquid !== false) {
+          rawIv = p25Iv + (0.25 - dAbs) * ((Number(sm.put10_iv) - p25Iv) / 0.15);
+        } else {
+          const slope25 = (p25Iv - aIv) / 0.25;
+          rawIv = dAbs <= 0.5 ? aIv + (0.5 - dAbs) * slope25 : aIv - (dAbs - 0.5) * Math.max(3, slope25 * 0.4);
+        }
+        return rawIv * ratio;
+      }
+      if (type === 'call' && typeof sm.call_iv === 'number') {
+        const c25Iv = Number(sm.call_iv);
+        let rawIv;
+        if (dAbs < 0.25 && typeof sm.call10_iv === 'number' && sm.call10_liquid !== false) {
+          rawIv = c25Iv + (0.25 - dAbs) * ((Number(sm.call10_iv) - c25Iv) / 0.15);
+        } else {
+          const slope25 = (c25Iv - aIv) / 0.25;
+          rawIv = dAbs <= 0.5 ? aIv + (0.5 - dAbs) * slope25 : aIv - (dAbs - 0.5) * Math.min(-3, slope25 * 0.4);
+        }
+        return rawIv * ratio;
+      }
+      return null;
+    };
+
+    if (smile && typeof smile.atm_iv === 'number') {
+      const exact = interpOne(smile, Number(smile.atm_iv));
+      if (exact !== null) return { iv: exact, hasLive: true };
+    }
+
+    const loadedEntries = Object.entries(sc.skewByKey || {})
+      .filter(([, sm]) => sm && typeof sm.atm_iv === 'number')
+      .map(([k, sm]) => {
+        const expMeta = _getExpByKey(k);
+        const smDte = Number(sm.dte ?? expMeta?.dteFrac ?? effDte);
+        return { sm, dteDiff: Math.abs(smDte - effDte) };
+      })
+      .sort((a, b) => a.dteDiff - b.dteDiff);
+    if (loadedEntries.length) {
+      for (let i = 0; i < loadedEntries.length; i++) {
+        const cand = interpOne(loadedEntries[i].sm, atmBaseIV);
+        if (cand !== null) return { iv: cand, hasLive: false };
+      }
+    }
+
+    const fallback = (type === 'put')
+      ? (dAbs <= 0.5 ? atmBaseIV + (0.5 - dAbs) * 16.0 : atmBaseIV - (dAbs - 0.5) * 12.0)
+      : (dAbs <= 0.5 ? atmBaseIV - (0.5 - dAbs) * 12.0 : atmBaseIV + (dAbs - 0.5) * 16.0);
+    return { iv: fallback, hasLive: false };
+  }
+
+  function _solveLegForTargetDelta(expObj, optType, targetDeltaPts, dteOverride = null) {
+    const fallbackExp = expObj || {
+      dteFrac: (Number.isFinite(dteOverride) && dteOverride > 0) ? dteOverride : 30,
+      atm_iv: 18.0,
+      trading_class: 'SPXW',
+      dte_days: Math.round(dteOverride || 30),
+      iso_date: '',
+    };
+    const type = optType === 'put' ? 'put' : 'call';
+    const dAbs = Math.min(0.99, Math.max(0.01, Math.abs(Number(targetDeltaPts || 50)) / 100.0));
+    const effDte = (Number.isFinite(dteOverride) && dteOverride > 0) ? dteOverride : Math.max(0.02, Number(fallbackExp.dteFrac || 1));
+    const smile = fallbackExp.key ? sc.skewByKey[fallbackExp.key] : null;
+    const hasCustomDteDrift = smile && Math.abs(effDte - Number(fallbackExp.dteFrac || effDte)) >= 0.5;
+
+    const step = _strikeStep(fallbackExp);
+    const atmBaseIV = Number(fallbackExp.atm_iv || fallbackExp.atm_iv_var || 18.0);
+    const ivInfo = _estimateWingIvFromSmile(smile, atmBaseIV, type, dAbs, effDte);
+    const estIV = Math.min(120, Math.max(5, +(ivInfo.iv).toFixed(ivInfo.hasLive ? 2 : 1)));
+
+    const tYr = Math.max(effDte / 365.0, 1800.0 / (365.0 * 86400.0));
+    const qEff = _divYieldForExp(fallbackExp);
+    const fwd = sc.spot * Math.exp((RISK_FREE_RATE - qEff) * tYr);
+    const discQ = Math.exp(qEff * tYr);
+    const targetN = type === 'call'
+      ? Math.min(0.995, Math.max(0.005, dAbs * discQ))
+      : Math.min(0.995, Math.max(0.005, (1 - dAbs) * discQ));
+    const d1 = normInv(targetN);
+    const sig = estIV / 100.0;
+    const sqT = Math.sqrt(tYr);
+    const rawK = fwd * Math.exp(-d1 * sig * sqT + 0.5 * sig * sig * tYr);
+
+    const kLo = Math.max(100, Math.floor(rawK / step) * step);
+    const kHi = Math.max(100, Math.ceil(rawK / step) * step);
+    const errLo = Math.abs(Math.abs(bsm(sc.spot, kLo, tYr, RISK_FREE_RATE, qEff, sig, type).delta) - dAbs);
+    const errHi = Math.abs(Math.abs(bsm(sc.spot, kHi, tYr, RISK_FREE_RATE, qEff, sig, type).delta) - dAbs);
+    const bestK = (errHi < errLo) ? kHi : kLo;
+
+    let midVal = null;
+    if (smile && !hasCustomDteDrift) {
+      if (bestK === Number(smile.atm_strike) && type === 'call' && typeof smile.atm_mid === 'number') midVal = Number(smile.atm_mid);
+      else if (type === 'put' && bestK === Number(smile.put_strike) && typeof smile.put_mid === 'number') midVal = Number(smile.put_mid);
+      else if (type === 'call' && bestK === Number(smile.call_strike) && typeof smile.call_mid === 'number') midVal = Number(smile.call_mid);
+      else if (type === 'put' && bestK === Number(smile.put10_strike) && typeof smile.put10_mid === 'number') midVal = Number(smile.put10_mid);
+      else if (type === 'call' && bestK === Number(smile.call10_strike) && typeof smile.call10_mid === 'number') midVal = Number(smile.call10_mid);
+    }
+
+    return { strike: bestK, iv: estIV, mid: midVal };
+  }
+
+  function _estimateIvAtStrikeForExp(expObj, optType, strike, dteOverride = null) {
+    if (!expObj) return 18.0;
+    const effDte = (Number.isFinite(dteOverride) && dteOverride > 0) ? dteOverride : Math.max(0.02, Number(expObj.dteFrac || 1));
+    const atmBaseIV = Number(expObj.atm_iv || expObj.atm_iv_var || 18.0);
+    const qEff = _divYieldForExp(expObj);
+    const dAtStrike = bsm(sc.spot, strike, effDte / 365.0, RISK_FREE_RATE, qEff, Math.max(5, atmBaseIV) / 100.0, optType === 'put' ? 'put' : 'call').delta;
+    return _solveLegForTargetDelta(expObj, optType, Math.abs(dAtStrike) * 100, effDte).iv;
+  }
+
+  function _syncTargetDeltasFromCurrentStrikes() {
+    const fExp = _getExpByKey(sc.frontKey);
+    const bExp = _getExpByKey(sc.backKey);
+    sc.shortTargetDelta = _currentBsmDeltaPts(sc.shortStrike, sc.shortDTE, sc.shortIV, sc.type, fExp);
+    sc.longTargetDelta = _currentBsmDeltaPts(sc.longStrike, sc.longDTE, sc.longIV, sc.type, bExp);
+    sc.dblPutTargetDelta = _currentBsmDeltaPts(sc.dblPutStrike, sc.shortDTE, sc.dblPutShortIV, 'put', fExp);
+    sc.dblCallTargetDelta = _currentBsmDeltaPts(sc.dblCallStrike, sc.shortDTE, sc.dblCallShortIV, 'call', fExp);
+    (sc.customLegs || []).forEach((leg) => {
+      const isBack = leg.bucket === 'back';
+      leg.targetDelta = _currentBsmDeltaPts(leg.strike, isBack ? sc.longDTE : sc.shortDTE, leg.iv, leg.type, isBack ? bExp : fExp);
+    });
+  }
+
+  function _applyTargetDeltaToLeg(role, deltaPts, opts = {}) {
+    const updateDom = opts.updateDom !== false;
+    const dClamped = Math.min(99, Math.max(1, Math.abs(Number(deltaPts || 50))));
+    const fExp = _getExpByKey(sc.frontKey);
+    const bExp = _getExpByKey(sc.backKey);
+
+    if (role && typeof role === 'object' && typeof role.customIdx === 'number') {
+      const idx = role.customIdx;
+      const leg = sc.customLegs[idx];
+      if (!leg) return;
+      leg.targetDelta = dClamped;
+      const isBack = leg.bucket === 'back';
+      const expObj = isBack ? bExp : fExp;
+      const dte = isBack ? sc.longDTE : sc.shortDTE;
+      const solved = _solveLegForTargetDelta(expObj, leg.type, dClamped, dte);
+      leg.strike = solved.strike;
+      leg.iv = solved.iv;
+      leg.override = null;
+      if (updateDom) {
+        const ivInp = document.querySelector(`input[data-sc-cleg-field="iv"][data-sc-cleg-idx="${idx}"]`);
+        const ovrInp = document.querySelector(`input[data-sc-cleg-field="override"][data-sc-cleg-idx="${idx}"]`);
+        if (ivInp) ivInp.value = String(leg.iv);
+        if (ovrInp) ovrInp.value = '';
+      }
+      return;
+    }
+
+    if (role === 'short') {
+      sc.shortTargetDelta = dClamped;
+      const solved = _solveLegForTargetDelta(fExp, sc.type, dClamped, sc.shortDTE);
+      sc.shortStrike = solved.strike;
+      sc.shortIV = solved.iv;
+      sc.shortOverride = null;
+      if (updateDom) { _setVal('sc-short-iv', sc.shortIV); _setVal('sc-short-mid', ''); }
+    } else if (role === 'long') {
+      sc.longTargetDelta = dClamped;
+      const solved = _solveLegForTargetDelta(bExp, sc.type, dClamped, sc.longDTE);
+      sc.longStrike = solved.strike;
+      sc.longIV = solved.iv;
+      sc.longOverride = null;
+      if (updateDom) { _setVal('sc-long-iv', sc.longIV); _setVal('sc-long-mid', ''); }
+    } else if (role === 'dblPut' || role === 'dblCall') {
+      const isPut = role === 'dblPut';
+      const solvedFront = _solveLegForTargetDelta(fExp, isPut ? 'put' : 'call', dClamped, sc.shortDTE);
+      const backIv = _estimateIvAtStrikeForExp(bExp, isPut ? 'put' : 'call', solvedFront.strike, sc.longDTE);
+      if (isPut) {
+        sc.dblPutTargetDelta = dClamped;
+        sc.dblPutStrike = solvedFront.strike;
+        sc.dblPutShortIV = solvedFront.iv;
+        sc.dblPutLongIV = backIv;
+        sc.dblPutShortOverride = null;
+        sc.dblPutLongOverride = null;
+        if (updateDom) {
+          _setVal('sc-dbl-put-siv', sc.dblPutShortIV);
+          _setVal('sc-dbl-put-liv', sc.dblPutLongIV);
+          _setVal('sc-dbl-put-smid', '');
+          _setVal('sc-dbl-put-lmid', '');
+        }
+      } else {
+        sc.dblCallTargetDelta = dClamped;
+        sc.dblCallStrike = solvedFront.strike;
+        sc.dblCallShortIV = solvedFront.iv;
+        sc.dblCallLongIV = backIv;
+        sc.dblCallShortOverride = null;
+        sc.dblCallLongOverride = null;
+        if (updateDom) {
+          _setVal('sc-dbl-call-siv', sc.dblCallShortIV);
+          _setVal('sc-dbl-call-liv', sc.dblCallLongIV);
+          _setVal('sc-dbl-call-smid', '');
+          _setVal('sc-dbl-call-lmid', '');
+        }
+      }
+    }
+  }
+
+  function _reapplyAllTargetDeltas(opts = { updateDom: true }) {
+    if (sc.mode === 'double') {
+      _applyTargetDeltaToLeg('dblPut', sc.dblPutTargetDelta, opts);
+      _applyTargetDeltaToLeg('dblCall', sc.dblCallTargetDelta, opts);
+    } else if (sc.mode === 'custom') {
+      (sc.customLegs || []).forEach((_, idx) => _applyTargetDeltaToLeg({ customIdx: idx }, sc.customLegs[idx].targetDelta, opts));
+    } else {
+      _applyTargetDeltaToLeg('short', sc.shortTargetDelta, opts);
+      _applyTargetDeltaToLeg('long', sc.longTargetDelta, opts);
+    }
   }
 
   function _findClosestExpiry(targetDte, minDte, maxDte, excludeKey) {
@@ -732,6 +970,7 @@
       sc.longIV = (bAtm.strike === fAtm.strike) ? bAtm.iv : +Number(backExp.atm_iv || bAtm.iv).toFixed(1);
       sc.longOverride = (bAtm.strike === fAtm.strike) ? bAtm.mid : null;
     }
+    _syncTargetDeltasFromCurrentStrikes();
   }
 
   function clampChartRange(val) {
@@ -855,7 +1094,8 @@
       const remDTE = Math.max(0, leg.dte - elapsedDays);
       const shift = leg.bucket === 'front' ? frontIvShiftPts : backIvShiftPts;
       const effIVPct = Math.max(1.0, leg.iv + shift + betaAdj);
-      const res = bsm(evalSpot, leg.strike, remDTE / 365.0, RISK_FREE_RATE, DIV_YIELD, effIVPct / 100.0, leg.type);
+      const qEff = _divYieldForBucket(leg.bucket);
+      const res = bsm(evalSpot, leg.strike, remDTE / 365.0, RISK_FREE_RATE, qEff, effIVPct / 100.0, leg.type);
       spreadValPts += mult * res.price;
       const absRatio = Math.max(1, Number(leg.ratio || 1));
       if (leg.bucket === 'front') { frontIvSum += effIVPct * absRatio; frontCount += absRatio; }
@@ -883,31 +1123,55 @@
     if (el) el.textContent = txt;
   }
 
+  function _configureStrikeOrDeltaInput(inputId, labelId, strikeVal, targetDeltaVal, isDelta, stepStrike) {
+    const lbl = document.getElementById(labelId);
+    if (lbl) lbl.textContent = isDelta ? 'Δ (|%|)' : 'Strike';
+    const inp = document.getElementById(inputId);
+    if (!inp) return;
+    inp.min = isDelta ? '1' : '100';
+    if (isDelta) inp.max = '99';
+    else inp.removeAttribute('max');
+    inp.step = isDelta ? '1' : String(stepStrike);
+    if (document.activeElement !== inp) {
+      inp.value = isDelta ? targetDeltaVal : strikeVal;
+    }
+  }
+
   function syncInputsFromState() {
     _setVal('sc-input-spot', sc.spot);
     _setVal('sc-input-qty', sc.qty);
     _setVal('sc-select-front-exp', sc.frontKey);
     _setVal('sc-select-back-exp', sc.backKey);
 
-    _setVal('sc-short-strike', sc.shortStrike);
+    const isDeltaMode = sc.strikeInputMode === 'delta';
+    const frontStep = _strikeStep(_getExpByKey(sc.frontKey));
+    const backStep = _strikeStep(_getExpByKey(sc.backKey));
+
+    _configureStrikeOrDeltaInput('sc-short-strike', 'sc-lbl-short-strike', sc.shortStrike, sc.shortTargetDelta, isDeltaMode, frontStep);
     _setVal('sc-short-iv', sc.shortIV);
     _setVal('sc-short-dte', sc.shortDTE);
     _setVal('sc-short-mid', sc.shortOverride !== null ? sc.shortOverride : '');
-    _setVal('sc-long-strike', sc.longStrike);
+    _configureStrikeOrDeltaInput('sc-long-strike', 'sc-lbl-long-strike', sc.longStrike, sc.longTargetDelta, isDeltaMode, backStep);
     _setVal('sc-long-iv', sc.longIV);
     _setVal('sc-long-dte', sc.longDTE);
     _setVal('sc-long-mid', sc.longOverride !== null ? sc.longOverride : '');
 
-    _setVal('sc-dbl-put-strike', sc.dblPutStrike);
+    _configureStrikeOrDeltaInput('sc-dbl-put-strike', 'sc-lbl-dbl-put-strike', sc.dblPutStrike, sc.dblPutTargetDelta, isDeltaMode, frontStep);
     _setVal('sc-dbl-put-siv', sc.dblPutShortIV);
     _setVal('sc-dbl-put-liv', sc.dblPutLongIV);
     _setVal('sc-dbl-put-smid', sc.dblPutShortOverride !== null ? sc.dblPutShortOverride : '');
     _setVal('sc-dbl-put-lmid', sc.dblPutLongOverride !== null ? sc.dblPutLongOverride : '');
-    _setVal('sc-dbl-call-strike', sc.dblCallStrike);
+    _configureStrikeOrDeltaInput('sc-dbl-call-strike', 'sc-lbl-dbl-call-strike', sc.dblCallStrike, sc.dblCallTargetDelta, isDeltaMode, frontStep);
     _setVal('sc-dbl-call-siv', sc.dblCallShortIV);
     _setVal('sc-dbl-call-liv', sc.dblCallLongIV);
     _setVal('sc-dbl-call-smid', sc.dblCallShortOverride !== null ? sc.dblCallShortOverride : '');
     _setVal('sc-dbl-call-lmid', sc.dblCallLongOverride !== null ? sc.dblCallLongOverride : '');
+
+    const btnInK = document.getElementById('sc-btn-input-strike');
+    const btnInD = document.getElementById('sc-btn-input-delta');
+    const inBase = 'px-1.5 py-0.5 rounded-md text-[10px] font-semibold transition-all cursor-pointer';
+    if (btnInK) btnInK.className = !isDeltaMode ? `${inBase} bg-cyan-500/20 text-cyan-300 border border-cyan-500/40` : `${inBase} text-slate-400 hover:text-white border border-transparent`;
+    if (btnInD) btnInD.className = isDeltaMode ? `${inBase} bg-cyan-500/20 text-cyan-300 border border-cyan-500/40` : `${inBase} text-slate-400 hover:text-white border border-transparent`;
 
     const isDouble = sc.mode === 'double';
     const isCustom = sc.mode === 'custom';
@@ -983,11 +1247,18 @@
     const backExp = _getExpByKey(sc.backKey);
     const fLbl = frontExp ? `${frontExp.dte_days}D ${frontExp.iso_date.slice(5)}` : `${Math.round(sc.shortDTE)}D`;
     const bLbl = backExp ? `${backExp.dte_days}D ${backExp.iso_date.slice(5)}` : `${Math.round(sc.longDTE)}D`;
+    const isDeltaMode = sc.strikeInputMode === 'delta';
 
     listEl.innerHTML = legs.map((leg, idx) => {
       const isLong = Number(leg.side) >= 0;
       const isBack = leg.bucket === 'back';
       const isPut = leg.type === 'put';
+      const dteForLeg = isBack ? sc.longDTE : sc.shortDTE;
+      if (leg.targetDelta == null || isNaN(leg.targetDelta)) {
+        const expForLeg = isBack ? backExp : frontExp;
+        leg.targetDelta = _currentBsmDeltaPts(leg.strike || sc.spot, dteForLeg, leg.iv || 18, leg.type, expForLeg);
+      }
+      const step = _strikeStep(isBack ? backExp : frontExp);
       const ratio = Math.max(1, Math.min(10, parseInt(leg.ratio || 1, 10) || 1));
       const borderCls = isLong ? 'border-emerald-500/35' : 'border-rose-500/35';
       const sideBtnCls = isLong
@@ -1002,6 +1273,16 @@
       const rmBtn = legs.length > 1
         ? `<button data-sc-cleg-remove="${idx}" type="button" class="text-slate-500 hover:text-rose-400 text-xs px-1 cursor-pointer" title="Remove leg">&times;</button>`
         : '';
+
+      const firstColHtml = isDeltaMode
+        ? `<div>
+              <label class="block text-[9px] uppercase text-slate-400 mb-0.5">&Delta; (|%|)</label>
+              <input data-sc-cleg-field="delta" data-sc-cleg-idx="${idx}" type="number" min="1" max="99" step="1" value="${Number(leg.targetDelta)}" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
+            </div>`
+        : `<div>
+              <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Strike</label>
+              <input data-sc-cleg-field="strike" data-sc-cleg-idx="${idx}" type="number" min="100" step="${step}" value="${Number(leg.strike || sc.spot)}" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
+            </div>`;
 
       return `
         <div class="bg-[#0b0f19]/80 border ${borderCls} rounded-xl p-2 space-y-1.5">
@@ -1018,10 +1299,7 @@
             </div>
           </div>
           <div class="grid grid-cols-3 gap-1.5">
-            <div>
-              <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Strike</label>
-              <input data-sc-cleg-field="strike" data-sc-cleg-idx="${idx}" type="number" step="5" value="${Number(leg.strike || sc.spot)}" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
-            </div>
+            ${firstColHtml}
             <div>
               <label class="block text-[9px] uppercase text-slate-400 mb-0.5">IV (%)</label>
               <input data-sc-cleg-field="iv" data-sc-cleg-idx="${idx}" type="number" step="0.1" min="1" value="${Number(leg.iv || 18)}" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-white focus:border-cyan-400 focus:outline-none" />
@@ -1059,6 +1337,9 @@
         if (!sc.customLegs[idx]) return;
         sc.customLegs[idx].type = sc.customLegs[idx].type === 'put' ? 'call' : 'put';
         sc.customLegs[idx].override = null;
+        if (sc.strikeInputMode === 'delta') {
+          _applyTargetDeltaToLeg({ customIdx: idx }, sc.customLegs[idx].targetDelta, { updateDom: false });
+        }
         renderCustomLegsUI();
         recalculateAll();
       });
@@ -1069,6 +1350,9 @@
         if (!sc.customLegs[idx]) return;
         sc.customLegs[idx].bucket = sc.customLegs[idx].bucket === 'back' ? 'front' : 'back';
         sc.customLegs[idx].override = null;
+        if (sc.strikeInputMode === 'delta') {
+          _applyTargetDeltaToLeg({ customIdx: idx }, sc.customLegs[idx].targetDelta, { updateDom: false });
+        }
         renderCustomLegsUI();
         recalculateAll();
       });
@@ -1092,10 +1376,21 @@
           const raw = e.target.value.trim();
           leg.override = raw === '' ? null : Math.max(0, parseFloat(raw));
           recalculateAll();
+        } else if (field === 'delta') {
+          const v = parseFloat(e.target.value);
+          if (!isNaN(v) && Math.abs(v) >= 1 && Math.abs(v) <= 99) {
+            _applyTargetDeltaToLeg({ customIdx: idx }, Math.abs(v), { updateDom: true });
+            sc.activePreset = '';
+            recalculateAll();
+          }
         } else {
           const v = parseFloat(e.target.value);
           if (!isNaN(v) && ((field === 'strike' && v >= 100) || (field === 'iv' && v >= 1))) {
             leg[field] = v;
+            const dte = leg.bucket === 'back' ? sc.longDTE : sc.shortDTE;
+            const expForLeg = _getExpByKey(leg.bucket === 'back' ? sc.backKey : sc.frontKey);
+            leg.targetDelta = _currentBsmDeltaPts(leg.strike, dte, leg.iv, leg.type, expForLeg);
+            sc.activePreset = '';
             recalculateAll();
           }
         }
@@ -1116,9 +1411,11 @@
     let netVegaDollar = 0;
     let netVanna = 0;
 
+    const isDeltaMode = sc.strikeInputMode === 'delta';
     legs.forEach((leg, idx) => {
       const mult = leg.side * Math.max(1, Number(leg.ratio || 1));
-      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, DIV_YIELD, leg.iv / 100.0, leg.type);
+      const qEff = _divYieldForBucket(leg.bucket);
+      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, qEff, leg.iv / 100.0, leg.type);
       bsmById[leg.id] = res;
       const entryPx = (leg.override !== null && !isNaN(leg.override)) ? leg.override : res.price;
       entryPriceById[leg.id] = entryPx;
@@ -1130,7 +1427,12 @@
       netVanna += mult * res.vanna * sc.qty;
       if (sc.mode === 'custom') {
         const thEl = document.querySelector(`[data-sc-cleg-theo="${idx}"]`);
-        if (thEl) thEl.textContent = `Theo: $${res.price.toFixed(2)}`;
+        if (thEl) {
+          const dPts = Math.round(Math.abs(res.delta) * 100);
+          thEl.textContent = isDeltaMode
+            ? `K ${leg.strike} (${dPts}Δ) · Theo: $${res.price.toFixed(2)}`
+            : `${dPts}Δ · Theo: $${res.price.toFixed(2)}`;
+        }
       }
     });
 
@@ -1155,8 +1457,8 @@
 
     _setText('sc-header-spot', sc.spot.toFixed(2));
     _setText('sc-header-expiry-badge', isSingleFront ? `${catTag}${frontLbl}` : (isSingleBack ? backLbl : `${catTag}${frontLbl} vs ${backLbl}`));
-    _setText('sc-lbl-front-exp', isSingleFront ? 'Expiry A' : 'Short Expiry A');
-    _setText('sc-lbl-back-exp', isSingleFront ? 'Expiry B (Unused)' : 'Long Expiry B');
+    _setText('sc-lbl-front-exp', isSingleBack ? 'Expiry A (Unused)' : 'Expiry A');
+    _setText('sc-lbl-back-exp', isSingleFront ? 'Expiry B (Unused)' : 'Expiry B');
     const backExpWrap = document.getElementById('sc-back-exp-wrap');
     if (backExpWrap) backExpWrap.style.opacity = isSingleFront ? '0.45' : '1';
     _setText('sc-leg-a-title', frontExp ? `${frontExp.iso_date} (${frontExp.dte_days}D ${frontExp.trading_class}${frontExp.catalyst ? ' · ' + frontExp.catalyst : ''})` : `${Math.round(sc.shortDTE)}D`);
@@ -1181,8 +1483,10 @@
       _setText('sc-header-summary', `Double Cal (${sc.dblPutStrike}P + ${sc.dblCallStrike}C)`);
       const putDeb = entryPriceById.putLong - entryPriceById.putShort;
       const callDeb = entryPriceById.callLong - entryPriceById.callShort;
-      _setText('sc-dbl-put-theo', `Debit: $${putDeb.toFixed(2)}`);
-      _setText('sc-dbl-call-theo', `Debit: $${callDeb.toFixed(2)}`);
+      const dP = Math.round(Math.abs(bsmById.putShort.delta) * 100);
+      const dC = Math.round(Math.abs(bsmById.callShort.delta) * 100);
+      _setText('sc-dbl-put-theo', isDeltaMode ? `K ${sc.dblPutStrike} (${dP}Δ) · Debit: $${putDeb.toFixed(2)}` : `${dP}Δ · Debit: $${putDeb.toFixed(2)}`);
+      _setText('sc-dbl-call-theo', isDeltaMode ? `K ${sc.dblCallStrike} (${dC}Δ) · Debit: $${callDeb.toFixed(2)}` : `${dC}Δ · Debit: $${callDeb.toFixed(2)}`);
     } else if (sc.mode === 'custom') {
       const legTags = legs.map((l) => `${l.side < 0 ? '-' : '+'}${l.ratio > 1 ? l.ratio + 'x' : ''}${l.strike}${l.type === 'put' ? 'P' : 'C'}`);
       const stratTag = (sc.playbookMeta && sc.playbookMeta.strategyLabel) ? `${sc.playbookMeta.strategyLabel}: ` : 'Multi: ';
@@ -1190,9 +1494,11 @@
     } else {
       const sfx = sc.type === 'call' ? 'C' : 'P';
       const kind = sc.shortStrike === sc.longStrike ? 'Calendar' : 'Diagonal';
+      const dA = Math.round(Math.abs(bsmById.shortA.delta) * 100);
+      const dB = Math.round(Math.abs(bsmById.longB.delta) * 100);
       _setText('sc-header-summary', `${sc.type.toUpperCase()} ${kind} (${sc.shortStrike}${sfx} / ${sc.longStrike}${sfx})`);
-      _setText('sc-leg-a-theo', `Theo: $${bsmById.shortA.price.toFixed(2)}`);
-      _setText('sc-leg-b-theo', `Theo: $${bsmById.longB.price.toFixed(2)}`);
+      _setText('sc-leg-a-theo', isDeltaMode ? `K ${sc.shortStrike} (${dA}Δ) · Theo: $${bsmById.shortA.price.toFixed(2)}` : `${dA}Δ · Theo: $${bsmById.shortA.price.toFixed(2)}`);
+      _setText('sc-leg-b-theo', isDeltaMode ? `K ${sc.longStrike} (${dB}Δ) · Theo: $${bsmById.longB.price.toFixed(2)}` : `${dB}Δ · Theo: $${bsmById.longB.price.toFixed(2)}`);
     }
 
     // Build payoff curves
@@ -2319,6 +2625,8 @@
     document.getElementById('sc-tws-drawer')?.classList.add('hidden');
     document.getElementById('sc-trk-action-status')?.classList.add('hidden');
     sc.playbookMeta = null;
+    sc.strikeInputMode = 'strike';
+    _syncTargetDeltasFromCurrentStrikes();
 
     ensureStrikesVisibleRange();
     syncInputsFromState();
@@ -2336,7 +2644,7 @@
       const ratio = Math.max(1, Number(leg.ratio || 1));
       const mult = leg.side * ratio;
       const expObj = leg.bucket === 'front' ? frontExp : backExp;
-      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, DIV_YIELD, leg.iv / 100.0, leg.type);
+      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, _divYieldForExp(expObj), leg.iv / 100.0, leg.type);
       const hasMid = leg.override !== null && !isNaN(leg.override);
       const px = hasMid ? Number(leg.override) : +res.price.toFixed(2);
       entryDebitPts += mult * px;
@@ -2471,7 +2779,7 @@
       const ratio = Math.max(1, Number(leg.ratio || 1));
       const expObj = leg.bucket === 'front' ? frontExp : backExp;
       const resolvedExp = _resolveTwsLegExpiry(expObj, sym);
-      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, DIV_YIELD, leg.iv / 100.0, leg.type);
+      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, _divYieldForExp(expObj), leg.iv / 100.0, leg.type);
       const hasMid = leg.override !== null && !isNaN(leg.override);
       const px = hasMid ? Number(leg.override) : +res.price.toFixed(2);
       netDebitPts += leg.side * ratio * px;
@@ -3062,6 +3370,7 @@
         } else if (q.longB && q.longB.error) errs.push(q.longB.error);
       }
 
+      if (sc.strikeInputMode !== 'delta') _syncTargetDeltasFromCurrentStrikes();
       syncInputsFromState();
       recalculateAll();
       const missingTwoSided = Object.values(q).some((ql) => (
@@ -3134,17 +3443,27 @@
     });
 
     const selectedKeys = new Set(selSlots.map((s) => s && s.key).filter(Boolean));
+    const snapSpot = Number(snap && snap.spot) || 0;
     sc.expirations = ptsRaw
       .filter((p) => p && (Number(p.dte_days) >= 1 || selectedKeys.has(_expKey(p))))
       .map((p) => {
         const t1Evs = (p.interval_events || []).filter((ev) => ev && (ev.tier === 1 || ev.is_custom));
         const cat = t1Evs.length ? (t1Evs[0].short || t1Evs[0].label || '') : '';
+        const tCalNum = Number(p.t_cal || (Number(p.dte_days || 1) / 365));
+        const fwdPx = (typeof p.forward_price === 'number' && p.forward_price > 0) ? Number(p.forward_price) : null;
+        let impliedQ = DIV_YIELD;
+        if (snapSpot > 0 && fwdPx !== null && tCalNum >= 2.0 / 365.0) {
+          const qRaw = RISK_FREE_RATE - Math.log(fwdPx / snapSpot) / tCalNum;
+          if (isFinite(qRaw) && qRaw >= -0.02 && qRaw <= 0.06) {
+            impliedQ = qRaw;
+          }
+        }
         return {
           key: _expKey(p),
           exp: String(p.exp || '').slice(0, 8),
           iso_date: p.iso_date,
           dte_days: Number(p.dte_days || 1),
-          dteFrac: Math.max(0.25, Number(p.t_cal || (Number(p.dte_days || 1) / 365)) * 365),
+          dteFrac: Math.max(0.25, tCalNum * 365),
           trading_class: (p.trading_class || 'SPXW').toUpperCase(),
           settlement: p.settlement || 'PM',
           atm_iv: Number(p.atm_iv || p.atm_iv_var || 18),
@@ -3152,6 +3471,8 @@
           base_iv_var: Number(p.base_iv_var || p.atm_iv_var || p.atm_iv || 18),
           fiv_var: p.fiv_var != null ? Number(p.fiv_var) : null,
           atm_strike: Number(p.atm_strike || 7200),
+          forward_price: fwdPx,
+          implied_q: impliedQ,
           mid: typeof p.mid === 'number' ? Number(p.mid) : null,
           catalyst: cat,
         };
@@ -3324,6 +3645,7 @@
     sc.spotMovePct = typeof spec.spotMove === 'number' ? spec.spotMove : 0.0;
     sc.evalTimePct = typeof spec.evalTimePct === 'number' ? spec.evalTimePct : 55;
     sc.heatmapMode = spec.heatmapMode || 'back';
+    _syncTargetDeltasFromCurrentStrikes();
 
     ensureStrikesVisibleRange();
     syncInputsFromState();
@@ -3443,6 +3765,7 @@
     sc.spotMovePct = typeof spec.spotMove === 'number' ? spec.spotMove : 0.0;
     sc.evalTimePct = typeof spec.evalTimePct === 'number' ? spec.evalTimePct : 55;
     sc.heatmapMode = spec.heatmapMode || 'back';
+    _syncTargetDeltasFromCurrentStrikes();
 
     ensureStrikesVisibleRange();
     syncInputsFromState();
@@ -3518,7 +3841,12 @@
       const bExp = _getExpByKey(sc.backKey);
       sc.defaultFrontCrush = _estimateDefaultFrontCrush(fExp, bExp);
       sc.frontIvShift = sc.defaultFrontCrush;
-      if (sc.mode === 'custom') {
+      if (sc.strikeInputMode === 'delta') {
+        sc.shortDTE = +((fExp && fExp.dteFrac) || sc.shortDTE).toFixed(2);
+        sc.longDTE = +((bExp && bExp.dteFrac) || sc.longDTE).toFixed(2);
+        _reapplyAllTargetDeltas({ updateDom: false });
+        if (sc.mode === 'custom') renderCustomLegsUI();
+      } else if (sc.mode === 'custom') {
         sc.shortDTE = +((fExp && fExp.dteFrac) || sc.shortDTE).toFixed(2);
         sc.longDTE = +((bExp && bExp.dteFrac) || sc.longDTE).toFixed(2);
         sc.customLegs.forEach((leg) => {
@@ -3543,8 +3871,25 @@
     document.getElementById('sc-select-front-exp')?.addEventListener('change', onExpChange);
     document.getElementById('sc-select-back-exp')?.addEventListener('change', onExpChange);
 
+    document.getElementById('sc-btn-input-strike')?.addEventListener('click', () => {
+      if (sc.strikeInputMode === 'strike') return;
+      sc.strikeInputMode = 'strike';
+      if (sc.mode === 'custom') renderCustomLegsUI();
+      syncInputsFromState();
+      recalculateAll();
+    });
+    document.getElementById('sc-btn-input-delta')?.addEventListener('click', () => {
+      if (sc.strikeInputMode === 'delta') return;
+      _syncTargetDeltasFromCurrentStrikes();
+      sc.strikeInputMode = 'delta';
+      if (sc.mode === 'custom') renderCustomLegsUI();
+      syncInputsFromState();
+      recalculateAll();
+    });
+
     const setSingleOptionType = (nextType) => {
-      if (sc.type !== nextType) {
+      const changed = sc.type !== nextType;
+      if (changed) {
         sc.shortOverride = null;
         sc.longOverride = null;
         document.getElementById('sc-fetch-status')?.classList.add('hidden');
@@ -3552,6 +3897,9 @@
       sc.mode = 'single';
       sc.type = nextType;
       sc.activePreset = '';
+      if (changed && sc.strikeInputMode === 'delta') {
+        _reapplyAllTargetDeltas({ updateDom: true });
+      }
       syncInputsFromState();
       recalculateAll();
     };
@@ -3570,6 +3918,7 @@
           bucket: l.bucket,
           type: l.type,
           strike: l.strike,
+          targetDelta: _currentBsmDeltaPts(l.strike, l.dte, l.iv, l.type, _getExpByKey(l.bucket === 'back' ? sc.backKey : sc.frontKey)),
           iv: l.iv,
           override: l.override,
         }));
@@ -3584,14 +3933,21 @@
       if (sc.customLegs.length >= 4) return;
       const last = sc.customLegs[sc.customLegs.length - 1];
       const step = _strikeStep(_getExpByKey(sc.frontKey));
+      const newStrike = last ? last.strike + step : _snapStrike(sc.spot, step);
+      const newType = last ? last.type : 'call';
+      const newBucket = last ? last.bucket : 'front';
+      const newIv = last ? last.iv : 18.0;
+      const newDte = newBucket === 'back' ? sc.longDTE : sc.shortDTE;
+      const newExp = _getExpByKey(newBucket === 'back' ? sc.backKey : sc.frontKey);
       sc.customLegs.push({
         id: `c${Date.now().toString(36).slice(-4)}`,
         side: last ? -last.side : 1,
         ratio: 1,
-        bucket: last ? last.bucket : 'front',
-        type: last ? last.type : 'call',
-        strike: last ? last.strike + step : _snapStrike(sc.spot, step),
-        iv: last ? last.iv : 18.0,
+        bucket: newBucket,
+        type: newType,
+        strike: newStrike,
+        targetDelta: _currentBsmDeltaPts(newStrike, newDte, newIv, newType, newExp),
+        iv: newIv,
         override: null,
       });
       renderCustomLegsUI();
@@ -3633,19 +3989,41 @@
       recalculateAll();
     });
 
+    const strikeOrDeltaBindings = [
+      ['sc-short-strike', 'shortStrike', 'short', () => _currentBsmDeltaPts(sc.shortStrike, sc.shortDTE, sc.shortIV, sc.type, _getExpByKey(sc.frontKey)), 'shortTargetDelta'],
+      ['sc-long-strike', 'longStrike', 'long', () => _currentBsmDeltaPts(sc.longStrike, sc.longDTE, sc.longIV, sc.type, _getExpByKey(sc.backKey)), 'longTargetDelta'],
+      ['sc-dbl-put-strike', 'dblPutStrike', 'dblPut', () => _currentBsmDeltaPts(sc.dblPutStrike, sc.shortDTE, sc.dblPutShortIV, 'put', _getExpByKey(sc.frontKey)), 'dblPutTargetDelta'],
+      ['sc-dbl-call-strike', 'dblCallStrike', 'dblCall', () => _currentBsmDeltaPts(sc.dblCallStrike, sc.shortDTE, sc.dblCallShortIV, 'call', _getExpByKey(sc.frontKey)), 'dblCallTargetDelta'],
+    ];
+    strikeOrDeltaBindings.forEach(([id, strikeKey, role, calcDelta, deltaKey]) => {
+      document.getElementById(id)?.addEventListener('input', (e) => {
+        const val = parseFloat(e.target.value);
+        if (isNaN(val)) return;
+        if (sc.strikeInputMode === 'delta') {
+          const absD = Math.abs(val);
+          if (absD >= 1 && absD <= 99) {
+            _applyTargetDeltaToLeg(role, absD, { updateDom: true });
+            sc.activePreset = '';
+            recalculateAll();
+          }
+        } else if (val >= 100) {
+          sc[strikeKey] = val;
+          sc[deltaKey] = calcDelta();
+          sc.activePreset = '';
+          recalculateAll();
+        }
+      });
+    });
+
     const numBindings = [
       ['sc-input-spot', 'spot', 100],
       ['sc-input-qty', 'qty', 1],
-      ['sc-short-strike', 'shortStrike', 100],
       ['sc-short-iv', 'shortIV', 1],
       ['sc-short-dte', 'shortDTE', 0],
-      ['sc-long-strike', 'longStrike', 100],
       ['sc-long-iv', 'longIV', 1],
       ['sc-long-dte', 'longDTE', 0.1],
-      ['sc-dbl-put-strike', 'dblPutStrike', 100],
       ['sc-dbl-put-siv', 'dblPutShortIV', 1],
       ['sc-dbl-put-liv', 'dblPutLongIV', 1],
-      ['sc-dbl-call-strike', 'dblCallStrike', 100],
       ['sc-dbl-call-siv', 'dblCallShortIV', 1],
       ['sc-dbl-call-liv', 'dblCallLongIV', 1],
     ];
@@ -3654,6 +4032,10 @@
         const val = parseFloat(e.target.value);
         if (!isNaN(val) && val >= minVal) {
           sc[key] = val;
+          if (key === 'spot' && sc.strikeInputMode === 'delta' && !sc.activeTrade) {
+            _reapplyAllTargetDeltas({ updateDom: true });
+            if (sc.mode === 'custom') renderCustomLegsUI();
+          }
           if (key !== 'spot' && key !== 'qty') sc.activePreset = '';
           recalculateAll();
         }
