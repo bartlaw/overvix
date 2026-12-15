@@ -115,6 +115,7 @@ from swing_divergence_engine import (
 from vol_playbook_engine import (
     compute_forward_vol_metrics,
     load_equal_delta_ring,
+    load_equal_delta_history,
     update_equal_delta_rotation,
     get_equal_delta_rotation_history,
     evaluate_vol_playbook,
@@ -427,6 +428,10 @@ class DashboardState:
             self.eq_delta_rotation_ring: Dict[str, Any] = load_equal_delta_ring()
         except Exception:
             self.eq_delta_rotation_ring = {}
+        try:
+            self.eq_delta_history: Dict[str, Any] = load_equal_delta_history()
+        except Exception:
+            self.eq_delta_history = {}
 
         # SPX Options Term Structure & Forward IV (FIV) Snapshot State
         self.opt_ts_snapshot: Optional[Dict[str, Any]] = None
@@ -6709,6 +6714,7 @@ def compute_live_payload() -> Dict[str, Any]:
         time.time(),
         spx_rr_payload,
         spx_4m_rr_payload,
+        history=state.eq_delta_history,
     )
     vp_cor1m = {
         "current": round(cor1m_val, 2) if cor1m_val is not None else None,

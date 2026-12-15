@@ -33,6 +33,9 @@
     externalExpirySlots: [],
     showRotationPanel: true,
     rotSegment: null, // null -> auto-follow Playbook leader ('1_9' | '9_30' | '30_90')
+    matrixScaleMode: 'scaled', // 'scaled' | 'raw'
+    matrixUseVarTime: true,
+    matrixTradeMode: 'carry', // 'carry' | 'fade'
     selectedMatrixKey: null,
     lastMatrixClickKey: null,
     lastMatrixClickTs: 0,
@@ -67,6 +70,7 @@
       'card-panel-eq-ribbon',
       'eq-ribbon-status-pill',
       'eq-ribbon-iv-meta',
+      'eq-ribbon-iv-clock-badge',
       'eq-ribbon-iv-chart',
       'eq-ribbon-rr-title',
       'eq-ribbon-rr-meta',
@@ -79,6 +83,8 @@
       'btn-ribbon-scale-sqrt',
       'btn-ribbon-rr-raw',
       'btn-ribbon-rr-norm',
+      'btn-ribbon-clock-var',
+      'btn-ribbon-clock-cal',
       'btn-ribbon-toggle-10d',
       'btn-ribbon-ghost-off',
       'btn-ribbon-ghost-1h',
@@ -94,6 +100,10 @@
       'eq-ribbon-rot-chart',
       'eq-ribbon-matrix-leader',
       'eq-ribbon-rot-matrix',
+      'btn-rot-matrix-scaled',
+      'btn-rot-matrix-raw',
+      'btn-rot-trade-carry',
+      'btn-rot-trade-fade',
     ];
     ids.forEach((id) => {
       els[id] = document.getElementById(id);
@@ -157,34 +167,48 @@
     return '';
   }
 
-  function extractSurface(payload, meta) {
+  function extractSurface(payload, meta, rot = null) {
     const rr = payload && payload.risk_reversal ? payload.risk_reversal : null;
     const tenorsMap = (rr && rr.tenors) ? rr.tenors : {};
+    const useVar = Boolean(state.matrixUseVarTime);
+    const varFactors = (rot && rot.var_factors) ? rot.var_factors : {};
+    const varDaysMap = (rot && rot.var_days) ? rot.var_days : {};
     const baseRows = [];
 
     TENOR_DEFS.forEach((def) => {
       const obj = def.key === 'd30' ? rr : tenorsMap[def.key];
       if (!obj) return;
-      const putIv = Number(obj.put_iv);
-      const atmIv = Number(obj.atm_iv);
-      const callIv = Number(obj.call_iv);
-      if (!isFinitePos(putIv) || !isFinitePos(atmIv) || !isFinitePos(callIv)) return;
+      const putIvRaw = Number(obj.put_iv);
+      const atmIvRaw = Number(obj.atm_iv);
+      const callIvRaw = Number(obj.call_iv);
+      if (!isFinitePos(putIvRaw) || !isFinitePos(atmIvRaw) || !isFinitePos(callIvRaw)) return;
 
       const dte = isFinitePos(obj.dte)
         ? Number(obj.dte)
         : (def.key === 'd30' && obj.is_constant_maturity ? 30 : def.defaultDte);
-      const rawRr = isFiniteNum(obj.raw_rr)
+      const varFactor = (useVar && isFinitePos(varFactors[def.key])) ? Number(varFactors[def.key]) : 1.0;
+      const varDays = isFinitePos(varDaysMap[def.key]) ? Number(varDaysMap[def.key]) : dte;
+
+      const putIv = putIvRaw * varFactor;
+      const atmIv = atmIvRaw * varFactor;
+      const callIv = callIvRaw * varFactor;
+      const rawRrRaw = isFiniteNum(obj.raw_rr)
         ? Number(obj.raw_rr)
-        : (isFiniteNum(obj.current) ? Number(obj.current) : (putIv - callIv));
+        : (isFiniteNum(obj.current) ? Number(obj.current) : (putIvRaw - callIvRaw));
+      const rawRr = useVar ? (putIv - callIv) : rawRrRaw;
       const normRr = isFiniteNum(obj.norm_rr)
         ? Number(obj.norm_rr)
-        : (atmIv > 0 ? rawRr / atmIv : null);
-      const butterfly = isFiniteNum(obj.butterfly)
+        : (atmIvRaw > 0 ? rawRrRaw / atmIvRaw : null);
+      const bfRaw = isFiniteNum(obj.butterfly)
         ? Number(obj.butterfly)
-        : (0.5 * (putIv + callIv) - atmIv);
+        : (0.5 * (putIvRaw + callIvRaw) - atmIvRaw);
+      const butterfly = useVar ? (0.5 * (putIv + callIv) - atmIv) : bfRaw;
       const normBf = isFiniteNum(obj.norm_bf)
         ? Number(obj.norm_bf)
-        : (atmIv > 0 ? butterfly / atmIv : null);
+        : (atmIvRaw > 0 ? bfRaw / atmIvRaw : null);
+
+      const put10IvRaw = (isFinitePos(obj.put10_iv) && obj.put10_liquid !== false) ? Number(obj.put10_iv) : null;
+      const call10IvRaw = (isFinitePos(obj.call10_iv) && obj.call10_liquid !== false) ? Number(obj.call10_iv) : null;
 
       baseRows.push({
         key: def.key,
@@ -196,11 +220,17 @@
         sub: def.sub,
         dte,
         dteDisplay: dte,
+        varDays,
+        varFactor,
+        useVarTime: useVar,
         expiration: obj.expiration || '',
         isConstant: Boolean(def.key === 'd30' && obj.is_constant_maturity),
         putIv,
         atmIv,
         callIv,
+        putIvRaw,
+        atmIvRaw,
+        callIvRaw,
         rawRr,
         normRr,
         butterfly,
@@ -208,9 +238,11 @@
         putStrike: isFinitePos(obj.put_strike) ? Number(obj.put_strike) : null,
         atmStrike: isFinitePos(obj.atm_strike) ? Number(obj.atm_strike) : null,
         callStrike: isFinitePos(obj.call_strike) ? Number(obj.call_strike) : null,
-        put10Iv: (isFinitePos(obj.put10_iv) && obj.put10_liquid !== false) ? Number(obj.put10_iv) : null,
-        call10Iv: (isFinitePos(obj.call10_iv) && obj.call10_liquid !== false) ? Number(obj.call10_iv) : null,
-        rawRr10d: isFiniteNum(obj.raw_rr_10d) ? Number(obj.raw_rr_10d) : null,
+        put10Iv: put10IvRaw !== null ? put10IvRaw * varFactor : null,
+        call10Iv: call10IvRaw !== null ? call10IvRaw * varFactor : null,
+        put10IvRaw,
+        call10IvRaw,
+        rawRr10d: isFiniteNum(obj.raw_rr_10d) ? Number(obj.raw_rr_10d) * varFactor : null,
       });
     });
 
@@ -220,23 +252,39 @@
       const d = slot && slot.data ? slot.data : null;
       const smile = d && d.smile ? d.smile : null;
       if (!smile) return;
-      const putIv = Number(smile.put_iv);
-      const atmIv = Number(smile.atm_iv);
-      const callIv = Number(smile.call_iv);
-      if (!isFinitePos(putIv) || !isFinitePos(atmIv) || !isFinitePos(callIv)) return;
+      const putIvRaw = Number(smile.put_iv);
+      const atmIvRaw = Number(smile.atm_iv);
+      const callIvRaw = Number(smile.call_iv);
+      if (!isFinitePos(putIvRaw) || !isFinitePos(atmIvRaw) || !isFinitePos(callIvRaw)) return;
 
       const dteRaw = isFiniteNum(d.dte_days ?? slot.dte_days) ? Number(d.dte_days ?? slot.dte_days) : 0;
       const dte = Math.max(0.25, dteRaw);
+      let varFactor = 1.0;
+      let varDays = dte;
+      if (isFinitePos(d.t_cal) && isFinitePos(d.t_var)) {
+        const rawFac = Math.sqrt(Number(d.t_cal) / Number(d.t_var));
+        if (useVar) varFactor = Math.max(0.45, Math.min(1.35, rawFac));
+        varDays = Number(d.t_var) * 261.06;
+      }
+      const putIv = putIvRaw * varFactor;
+      const atmIv = atmIvRaw * varFactor;
+      const callIv = callIvRaw * varFactor;
+
       const pickTag = idx === 0 ? 'A' : 'B';
       const expStr = slot.exp || '';
       const isoStr = d.iso_date || slot.iso_date || '';
       const shortDate = fmtShortExpDate(expStr, isoStr);
-      const rawRr = isFiniteNum(smile.raw_rr) ? Number(smile.raw_rr) : (putIv - callIv);
-      const normRr = isFiniteNum(smile.norm_rr) ? Number(smile.norm_rr) : (atmIv > 0 ? rawRr / atmIv : null);
-      const butterfly = isFiniteNum(smile.butterfly) ? Number(smile.butterfly) : (0.5 * (putIv + callIv) - atmIv);
+      const rawRrRaw = isFiniteNum(smile.raw_rr) ? Number(smile.raw_rr) : (putIvRaw - callIvRaw);
+      const rawRr = useVar ? (putIv - callIv) : rawRrRaw;
+      const normRr = isFiniteNum(smile.norm_rr) ? Number(smile.norm_rr) : (atmIvRaw > 0 ? rawRrRaw / atmIvRaw : null);
+      const bfRaw = isFiniteNum(smile.butterfly) ? Number(smile.butterfly) : (0.5 * (putIvRaw + callIvRaw) - atmIvRaw);
+      const butterfly = useVar ? (0.5 * (putIv + callIv) - atmIv) : bfRaw;
       const normBf = isFiniteNum(smile.butterfly_norm)
         ? Number(smile.butterfly_norm)
-        : (atmIv > 0 ? butterfly / atmIv : null);
+        : (atmIvRaw > 0 ? bfRaw / atmIvRaw : null);
+
+      const put10IvRaw = (isFinitePos(smile.put10_iv) && smile.put10_liquid !== false) ? Number(smile.put10_iv) : null;
+      const call10IvRaw = (isFinitePos(smile.call10_iv) && smile.call10_liquid !== false) ? Number(smile.call10_iv) : null;
 
       pickedRows.push({
         key: `pick_${slot.key}`,
@@ -248,11 +296,17 @@
         sub: shortDate ? `${pickTag} ${shortDate}` : pickTag,
         dte,
         dteDisplay: dteRaw,
+        varDays,
+        varFactor,
+        useVarTime: useVar,
         expiration: expStr || isoStr,
         isConstant: false,
         putIv,
         atmIv,
         callIv,
+        putIvRaw,
+        atmIvRaw,
+        callIvRaw,
         rawRr,
         normRr,
         butterfly,
@@ -260,9 +314,11 @@
         putStrike: isFinitePos(smile.put_strike) ? Number(smile.put_strike) : null,
         atmStrike: isFinitePos(smile.atm_strike) ? Number(smile.atm_strike) : null,
         callStrike: isFinitePos(smile.call_strike) ? Number(smile.call_strike) : null,
-        put10Iv: (isFinitePos(smile.put10_iv) && smile.put10_liquid !== false) ? Number(smile.put10_iv) : null,
-        call10Iv: (isFinitePos(smile.call10_iv) && smile.call10_liquid !== false) ? Number(smile.call10_iv) : null,
-        rawRr10d: isFiniteNum(smile.raw_rr_10d) ? Number(smile.raw_rr_10d) : null,
+        put10Iv: put10IvRaw !== null ? put10IvRaw * varFactor : null,
+        call10Iv: call10IvRaw !== null ? call10IvRaw * varFactor : null,
+        put10IvRaw,
+        call10IvRaw,
+        rawRr10d: isFiniteNum(smile.raw_rr_10d) ? Number(smile.raw_rr_10d) * varFactor : null,
       });
     });
 
@@ -311,6 +367,7 @@
       pickedCount: pickedRows.length,
       pickedTags: pickedRows.map((r) => r.pickTag),
       spreads,
+      useVarTime: useVar,
       isGth,
       isHistorical: Boolean(meta && meta.isHistorical),
       refSpot: rr && isFinitePos(rr.ref_spot) ? Number(rr.ref_spot) : null,
@@ -428,6 +485,8 @@
     if (!mode || mode === 'off' || !rot || !rot.available || !surface || surface.rows.length < 2) {
       return null;
     }
+    const useVar = Boolean(state.matrixUseVarTime);
+    const liveVf = rot.var_factors || {};
 
     if (mode === 'custom') {
       const sample = findRotationSampleByTs(state.customRefTs, rot);
@@ -436,10 +495,16 @@
 
       const exactByKey = {};
       surface.rows.forEach((r) => {
-        const p = Number(sample[`${r.key}_put`]);
-        const a = Number(sample[`${r.key}_atm`]);
-        const c = Number(sample[`${r.key}_call`]);
-        if (!isFinitePos(p) || !isFinitePos(a) || !isFinitePos(c)) return;
+        const pRaw = Number(sample[`${r.key}_put`]);
+        const aRaw = Number(sample[`${r.key}_atm`]);
+        const cRaw = Number(sample[`${r.key}_call`]);
+        if (!isFinitePos(pRaw) || !isFinitePos(aRaw) || !isFinitePos(cRaw)) return;
+        const fac = useVar
+          ? (isFinitePos(sample[`vf_${r.key}`]) ? Number(sample[`vf_${r.key}`]) : (isFinitePos(liveVf[r.key]) ? Number(liveVf[r.key]) : 1.0))
+          : 1.0;
+        const p = pRaw * fac;
+        const a = aRaw * fac;
+        const c = cRaw * fac;
         const rawRr = p - c;
         const normRr = a > 0 ? rawRr / a : null;
         const butterfly = 0.5 * (p + c) - a;
@@ -452,7 +517,11 @@
 
       const r30c = surface.rows.find((r) => r.key === 'd30');
       if (!r30c) return null;
-      const sVal = (k) => (isFiniteNum(sample[k]) ? Number(sample[k]) : null);
+      const sVal = (k) => (
+        (useVar && isFiniteNum(sample[`v_${k}`]))
+          ? Number(sample[`v_${k}`])
+          : (isFiniteNum(sample[k]) ? Number(sample[k]) : null)
+      );
       const legFromSlopes = (cur30, s19, s930, s3090) => {
         const d9 = isFiniteNum(s930) ? (cur30 + s930) : null;
         const d1 = (d9 !== null && isFiniteNum(s19)) ? (d9 + s19) : null;
@@ -480,17 +549,20 @@
 
     const snaps = rot.snapshots || null;
     const snap = snaps ? snaps[mode] : null;
-    if (snap && snap.exact_iv && snap.tenors) {
+    const snapTenors = snap ? ((useVar && snap.tenors_var && Object.keys(snap.tenors_var).length >= 2) ? snap.tenors_var : snap.tenors) : null;
+    const needFallbackScale = Boolean(useVar && snap && !(snap.tenors_var && Object.keys(snap.tenors_var).length >= 2));
+    if (snap && snap.exact_iv && snapTenors) {
       const byKey = {};
       surface.rows.forEach((r) => {
-        const t = snap.tenors[r.key];
+        const t = snapTenors[r.key];
         if (!t || !isFinitePos(t.put_iv) || !isFinitePos(t.atm_iv) || !isFinitePos(t.call_iv)) return;
-        const putIv = Number(t.put_iv);
-        const atmIv = Number(t.atm_iv);
-        const callIv = Number(t.call_iv);
-        const rawRr = isFiniteNum(t.raw_rr) ? Number(t.raw_rr) : (putIv - callIv);
+        const fac = needFallbackScale && isFinitePos(liveVf[r.key]) ? Number(liveVf[r.key]) : 1.0;
+        const putIv = Number(t.put_iv) * fac;
+        const atmIv = Number(t.atm_iv) * fac;
+        const callIv = Number(t.call_iv) * fac;
+        const rawRr = (!needFallbackScale && isFiniteNum(t.raw_rr)) ? Number(t.raw_rr) : (putIv - callIv);
         const normRr = atmIv > 0 ? rawRr / atmIv : null;
-        const butterfly = isFiniteNum(t.butterfly) ? Number(t.butterfly) : (0.5 * (putIv + callIv) - atmIv);
+        const butterfly = (!needFallbackScale && isFiniteNum(t.butterfly)) ? Number(t.butterfly) : (0.5 * (putIv + callIv) - atmIv);
         const normBf = atmIv > 0 ? butterfly / atmIv : null;
         byKey[r.key] = { key: r.key, putIv, atmIv, callIv, rawRr, normRr, butterfly, normBf };
       });
@@ -512,16 +584,21 @@
     if (!r30) return null;
 
     const metrics = rot.metrics || {};
+    const snapSlopes = snap ? ((useVar && snap.slopes_var) ? snap.slopes_var : snap.slopes) : null;
     const slopeFor = (key) => {
-      if (snap && snap.slopes && isFiniteNum(snap.slopes[key])) {
-        return Number(snap.slopes[key]);
+      if (snapSlopes && isFiniteNum(snapSlopes[key])) {
+        return Number(snapSlopes[key]);
       }
       const m = metrics[key];
       if (!m) return null;
       if (mode === 'open') {
+        if (useVar && isFiniteNum(m.open_var)) return Number(m.open_var);
         return isFiniteNum(m.open) ? Number(m.open) : null;
       }
       if (mode === '2h') {
+        if (useVar && isFiniteNum(m.current_var) && isFiniteNum(m.delta_2h_var)) {
+          return Number(m.current_var) - Number(m.delta_2h_var);
+        }
         return (isFiniteNum(m.current) && isFiniteNum(m.delta_2h)) ? (Number(m.current) - Number(m.delta_2h)) : null;
       }
       return null;
@@ -567,9 +644,9 @@
       .join('|');
     const seg = getActiveRotSegment(rot);
     const rotSig = rot
-      ? `${rot.available ? 1 : 0}:${rot.sample_count || 0}:${rot.max_abs_delta || 0}:${rot.dominant_metric || ''}:${rot.history_api ? 1 : 0}`
+      ? `${rot.available ? 1 : 0}:${rot.sample_count || 0}:${rot.max_abs_delta || 0}:${rot.max_scaled_delta || 0}:${rot.norm_method || ''}:${rot.history_days || 0}:${rot.dominant_metric || ''}:${rot.history_api ? 1 : 0}`
       : '0';
-    return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${state.ghostMode}|${state.customRefTs || 0}|${state.showRotationPanel ? 1 : 0}|${seg}|${surface.isGth ? 1 : 0}|${surface.pickedTags.join(',')}|${rowSig}|${rotSig}|h${state.rotHistorySamples.length}|c${state.clientFallbackSamples.length}`;
+    return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${state.ghostMode}|${state.customRefTs || 0}|${state.showRotationPanel ? 1 : 0}|${seg}|${state.matrixScaleMode}|${state.matrixUseVarTime ? 1 : 0}|${state.matrixTradeMode}|${surface.isGth ? 1 : 0}|${surface.pickedTags.join(',')}|${rowSig}|${rotSig}|h${state.rotHistorySamples.length}|c${state.clientFallbackSamples.length}`;
   }
 
   function syncToggleButtons(surface, rot) {
@@ -583,6 +660,25 @@
       els['btn-ribbon-scale-sqrt'].className = `px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer whitespace-nowrap ${
         !isCat ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : 'text-slate-400 hover:text-white border border-transparent'
       }`;
+      els['btn-ribbon-scale-sqrt'].textContent = state.matrixUseVarTime ? '√Tvar' : '√DTE';
+    }
+
+    const isVarClock = Boolean(state.matrixUseVarTime);
+    if (els['btn-ribbon-clock-var']) {
+      els['btn-ribbon-clock-var'].className = `px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer whitespace-nowrap ${
+        isVarClock ? 'bg-teal-500/20 text-teal-300 border border-teal-500/45' : 'text-slate-400 hover:text-white border border-transparent'
+      }`;
+    }
+    if (els['btn-ribbon-clock-cal']) {
+      els['btn-ribbon-clock-cal'].className = `px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer whitespace-nowrap ${
+        !isVarClock ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50' : 'text-slate-400 hover:text-white border border-transparent'
+      }`;
+    }
+    if (els['eq-ribbon-iv-clock-badge']) {
+      els['eq-ribbon-iv-clock-badge'].textContent = isVarClock ? 'VAR-T' : 'CAL BS';
+      els['eq-ribbon-iv-clock-badge'].className = isVarClock
+        ? 'font-mono text-[9px] font-bold tracking-wider px-1.5 py-0.25 rounded bg-teal-950/80 text-teal-300 border border-teal-700/60'
+        : 'font-mono text-[9px] font-bold tracking-wider px-1.5 py-0.25 rounded bg-slate-800/90 text-amber-300 border border-amber-700/50';
     }
 
     const isRaw = state.rrMetric === 'raw';
@@ -654,6 +750,36 @@
       els['btn-ribbon-toggle-10d'].textContent = state.show10dWings ? '+ 10Δ ✓' : '+ 10Δ';
     }
 
+    const isScaled = state.matrixScaleMode === 'scaled';
+    const isZActive = Boolean(rot && rot.norm_method === 'zscore');
+    const histDays = rot && isFiniteNum(rot.history_days) ? Number(rot.history_days) : 0;
+    const minZDays = rot && isFiniteNum(rot.min_zscore_days) ? Number(rot.min_zscore_days) : 10;
+    if (els['btn-rot-matrix-scaled']) {
+      els['btn-rot-matrix-scaled'].className = `px-1.5 py-0.5 rounded font-semibold transition cursor-pointer whitespace-nowrap border ${
+        isScaled ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'text-slate-400 hover:text-white border-transparent'
+      }`;
+      els['btn-rot-matrix-scaled'].textContent = isZActive ? `Z (${histDays}d)` : 'Scaled';
+      els['btn-rot-matrix-scaled'].title = isZActive
+        ? `Rolling multi-day Z-score across ${histDays} archived sessions`
+        : `Tenor vol-of-vol scaled moves (T_short/30)^0.45 · Archive ${histDays}/${minZDays}d for rolling Z-score`;
+    }
+    if (els['btn-rot-matrix-raw']) {
+      els['btn-rot-matrix-raw'].className = `px-1.5 py-0.5 rounded font-semibold transition cursor-pointer whitespace-nowrap border ${
+        !isScaled ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'text-slate-400 hover:text-white border-transparent'
+      }`;
+    }
+    const isCarry = state.matrixTradeMode !== 'fade';
+    if (els['btn-rot-trade-carry']) {
+      els['btn-rot-trade-carry'].className = `px-1.5 py-0.5 rounded font-semibold transition cursor-pointer whitespace-nowrap border ${
+        isCarry ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'text-slate-400 hover:text-white border-transparent'
+      }`;
+    }
+    if (els['btn-rot-trade-fade']) {
+      els['btn-rot-trade-fade'].className = `px-1.5 py-0.5 rounded font-semibold transition cursor-pointer whitespace-nowrap border ${
+        !isCarry ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'text-slate-400 hover:text-white border-transparent'
+      }`;
+    }
+
     if (els['eq-ribbon-status-pill']) {
       if (surface && surface.rows.length > 0) {
         const baseLabels = (surface.baseRows && surface.baseRows.length ? surface.baseRows : surface.rows).map((r) => r.label).join(' / ');
@@ -721,8 +847,9 @@
         `</span>`;
     });
 
+    const spreadTitle = surface.useVarTime ? 'Calendar Spreads (Var-T):' : 'Calendar Spreads (Cal BS):';
     bar.innerHTML =
-      `<span class="text-slate-500 font-bold uppercase tracking-wider mr-1">Calendar Spreads:</span>` +
+      `<span class="text-slate-500 font-bold uppercase tracking-wider mr-1">${spreadTitle}</span>` +
       segs.join('<span class="text-slate-700 mx-1">&bull;</span>');
   }
 
@@ -879,10 +1006,13 @@
 
     const isCat = state.xScaleMode === 'cat';
     const isRawRr = state.rrMetric === 'raw';
+    const useVar = Boolean(surface.useVarTime);
     const ghost = resolveGhostOverlay(surface, rot, state.ghostMode);
     const hasGhost = Boolean(ghost && ghost.byKey);
 
-    const xVals = rows.map((r, i) => (isCat ? i : Math.sqrt(Math.max(1, r.dte))));
+    const xVals = rows.map((r, i) => (
+      isCat ? i : Math.sqrt(Math.max(0.25, useVar && isFinitePos(r.varDays) ? r.varDays : r.dte))
+    ));
     state.lastRenderedRows = rows;
     state.lastRenderedX = xVals;
     const xTickText = rows.map((r) => {
@@ -997,6 +1127,9 @@
           ? fmtSigned(r.butterfly - g.butterfly, 2, ' pt')
           : ((isFiniteNum(r.normBf) && isFiniteNum(g.normBf)) ? fmtSigned(r.normBf - g.normBf, 3, 'x') : '--'))
         : '--';
+      const brokerLine = (useVar && isFinitePos(r.putIvRaw) && isFinitePos(r.atmIvRaw) && isFinitePos(r.callIvRaw))
+        ? `Cal BS (Broker): P ${r.putIvRaw.toFixed(2)}% · A ${r.atmIvRaw.toFixed(2)}% · C ${r.callIvRaw.toFixed(2)}% (×${(r.varFactor || 1.0).toFixed(2)})`
+        : '';
       return [
         r.key,
         r.isConstant ? '30D Const' : (r.isPicked ? `${r.pickTag} · ${fmtMaturity(r.expiration, r.dteDisplay)}` : fmtMaturity(r.expiration, r.dteDisplay)),
@@ -1013,12 +1146,14 @@
         g ? `Put ${dP} · ATM ${dA} · Call ${dC}` : (r.isPicked ? '-- (Picked expiry)' : `Put ${dP} · ATM ${dA} · Call ${dC}`),
         g ? dRr : (r.isPicked ? '-- (Picked expiry)' : dRr),
         g ? dBf : (r.isPicked ? '-- (Picked expiry)' : dBf),
+        brokerLine,
       ];
     });
 
     const ivHover =
       '<b>%{customdata[1]}</b><br>' +
       '25Δ Put: <b style="color:#fb7185">%{customdata[2]}</b> · ATM: <b style="color:#34d399">%{customdata[3]}</b> · 25Δ Call: <b style="color:#22d3ee">%{customdata[4]}</b><br>' +
+      (useVar ? '<span style="color:#94a3b8">%{customdata[13]}</span><br>' : '') +
       '25Δ RR: <b style="color:#fbbf24">%{customdata[5]}</b> (%{customdata[6]}) · BF: <b style="color:#e879f9">%{customdata[7]}</b><br>' +
       (hasGhost ? `vs ${ghost.label}: <b style="color:#5eead4">%{customdata[10]}</b><br>` : '') +
       'Strikes: %{customdata[8]}<extra></extra>';
@@ -1228,7 +1363,7 @@
         tickfont: { family: 'monospace', size: 10.5, color: '#cbd5e1' },
       },
       yaxis: {
-        title: { text: 'IV (%)', font: { size: 10.5, color: '#94a3b8' } },
+        title: { text: useVar ? 'Var-T IV (%)' : 'IV (%)', font: { size: 10.5, color: '#94a3b8' } },
         range: ivRange,
         fixedrange: true,
         ticksuffix: '%',
@@ -1260,7 +1395,9 @@
       const ghostSuffix = hasGhost
         ? ` · Ghost: ${ghost.label}`
         : (ghost && ghost.unavailableReason ? ` · ${ghost.unavailableReason}` : '');
-      const ivMetaTxt = `${dteSummary}${spotStr} · ${isCat ? 'Cat' : '√DTE'}${ghostSuffix}`;
+      const clockTxt = useVar ? 'Var-T' : 'Cal BS';
+      const xModeTxt = isCat ? 'Cat' : (useVar ? '√Tvar' : '√DTE');
+      const ivMetaTxt = `${dteSummary}${spotStr} · ${clockTxt} · ${xModeTxt}${ghostSuffix}`;
       els['eq-ribbon-iv-meta'].textContent = ivMetaTxt;
       els['eq-ribbon-iv-meta'].title = ivMetaTxt;
     }
@@ -1701,6 +1838,12 @@
     const putKey = `put_${seg}`;
     const atmKey = `atm_${seg}`;
     const callKey = `call_${seg}`;
+    const useVar = Boolean(state.matrixUseVarTime);
+    const pickVal = (sample, key) => {
+      if (!sample) return null;
+      if (useVar && isFiniteNum(sample[`v_${key}`])) return Number(sample[`v_${key}`]);
+      return isFiniteNum(sample[key]) ? Number(sample[key]) : null;
+    };
 
     const xArr = [];
     const putArr = [];
@@ -1712,9 +1855,9 @@
 
     (samples || []).forEach((s) => {
       if (!s || !isFiniteNum(s.ts)) return;
-      const pVal = isFiniteNum(s[putKey]) ? Number(s[putKey]) : null;
-      const aVal = isFiniteNum(s[atmKey]) ? Number(s[atmKey]) : null;
-      const cVal = isFiniteNum(s[callKey]) ? Number(s[callKey]) : null;
+      const pVal = pickVal(s, putKey);
+      const aVal = pickVal(s, atmKey);
+      const cVal = pickVal(s, callKey);
       if (pVal === null && aVal === null && cVal === null) return;
       const tsNum = Number(s.ts);
       const etStr = formatEtDateTime(tsNum);
@@ -1766,9 +1909,11 @@
     const focusSeries = focusKey === putKey
       ? putArr.filter(isFiniteNum)
       : (focusKey === atmKey ? atmArr.filter(isFiniteNum) : callArr.filter(isFiniteNum));
-    const focusOpen = (metrics[focusKey] && isFiniteNum(metrics[focusKey].open))
-      ? Number(metrics[focusKey].open)
-      : (focusSeries.length ? focusSeries[0] : null);
+    const focusOpen = (metrics[focusKey] && useVar && isFiniteNum(metrics[focusKey].open_var))
+      ? Number(metrics[focusKey].open_var)
+      : ((metrics[focusKey] && isFiniteNum(metrics[focusKey].open))
+        ? Number(metrics[focusKey].open)
+        : (focusSeries.length ? focusSeries[0] : null));
 
     const shapes = [
       {
@@ -1979,9 +2124,10 @@
         [atmKey, '#34d399'],
         [callKey, '#22d3ee'],
       ].forEach(([mk, clr]) => {
-        if (isFiniteNum(customSample[mk])) {
+        const refVal = pickVal(customSample, mk);
+        if (refVal !== null) {
           markX.push(refXStr);
-          markY.push(Number(customSample[mk]));
+          markY.push(refVal);
           markColor.push(clr);
         }
       });
@@ -2027,7 +2173,7 @@
         tickfont: { family: 'monospace', size: 9.5, color: '#94a3b8' },
       },
       yaxis: {
-        title: { text: 'Slope (vol pt)', font: { size: 10, color: '#94a3b8' } },
+        title: { text: useVar ? 'Var-T Slope (vol pt)' : 'Cal Slope (vol pt)', font: { size: 10, color: '#94a3b8' } },
         range: yRange,
         fixedrange: true,
         gridcolor: '#162032',
@@ -2053,15 +2199,21 @@
       .then(() => bindRotPlotClick(chartEl));
 
     if (els['eq-ribbon-rot-meta']) {
+      const clockTag = useVar ? 'Var-T' : 'Cal BS';
       const maxD = rot && isFiniteNum(rot.max_abs_delta) ? Number(rot.max_abs_delta).toFixed(2) : '--';
+      const maxScaledD = rot && isFiniteNum(rot.max_scaled_delta) ? Number(rot.max_scaled_delta).toFixed(2) : null;
+      const maxZ = rot && rot.norm_method === 'zscore' && isFiniteNum(rot.max_z_score) ? Number(rot.max_z_score).toFixed(2) : null;
       const maxR = rot && isFiniteNum(rot.max_range) ? Number(rot.max_range).toFixed(2) : '--';
       const srcStr = isArchive
         ? `${rot.sample_count || xArr.length}m archive`
         : 'Open → -2h → Live (restart server for full 1m archive)';
+      const deltaStr = state.matrixScaleMode === 'scaled'
+        ? (maxZ !== null ? `Max Z ${maxZ}σ` : (maxScaledD !== null ? `EqΔ ${maxScaledD}` : `Max Δ ${maxD}`))
+        : `Max Δ ${maxD}`;
       const refHint = customSample
         ? `Ref ${formatEtHHMM(customSample.ts)} ET`
         : 'Click chart to set ref';
-      els['eq-ribbon-rot-meta'].textContent = `${segLabel} · ${srcStr} · Max Δ ${maxD} · Rng ${maxR} · ${refHint}`;
+      els['eq-ribbon-rot-meta'].textContent = `${segLabel} (${clockTag}) · ${srcStr} · ${deltaStr} · Rng ${maxR} · ${refHint}`;
     }
   }
 
@@ -2071,25 +2223,35 @@
     '30_90': { frontKey: 'd30', backKey: 'd90', frontDte: 30, frontMin: 21, frontMax: 45, backDte: 90, backMin: 60, backMax: 120, frontLbl: '30D', backLbl: '90D', segLbl: '30D–90D' },
   };
 
-  function getMatrixRefDelta(metricKey, m, rot) {
-    const curNum = (m && isFiniteNum(m.current)) ? Number(m.current) : null;
+  function getMatrixRefDelta(metricKey, m, rot, useVarTime = state.matrixUseVarTime) {
+    const useVar = Boolean(useVarTime);
+    const curNum = (useVar && m && isFiniteNum(m.current_var))
+      ? Number(m.current_var)
+      : ((m && isFiniteNum(m.current)) ? Number(m.current) : null);
     const customSample = (state.ghostMode === 'custom' && isFiniteNum(state.customRefTs))
       ? findRotationSampleByTs(state.customRefTs, rot)
       : null;
-    const snap1hSlopes = (state.ghostMode === '1h' && rot && rot.snapshots && rot.snapshots['1h'] && rot.snapshots['1h'].slopes)
-      ? rot.snapshots['1h'].slopes
-      : null;
 
-    if (customSample && curNum !== null && isFiniteNum(customSample[metricKey])) {
-      return curNum - Number(customSample[metricKey]);
+    if (customSample && curNum !== null) {
+      const refCustom = (useVar && isFiniteNum(customSample[`v_${metricKey}`]))
+        ? Number(customSample[`v_${metricKey}`])
+        : (isFiniteNum(customSample[metricKey]) ? Number(customSample[metricKey]) : null);
+      if (refCustom !== null) return curNum - refCustom;
     }
-    if (state.ghostMode === '1h' && snap1hSlopes && curNum !== null && isFiniteNum(snap1hSlopes[metricKey])) {
-      return curNum - Number(snap1hSlopes[metricKey]);
+
+    const snap1h = (state.ghostMode === '1h' && rot && rot.snapshots && rot.snapshots['1h']) ? rot.snapshots['1h'] : null;
+    if (snap1h && curNum !== null) {
+      const sMap = (useVar && snap1h.slopes_var) ? snap1h.slopes_var : snap1h.slopes;
+      if (sMap && isFiniteNum(sMap[metricKey])) return curNum - Number(sMap[metricKey]);
     }
+
     if (state.ghostMode === 'open') {
+      if (useVar && m && isFiniteNum(m.session_delta_var)) return Number(m.session_delta_var);
       return (m && isFiniteNum(m.session_delta)) ? Number(m.session_delta) : null;
     }
+    if (useVar && m && isFiniteNum(m.delta_2h_var)) return Number(m.delta_2h_var);
     if (m && isFiniteNum(m.delta_2h)) return Number(m.delta_2h);
+    if (useVar && m && isFiniteNum(m.session_delta_var)) return Number(m.session_delta_var);
     return (m && isFiniteNum(m.session_delta)) ? Number(m.session_delta) : null;
   }
 
@@ -2103,9 +2265,79 @@
 
     const metrics = (rot && rot.metrics) ? rot.metrics : {};
     const m = metrics[metricKey] || {};
-    const curNum = isFiniteNum(m.current) ? Number(m.current) : null;
-    const refDelta = getMatrixRefDelta(metricKey, m, rot);
-    const isReverse = (curNum !== null && curNum <= -0.8) || (curNum !== null && curNum < 0 && refDelta !== null && refDelta <= -0.75);
+    const useVar = Boolean(state.matrixUseVarTime);
+    const tradeMode = state.matrixTradeMode || 'carry';
+    const curRaw = isFiniteNum(m.current) ? Number(m.current) : null;
+    const curVar = isFiniteNum(m.current_var) ? Number(m.current_var) : null;
+    const adjCur = (useVar && curVar !== null) ? curVar : curRaw;
+    const refDelta = getMatrixRefDelta(metricKey, m, rot, useVar);
+    const sessDelta = (useVar && isFiniteNum(m.session_delta_var))
+      ? Number(m.session_delta_var)
+      : (isFiniteNum(m.session_delta) ? Number(m.session_delta) : null);
+
+    let flowDelta = refDelta;
+    if (state.ghostMode === 'open') {
+      flowDelta = sessDelta;
+    } else if (state.ghostMode !== 'custom' && state.ghostMode !== '1h') {
+      if (sessDelta !== null && (refDelta === null || Math.abs(sessDelta) > Math.abs(refDelta))) {
+        flowDelta = sessDelta;
+      }
+    }
+
+    const wT = isFiniteNum(m.tenor_weight)
+      ? Number(m.tenor_weight)
+      : (segKey === '1_9' ? 0.2165 : (segKey === '9_30' ? 0.5818 : 1.0));
+    const scaledFlow = flowDelta !== null ? flowDelta * wT : null;
+    const isZ = Boolean(rot && rot.norm_method === 'zscore' && isFiniteNum(m.z_score));
+    const zVal = isZ ? Number(m.z_score) : null;
+    const isAlignedFlow = isZ
+      ? Math.abs(zVal) >= 0.50
+      : (scaledFlow !== null && Math.abs(scaledFlow) >= 0.12);
+    const isSignificantMove = isZ
+      ? Math.abs(zVal) >= 1.25
+      : (scaledFlow !== null && Math.abs(scaledFlow) >= 0.25);
+
+    let isReverse = false;
+    let alignmentTag = 'CARRY';
+    let alignmentCls = 'bg-cyan-950/90 text-cyan-300 border-cyan-600/70';
+    let status = 'ROTATION';
+
+    if (tradeMode === 'fade') {
+      isReverse = (flowDelta !== null && flowDelta < 0);
+      if (isSignificantMove) {
+        alignmentTag = isReverse ? 'FADE FLUSH' : 'FADE SPIKE';
+        alignmentCls = 'bg-amber-950/80 text-amber-300 border-amber-600/60';
+        status = alignmentTag;
+      } else {
+        alignmentTag = 'SMALL MOVE';
+        alignmentCls = 'bg-slate-900 text-slate-400 border-slate-700';
+        status = 'MEAN-REV';
+      }
+    } else {
+      isReverse = (adjCur !== null && adjCur < 0);
+      const isStrongLevel = (adjCur !== null && Math.abs(adjCur) >= 0.50);
+      const flowDisagrees = isStrongLevel && isSignificantMove && flowDelta !== null
+        && ((!isReverse && flowDelta < 0) || (isReverse && flowDelta > 0));
+      const flowAgrees = isStrongLevel && isAlignedFlow && flowDelta !== null
+        && ((!isReverse && flowDelta > 0) || (isReverse && flowDelta < 0));
+      if (flowDisagrees) {
+        alignmentTag = '⚠ Chasing';
+        alignmentCls = 'bg-amber-950/90 text-amber-300 border-amber-500/70';
+        status = 'CHASING MOVE';
+      } else if (flowAgrees) {
+        alignmentTag = 'ALIGNED';
+        alignmentCls = 'bg-emerald-950/90 text-emerald-300 border-emerald-600/70';
+        status = isReverse ? 'ALIGNED CRUSH' : 'ALIGNED RICH';
+      } else if (!isStrongLevel) {
+        alignmentTag = 'FLAT';
+        alignmentCls = 'bg-slate-900 text-slate-400 border-slate-700';
+        status = 'FLAT LEVEL';
+      } else {
+        alignmentTag = 'CARRY';
+        alignmentCls = 'bg-cyan-950/90 text-cyan-300 border-cyan-600/70';
+        status = isReverse ? 'FRONT CHEAP' : 'FRONT RICH';
+      }
+    }
 
     const optType = rowKey === 'put' ? 'put' : 'call';
     const delta = rowKey === 'atm' ? 0.50 : 0.25;
@@ -2120,7 +2352,12 @@
       if (!row || row.isConstant) return { expStr: null, strike: null, iv: null };
       const expStr = /^\d{8}$/.test(String(row.expiration || '')) ? String(row.expiration) : null;
       const strike = rowKey === 'put' ? row.putStrike : (rowKey === 'call' ? row.callStrike : row.atmStrike);
-      const iv = rowKey === 'put' ? row.putIv : (rowKey === 'call' ? row.callIv : row.atmIv);
+      // Pass raw broker Cal BS IVs into Black-Scholes Scenario Calculator
+      const iv = rowKey === 'put'
+        ? (isFinitePos(row.putIvRaw) ? row.putIvRaw : row.putIv)
+        : (rowKey === 'call'
+          ? (isFinitePos(row.callIvRaw) ? row.callIvRaw : row.callIv)
+          : (isFinitePos(row.atmIvRaw) ? row.atmIvRaw : row.atmIv));
       return {
         expStr,
         strike: isFinitePos(strike) ? Number(strike) : null,
@@ -2130,7 +2367,8 @@
 
     const fMeta = extractRowStrikeIv(frontRow);
     const bMeta = extractRowStrikeIv(backRow);
-    const curTxt = curNum !== null ? fmtSigned(curNum, 2) : '--';
+    const curTxt = adjCur !== null ? fmtSigned(adjCur, 2) : '--';
+    const clockLbl = useVar ? 'Var-T' : 'Cal';
     const dteRatioLabel = `${segCfg.frontLbl}/${segCfg.backLbl}`;
 
     const baseSpec = {
@@ -2139,9 +2377,13 @@
       rowKey,
       segLbl: segCfg.segLbl,
       deltaLbl,
-      curNum,
+      curNum: adjCur,
       curTxt,
       isReverse,
+      tradeMode,
+      clockLabel: clockLbl,
+      alignmentTag,
+      alignmentCls,
       frontDte: segCfg.frontDte,
       frontMin: segCfg.frontMin,
       frontMax: segCfg.frontMax,
@@ -2154,9 +2396,13 @@
       backExpStr: bMeta.expStr,
       backStrike: bMeta.strike,
       backIv: bMeta.iv,
-      setupTitle: '3×3 Rotation Matrix',
-      status: isReverse ? 'FRONT CRUSHED' : (curNum !== null && curNum >= 0.75 ? 'FRONT RICH' : 'ROTATION'),
+      setupTitle: `3×3 Rotation Matrix (${tradeMode === 'fade' ? 'Mean-Rev' : 'Carry'})`,
+      status,
     };
+
+    const flowNote = alignmentTag === '⚠ Chasing'
+      ? ` · ⚠ Chasing intraday move (${fmtSigned(flowDelta, 2)})`
+      : '';
 
     if (isReverse) {
       return {
@@ -2173,8 +2419,8 @@
         heatmapMode: 'front',
         shortAction: `Buy ${segCfg.frontLbl} / Sell ${segCfg.backLbl} ${shortWing}`,
         strategyLabel: `Rev ${dteRatioLabel} ${shortWing}`,
-        structureText: `${segCfg.segLbl} ${deltaLbl} (${curTxt}): Buy ${segCfg.frontLbl} / Sell ${segCfg.backLbl}`,
-        hint: `Buy ${segCfg.frontLbl} ${deltaLbl} / Sell ${segCfg.backLbl} ${deltaLbl} (Front Crushed ${curTxt})`,
+        structureText: `${segCfg.segLbl} ${deltaLbl} (${clockLbl} ${curTxt}): Buy ${segCfg.frontLbl} / Sell ${segCfg.backLbl}${flowNote}`,
+        hint: `Buy ${segCfg.frontLbl} ${deltaLbl} / Sell ${segCfg.backLbl} ${deltaLbl} (${clockLbl} ${curTxt} · ${alignmentTag})`,
       };
     }
 
@@ -2191,8 +2437,8 @@
       heatmapMode: 'back',
       shortAction: `Sell ${segCfg.frontLbl} / Buy ${segCfg.backLbl} ${shortWing}`,
       strategyLabel: `${dteRatioLabel} ${shortWing} ${delta === 0.5 ? 'Cal' : 'Diag'}`,
-      structureText: `${segCfg.segLbl} ${deltaLbl} (${curTxt}): Sell ${segCfg.frontLbl} / Buy ${segCfg.backLbl}`,
-      hint: `Sell ${segCfg.frontLbl} ${deltaLbl} / Buy ${segCfg.backLbl} ${deltaLbl} (Slope ${curTxt})`,
+      structureText: `${segCfg.segLbl} ${deltaLbl} (${clockLbl} ${curTxt}): Sell ${segCfg.frontLbl} / Buy ${segCfg.backLbl}${flowNote}`,
+      hint: `Sell ${segCfg.frontLbl} ${deltaLbl} / Buy ${segCfg.backLbl} ${deltaLbl} (${clockLbl} ${curTxt} · ${alignmentTag})`,
     };
   }
 
@@ -2232,28 +2478,53 @@
     const activeSeg = getActiveRotSegment(rot);
     const domKey = rot.dominant_metric || '';
     const domMetricObj = domKey ? metrics[domKey] : null;
+    const useVar = Boolean(state.matrixUseVarTime);
+    const isScaledMode = state.matrixScaleMode === 'scaled';
+    const normMethod = String(rot.norm_method || 'tenor_scale');
+    const histDays = isFiniteNum(rot.history_days) ? Number(rot.history_days) : 0;
+    const minZDays = isFiniteNum(rot.min_zscore_days) ? Number(rot.min_zscore_days) : 10;
+
     if (leaderBadge) {
       if (domMetricObj) {
-        const leadShift = Math.max(Math.abs(domMetricObj.delta_2h || 0), Math.abs(domMetricObj.session_delta || 0));
-        leaderBadge.textContent = `★ ${domMetricObj.label} · Δ${leadShift.toFixed(2)}`;
+        if (normMethod === 'zscore' && isFiniteNum(domMetricObj.z_score)) {
+          const z2 = isFiniteNum(domMetricObj.z_2h) ? Number(domMetricObj.z_2h) : 0;
+          const zs = isFiniteNum(domMetricObj.z_session) ? Number(domMetricObj.z_session) : 0;
+          const zH = Math.abs(z2) >= Math.abs(zs) ? '2h' : 'S';
+          leaderBadge.textContent = `★ ${domMetricObj.label} · Z${zH} ${fmtSigned(Number(domMetricObj.z_score), 2)}σ (${histDays}d)`;
+        } else {
+          const hasS2 = isFiniteNum(domMetricObj.scaled_delta_2h);
+          const hasSS = isFiniteNum(domMetricObj.scaled_session_delta);
+          if (hasS2 || hasSS) {
+            const s2 = hasS2 ? Number(domMetricObj.scaled_delta_2h) : 0;
+            const ss = hasSS ? Number(domMetricObj.scaled_session_delta) : 0;
+            const domH = Math.abs(s2) >= Math.abs(ss) ? '2h' : 'S';
+            const domScaled = domH === '2h' ? s2 : ss;
+            leaderBadge.textContent = `★ ${domMetricObj.label} · eqΔ${domH} ${fmtSigned(domScaled, 2)}`;
+          } else {
+            const leadShift = Math.max(Math.abs(domMetricObj.delta_2h || 0), Math.abs(domMetricObj.session_delta || 0));
+            leaderBadge.textContent = `★ ${domMetricObj.label} · Δ${leadShift.toFixed(2)}`;
+          }
+        }
       } else {
         leaderBadge.textContent = `${rot.sample_count || 0}m sampled`;
       }
     }
 
-    const shiftCellTone = (shiftVal, isActiveCol, isDom, isSel) => {
+    const shiftCellTone = (toneVal, isActiveCol, isDom, isSel, toneMode) => {
       let bg = 'bg-slate-950/70';
       let border = 'border-slate-800/80';
       let txt = 'text-slate-300';
-      if (isFiniteNum(shiftVal)) {
-        const absV = Math.abs(shiftVal);
-        if (shiftVal >= 0.75) {
-          bg = absV >= 1.5 ? 'bg-rose-950/55' : 'bg-rose-950/30';
-          border = absV >= 1.5 ? 'border-rose-700/70' : 'border-rose-800/50';
+      const softThr = toneMode === 'zscore' ? 1.0 : (toneMode === 'scaled' ? 0.25 : 0.75);
+      const strongThr = toneMode === 'zscore' ? 1.75 : (toneMode === 'scaled' ? 0.50 : 1.50);
+      if (isFiniteNum(toneVal)) {
+        const absV = Math.abs(toneVal);
+        if (toneVal >= softThr) {
+          bg = absV >= strongThr ? 'bg-rose-950/55' : 'bg-rose-950/30';
+          border = absV >= strongThr ? 'border-rose-700/70' : 'border-rose-800/50';
           txt = 'text-rose-300';
-        } else if (shiftVal <= -0.75) {
-          bg = absV >= 1.5 ? 'bg-emerald-950/55' : 'bg-emerald-950/30';
-          border = absV >= 1.5 ? 'border-emerald-700/70' : 'border-emerald-800/50';
+        } else if (toneVal <= -softThr) {
+          bg = absV >= strongThr ? 'bg-emerald-950/55' : 'bg-emerald-950/30';
+          border = absV >= strongThr ? 'border-emerald-700/70' : 'border-emerald-800/50';
           txt = 'text-emerald-300';
         }
       }
@@ -2307,29 +2578,71 @@
       const cells = ROT_SEGMENTS.map((seg) => {
         const mk = `${dRow.key}_${seg.key}`;
         const m = metrics[mk] || {};
-        const curNum = isFiniteNum(m.current) ? Number(m.current) : null;
+        const curRawNum = isFiniteNum(m.current) ? Number(m.current) : null;
+        const curVarNum = isFiniteNum(m.current_var) ? Number(m.current_var) : null;
+        const curNum = (useVar && curVarNum !== null) ? curVarNum : curRawNum;
         const curVal = curNum !== null ? fmtSigned(curNum, 2) : '--';
-        const refDelta = getMatrixRefDelta(mk, m, rot);
+        const refDelta = getMatrixRefDelta(mk, m, rot, useVar);
 
-        const refTxt = isFiniteNum(refDelta) ? `${refModeLabel} ${fmtSigned(refDelta, 2)}` : `${refModeLabel} --`;
-        const dSessTxt = isFiniteNum(m.session_delta) ? fmtSigned(Number(m.session_delta), 1) : '--';
-        const rngTxt = isFiniteNum(m.intraday_range) ? Number(m.intraday_range).toFixed(1) : '--';
+        const wT = isFiniteNum(m.tenor_weight)
+          ? Number(m.tenor_weight)
+          : (seg.key === '1_9' ? 0.2165 : (seg.key === '9_30' ? 0.5818 : 1.0));
+        const scaledRefDelta = isFiniteNum(refDelta) ? Number(refDelta) * wT : null;
+
+        const baseSessDelta = (useVar && isFiniteNum(m.session_delta_var))
+          ? Number(m.session_delta_var)
+          : (isFiniteNum(m.session_delta) ? Number(m.session_delta) : null);
+        const baseRange = (useVar && isFiniteNum(m.intraday_range_var))
+          ? Number(m.intraday_range_var)
+          : (isFiniteNum(m.intraday_range) ? Number(m.intraday_range) : null);
+
+        const dispSessDelta = baseSessDelta !== null ? (isScaledMode ? baseSessDelta * wT : baseSessDelta) : null;
+        const dispRange = baseRange !== null ? (isScaledMode ? baseRange * wT : baseRange) : null;
+
+        const hasZ = (normMethod === 'zscore' && isFiniteNum(m.z_score));
+        const zScoreNum = hasZ ? Number(m.z_score) : null;
+        let toneMode = 'raw';
+        let toneVal = refDelta;
+        let refTxt = isFiniteNum(refDelta) ? `${refModeLabel} ${fmtSigned(refDelta, 2)}` : `${refModeLabel} --`;
+        if (isScaledMode) {
+          if (hasZ) {
+            toneMode = 'zscore';
+            toneVal = zScoreNum;
+            refTxt = `Z ${fmtSigned(zScoreNum, 2)}σ`;
+          } else {
+            toneMode = 'scaled';
+            toneVal = scaledRefDelta;
+            refTxt = isFiniteNum(scaledRefDelta) ? `eq${refModeLabel} ${fmtSigned(scaledRefDelta, 2)}` : `eq${refModeLabel} --`;
+          }
+        }
+
+        const dSessTxt = dispSessDelta !== null ? fmtSigned(dispSessDelta, 1) : '--';
+        const rngTxt = dispRange !== null ? dispRange.toFixed(1) : '--';
+        const bottomMeta = isScaledMode ? `S:${dSessTxt} · R:${rngTxt} · ×${wT.toFixed(2)}` : `S:${dSessTxt} · R:${rngTxt}`;
+
         const isDom = mk === domKey;
         const isSel = mk === selectedKey;
         const isAct = seg.key === activeSeg;
-        const tone = shiftCellTone(refDelta, isAct, isDom, isSel);
+        const tone = shiftCellTone(toneVal, isAct, isDom, isSel, toneMode);
         const cellSpec = buildRotationTradeSpec(mk, rot, surface);
-        const propLine = cellSpec ? `&#10;Proposed: ${cellSpec.shortAction} (Click ↗ or dbl-click)` : '';
-        return `<div role="button" tabindex="0" data-matrix-seg="${seg.key}" data-matrix-key="${mk}" class="group relative text-left rounded-lg border px-2 py-1.5 transition hover:brightness-110 cursor-pointer ${tone.cls}" title="${m.label || mk}&#10;Current: ${curVal}&#10;Ref Shift: ${refTxt}&#10;Session Shift: ${dSessTxt}&#10;Intraday Range: ${rngTxt}${propLine}">
+
+        const rawCurTxt = curRawNum !== null ? fmtSigned(curRawNum, 2) : '--';
+        const varCurTxt = curVarNum !== null ? fmtSigned(curVarNum, 2) : '--';
+        const zArchiveLine = hasZ
+          ? `&#10;Rolling Z-Score: ${fmtSigned(zScoreNum, 2)}σ (${histDays}d archive)`
+          : `&#10;Z-Score Archive: ${histDays}/${minZDays}d (using tenor scale ×${wT.toFixed(2)})`;
+        const propLine = cellSpec ? `&#10;Proposed (${cellSpec.alignmentTag}): ${cellSpec.shortAction} (Click ↗ or dbl-click)` : '';
+
+        return `<div role="button" tabindex="0" data-matrix-seg="${seg.key}" data-matrix-key="${mk}" class="group relative text-left rounded-lg border px-2 py-1.5 transition hover:brightness-110 cursor-pointer ${tone.cls}" title="${m.label || mk}&#10;Var-T Level: ${varCurTxt} · Cal BS Level: ${rawCurTxt}&#10;Raw Ref Δ: ${isFiniteNum(refDelta) ? fmtSigned(refDelta, 2) : '--'} · Tenor EqΔ: ${isFiniteNum(scaledRefDelta) ? fmtSigned(scaledRefDelta, 2) : '--'}${zArchiveLine}&#10;Session Shift: ${baseSessDelta !== null ? fmtSigned(baseSessDelta, 2) : '--'} · Range: ${baseRange !== null ? baseRange.toFixed(2) : '--'}${propLine}">
           <div class="flex items-center justify-between gap-1">
             <span class="font-bold text-slate-100 text-[11px]">${curVal}</span>
             <span class="flex items-center gap-0.5">
-              ${isDom ? '<span class="text-emerald-300 text-[9px]" title="Playbook Dominant Shift">★</span>' : ''}
+              ${isDom ? '<span class="text-emerald-300 text-[9px]" title="Normalized Dominant Rotation">★</span>' : ''}
               <button type="button" data-matrix-calc="${mk}" class="text-[9.5px] leading-none px-1 py-0.5 rounded text-slate-400 hover:text-cyan-200 hover:bg-cyan-950/90 transition cursor-pointer" title="Open ${cellSpec ? cellSpec.shortAction : mk} in Scenario Calculator">↗</button>
             </span>
           </div>
           <div class="text-[9.5px] font-semibold ${tone.txt}">${refTxt}</div>
-          <div class="text-[8.5px] text-slate-400">S:${dSessTxt} · R:${rngTxt}</div>
+          <div class="text-[8.5px] text-slate-400 truncate">${bottomMeta}</div>
         </div>`;
       }).join('');
       return `
@@ -2339,7 +2652,7 @@
     }).join('');
 
     const footerSummary = selectedSpec
-      ? `<span class="truncate min-w-0"><span class="text-slate-300 font-semibold">${selectedSpec.segLbl} ${selectedSpec.deltaLbl}</span> <span class="text-slate-600">·</span> <span class="${selectedSpec.isReverse ? 'text-emerald-300' : 'text-cyan-300'}">${selectedSpec.shortAction}</span></span>
+      ? `<span class="truncate min-w-0 flex items-center gap-1.5"><span class="text-slate-300 font-semibold whitespace-nowrap">${selectedSpec.segLbl} ${selectedSpec.deltaLbl}</span><span class="px-1.5 py-0.25 rounded border text-[8.5px] font-semibold whitespace-nowrap ${selectedSpec.alignmentCls}">${selectedSpec.alignmentTag}</span><span class="truncate ${selectedSpec.isReverse ? 'text-emerald-300' : 'text-cyan-300'}">${selectedSpec.shortAction}</span></span>
          <button type="button" data-matrix-open-selected="${selectedKey}" class="px-2 py-0.5 rounded bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-600/70 text-cyan-200 hover:text-white text-[9.5px] font-semibold transition cursor-pointer whitespace-nowrap flex-shrink-0" title="Open ${selectedSpec.shortAction} in SPX Scenario Calculator">Open in Calc ↗</button>`
       : `<span class="text-slate-500">Click cell to plot &amp; select</span>`;
 
@@ -2371,7 +2684,7 @@
       assetPair: state.assetPair,
       isHistorical: state.isHistorical,
       isGthEnabled: state.isGthEnabled,
-    });
+    }, rot);
     state.lastRot = rot;
     state.lastSurface = surface;
     const sig = computeSurfaceSig(surface, rot);
@@ -2543,6 +2856,46 @@
         renderAll(true);
       });
     });
+    if (els['btn-rot-matrix-scaled']) {
+      els['btn-rot-matrix-scaled'].addEventListener('click', () => {
+        state.matrixScaleMode = 'scaled';
+        renderAll(true);
+      });
+    }
+    if (els['btn-rot-matrix-raw']) {
+      els['btn-rot-matrix-raw'].addEventListener('click', () => {
+        state.matrixScaleMode = 'raw';
+        renderAll(true);
+      });
+    }
+    if (els['btn-ribbon-clock-var']) {
+      els['btn-ribbon-clock-var'].addEventListener('click', () => {
+        if (!state.matrixUseVarTime) {
+          state.matrixUseVarTime = true;
+          renderAll(true);
+        }
+      });
+    }
+    if (els['btn-ribbon-clock-cal']) {
+      els['btn-ribbon-clock-cal'].addEventListener('click', () => {
+        if (state.matrixUseVarTime) {
+          state.matrixUseVarTime = false;
+          renderAll(true);
+        }
+      });
+    }
+    if (els['btn-rot-trade-carry']) {
+      els['btn-rot-trade-carry'].addEventListener('click', () => {
+        state.matrixTradeMode = 'carry';
+        renderAll(true);
+      });
+    }
+    if (els['btn-rot-trade-fade']) {
+      els['btn-rot-trade-fade'].addEventListener('click', () => {
+        state.matrixTradeMode = 'fade';
+        renderAll(true);
+      });
+    }
     if (els['eq-ribbon-rot-matrix']) {
       els['eq-ribbon-rot-matrix'].addEventListener('click', (e) => {
         const calcBtn = e.target && typeof e.target.closest === 'function'

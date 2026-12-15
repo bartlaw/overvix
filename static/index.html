@@ -1837,6 +1837,12 @@
             <button id="btn-ribbon-rr-norm" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold text-slate-400 hover:text-white border border-transparent transition cursor-pointer whitespace-nowrap" title="Show ATM-normalized 25Δ RR / ATM and 25Δ BF / ATM ratios (switches both RR &amp; BF)">Norm (/ATM)</button>
           </div>
 
+          <!-- Clock Basis Toggle (Panel-Wide: Ribbon, RR, BF, Spreads, Rotation & Matrix) -->
+          <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800" role="group" aria-label="Volatility Clock Basis">
+            <button id="btn-ribbon-clock-var" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-teal-500/20 text-teal-300 border border-teal-500/45 transition cursor-pointer whitespace-nowrap" title="Variance-weighted trading-day IV across Ribbon, RR, BF, Calendar Spreads, Rotation chart, and 3&times;3 Matrix (strips weekend dilution &amp; intraday clock bleed)">Var-T</button>
+            <button id="btn-ribbon-clock-cal" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold text-slate-400 hover:text-white border border-transparent transition cursor-pointer whitespace-nowrap" title="Standard Black-Scholes calendar-day IV (matches raw IBKR broker chain quotes)">Cal BS</button>
+          </div>
+
           <!-- 10Δ Tail Wing Toggle -->
           <button id="btn-ribbon-toggle-10d" type="button" class="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-slate-900 text-slate-400 border border-slate-700 hover:text-rose-300 transition cursor-pointer whitespace-nowrap" title="Overlay live 10Δ Put &amp; 10Δ Call tail curves">+ 10&Delta;</button>
 
@@ -1864,7 +1870,10 @@
       <div id="eq-ribbon-charts-stack" class="grid grid-cols-1 lg:grid-cols-3 gap-3 items-stretch">
         <div class="eq-ribbon-card eq-ribbon-card-iv flex flex-col min-w-0 bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1 min-w-0">
-            <span class="text-xs font-semibold text-slate-200 uppercase tracking-wider whitespace-nowrap">Equal-Delta Term Structure &amp; Volatility Ribbon (1D &rarr; 90D)</span>
+            <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span class="text-xs font-semibold text-slate-200 uppercase tracking-wider">Equal-Delta Term Structure &amp; Volatility Ribbon (1D &rarr; 90D)</span>
+              <span id="eq-ribbon-iv-clock-badge" class="font-mono text-[9px] font-bold tracking-wider px-1.5 py-0.25 rounded bg-teal-950/80 text-teal-300 border border-teal-700/60">VAR-T</span>
+            </span>
             <span id="eq-ribbon-iv-meta" class="font-mono text-[10px] text-slate-400 truncate max-w-full">1D / 9D / 30D / 90D</span>
           </div>
           <div id="eq-ribbon-iv-chart" class="w-full flex-1" style="height: 360px;"></div>
@@ -1910,9 +1919,19 @@
         </div>
 
         <div class="eq-ribbon-rot-card lg:col-span-1 flex flex-col min-w-0 bg-[#0b0f19]/90 border border-slate-800/90 rounded-xl p-3">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-2 px-1 min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5 px-1 min-w-0">
             <span class="text-xs font-semibold text-slate-200 uppercase tracking-wider whitespace-nowrap">3&times;3 Rotation Matrix</span>
             <span id="eq-ribbon-matrix-leader" class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/70 text-emerald-300 border border-emerald-700/60 truncate max-w-full">Standby</span>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2 px-1">
+            <div class="inline-flex items-center rounded-md bg-slate-950/90 border border-slate-800 p-0.5 text-[9.5px] font-mono">
+              <button type="button" id="btn-rot-matrix-scaled" class="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold transition cursor-pointer whitespace-nowrap" title="Tenor vol-of-vol scaled moves (auto-upgrades to rolling Z-score at 10+ archived sessions)">Scaled</button>
+              <button type="button" id="btn-rot-matrix-raw" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-white border border-transparent font-semibold transition cursor-pointer whitespace-nowrap" title="Raw vol-point changes for quick sizing (★ still highlights normalized leader)">Raw &Delta;</button>
+            </div>
+            <div class="inline-flex items-center rounded-md bg-slate-950/90 border border-slate-800 p-0.5 text-[9.5px] font-mono">
+              <button type="button" id="btn-rot-trade-carry" class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold transition cursor-pointer whitespace-nowrap" title="Carry mode: trade variance-adjusted level with flow-alignment check">Carry</button>
+              <button type="button" id="btn-rot-trade-fade" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-white border border-transparent font-semibold transition cursor-pointer whitespace-nowrap" title="Mean-Reversion mode: fade extreme intraday rotation Δ">Mean-Rev</button>
+            </div>
           </div>
           <div id="eq-ribbon-rot-matrix" class="flex-1 flex flex-col justify-between text-[10px] font-mono">
             <div class="text-slate-500 text-center py-8">Waiting for live Equal-Delta rotation feed...</div>

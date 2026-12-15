@@ -10,11 +10,29 @@ import json
 import math
 import os
 import threading
+from datetime import date, datetime, time as dtime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from term_structure_engine import _compute_variance_time_years, ET_TZ, EFF_DAYS_PER_YEAR
+except Exception:
+    _compute_variance_time_years = None
+    ET_TZ = None
+    EFF_DAYS_PER_YEAR = 261.06
 
 
 DEFAULT_EQ_DELTA_RING_PATH = os.path.join(os.path.dirname(__file__), "data", "eq_delta_rotation.json")
+DEFAULT_EQ_DELTA_HISTORY_PATH = os.path.join(os.path.dirname(__file__), "data", "eq_delta_history.json")
+MAX_EQ_DELTA_HISTORY_DAYS = 60
+MIN_ZSCORE_HISTORY_DAYS = 10
+TENOR_SCALING_ALPHA = 0.45
+_SURFACE_METRIC_KEYS = (
+    "put_1_9", "atm_1_9", "call_1_9",
+    "put_9_30", "atm_9_30", "call_9_30",
+    "put_30_90", "atm_30_90", "call_30_90",
+)
 _eq_ring_lock = threading.Lock()
+_eq_history_lock = threading.Lock()
 
 
 def load_equal_delta_ring(path: str = DEFAULT_EQ_DELTA_RING_PATH) -> Dict[str, Any]:
@@ -28,6 +46,8 @@ def load_equal_delta_ring(path: str = DEFAULT_EQ_DELTA_RING_PATH) -> Dict[str, A
             if not isinstance(data, dict):
                 return {}
             sess_date = str(data.get("session_date") or "")[:10]
+            raw_tenor_exps = data.get("tenor_exps")
+            tenor_exps = dict(raw_tenor_exps) if isinstance(raw_tenor_exps, dict) else {}
             raw_samples = data.get("samples")
             if not isinstance(raw_samples, list):
                 return {}
@@ -52,7 +72,7 @@ def load_equal_delta_ring(path: str = DEFAULT_EQ_DELTA_RING_PATH) -> Dict[str, A
             clean_samples.sort(key=lambda r: float(r["ts"]))
             if len(clean_samples) > 480:
                 clean_samples = clean_samples[-480:]
-            return {"session_date": sess_date, "samples": clean_samples}
+            return {"session_date": sess_date, "samples": clean_samples, "tenor_exps": tenor_exps}
         except Exception as e:
             print(f" [Eq-Delta Ring] Load warning: {e}")
             return {}
@@ -66,11 +86,54 @@ def save_equal_delta_ring(ring: Dict[str, Any], path: str = DEFAULT_EQ_DELTA_RIN
     tmp_path = f"{path}.tmp"
     payload = {
         "session_date": str(ring.get("session_date") or "")[:10],
+        "tenor_exps": dict(ring.get("tenor_exps") or {}),
         "samples": list(ring.get("samples") or [])[-480:],
     }
     with _eq_ring_lock:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
+        os.replace(tmp_path, path)
+
+
+def load_equal_delta_history(path: str = DEFAULT_EQ_DELTA_HISTORY_PATH) -> Dict[str, Any]:
+    """Load persisted multi-day Equal-Delta Rotation archive (keyed by YYYY-MM-DD)."""
+    with _eq_history_lock:
+        if not path or not os.path.exists(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            out: Dict[str, Any] = {}
+            for k, v in data.items():
+                if isinstance(k, str) and len(k) == 10 and isinstance(v, dict) and isinstance(v.get("metrics"), dict):
+                    out[k] = v
+            return out
+        except Exception as e:
+            print(f" [Eq-Delta History] Load warning: {e}")
+            return {}
+
+
+def save_equal_delta_history(
+    history: Dict[str, Any],
+    path: str = DEFAULT_EQ_DELTA_HISTORY_PATH,
+    max_days: int = MAX_EQ_DELTA_HISTORY_DAYS,
+) -> None:
+    """Atomically persist multi-day Equal-Delta Rotation archive, pruning to most recent `max_days`."""
+    if not path or not isinstance(history, dict):
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    sorted_keys = sorted(k for k in history.keys() if isinstance(k, str) and len(k) == 10)
+    if len(sorted_keys) > max_days:
+        for old_k in sorted_keys[:-max_days]:
+            history.pop(old_k, None)
+        sorted_keys = sorted_keys[-max_days:]
+    payload = {k: history[k] for k in sorted_keys}
+    tmp_path = f"{path}.tmp"
+    with _eq_history_lock:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
         os.replace(tmp_path, path)
 
 
@@ -152,6 +215,308 @@ def _diff_opt(a: Optional[float], b: Optional[float]) -> Optional[float]:
     return round(a - b, 2)
 
 
+def _parse_exp_date(exp_str: Any) -> Optional[date]:
+    if not exp_str:
+        return None
+    s = str(exp_str).strip()
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if len(digits) < 8:
+        return None
+    try:
+        return datetime.strptime(digits[:8], "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def _compute_cal_to_var_info(
+    ts_epoch: float,
+    exp_str: Optional[str],
+    fallback_dte: Optional[float] = None,
+    settlement: str = "PM",
+) -> Tuple[float, Optional[float]]:
+    """
+    Return `(factor, var_days)` where `factor = sqrt(t_cal / t_var)` converts
+    calendar-day BS IV to variance-weighted IV and `var_days = t_var * EFF_DAYS_PER_YEAR`.
+    """
+    fb_val = _sf(fallback_dte)
+    if _compute_variance_time_years is None or ET_TZ is None:
+        return 1.0, fb_val
+    try:
+        now_et = datetime.fromtimestamp(float(ts_epoch), tz=ET_TZ)
+    except Exception:
+        return 1.0, fb_val
+
+    exp_d = _parse_exp_date(exp_str)
+    if exp_d is None and fb_val is not None and fb_val > 0:
+        exp_d = now_et.date() + timedelta(days=max(1, int(round(fb_val))))
+    if exp_d is None:
+        return 1.0, fb_val
+
+    settle_up = str(settlement or "PM").upper()
+    close_t = dtime(9, 30) if settle_up == "AM" else dtime(16, 0)
+    expiry_dt = datetime.combine(exp_d, close_t, tzinfo=ET_TZ)
+    secs_rem = (expiry_dt - now_et).total_seconds()
+    if secs_rem < 1800.0:
+        return 1.0, fb_val
+
+    t_cal = secs_rem / (365.0 * 86400.0)
+    t_var = _compute_variance_time_years(now_et, exp_d, settle_up)
+    if t_var <= 0:
+        return 1.0, fb_val
+    factor = max(0.45, min(1.35, math.sqrt(t_cal / t_var)))
+    var_days = round(t_var * float(EFF_DAYS_PER_YEAR), 3)
+    return round(factor, 5), var_days
+
+
+def _compute_cal_to_var_factor(
+    ts_epoch: float,
+    exp_str: Optional[str],
+    fallback_dte: Optional[float] = None,
+    settlement: str = "PM",
+) -> float:
+    """
+    Compute the multiplier converting calendar-day Black-Scholes IV into variance-weighted
+    effective trading-day IV: IV_var = IV_cal * sqrt(t_cal / t_var).
+    """
+    return _compute_cal_to_var_info(ts_epoch, exp_str, fallback_dte, settlement)[0]
+
+
+def _compute_tenor_var_days(
+    ts_epoch: float,
+    tenor_exps: Optional[Dict[str, Any]],
+) -> Dict[str, Optional[float]]:
+    """Return effective variance-weighted days to expiration for d1, d9, d30, and d90 tenors."""
+    te = tenor_exps or {}
+    _, vd_1 = _compute_cal_to_var_info(ts_epoch, te.get("d1_exp"), te.get("d1_dte") or 1)
+    _, vd_9 = _compute_cal_to_var_info(ts_epoch, te.get("d9_exp"), te.get("d9_dte") or 9)
+    _, vd_90 = _compute_cal_to_var_info(ts_epoch, te.get("d90_exp"), te.get("d90_dte") or 90)
+
+    near_exp = te.get("near_exp")
+    far_exp = te.get("far_exp")
+    near_dte = _sf(te.get("near_dte"))
+    far_dte = _sf(te.get("far_dte"))
+    if near_exp and far_exp and near_dte is not None and far_dte is not None and near_dte < 30.0 < far_dte:
+        w2 = (30.0 - near_dte) / (far_dte - near_dte)
+        w1 = 1.0 - w2
+        _, vd_near = _compute_cal_to_var_info(ts_epoch, near_exp, near_dte)
+        _, vd_far = _compute_cal_to_var_info(ts_epoch, far_exp, far_dte)
+        if vd_near is not None and vd_far is not None:
+            vd_30 = round(w1 * vd_near + w2 * vd_far, 3)
+        else:
+            vd_30 = _compute_cal_to_var_info(ts_epoch, te.get("d30_exp"), te.get("d30_dte") or 30)[1]
+    elif te.get("d30_exp"):
+        _, vd_30 = _compute_cal_to_var_info(ts_epoch, te.get("d30_exp"), te.get("d30_dte") or 30)
+    else:
+        _, vd_30 = _compute_cal_to_var_info(ts_epoch, None, 30)
+
+    return {"d1": vd_1, "d9": vd_9, "d30": vd_30, "d90": vd_90}
+
+
+def _compute_tenor_var_factors(
+    ts_epoch: float,
+    tenor_exps: Optional[Dict[str, Any]],
+) -> Dict[str, float]:
+    """Return calendar-to-variance-time IV multipliers for d1, d9, d30, and d90 tenors."""
+    te = tenor_exps or {}
+    f_d1 = _compute_cal_to_var_factor(ts_epoch, te.get("d1_exp"), te.get("d1_dte") or 1)
+    f_d9 = _compute_cal_to_var_factor(ts_epoch, te.get("d9_exp"), te.get("d9_dte") or 9)
+    f_d90 = _compute_cal_to_var_factor(ts_epoch, te.get("d90_exp"), te.get("d90_dte") or 90)
+
+    near_exp = te.get("near_exp")
+    far_exp = te.get("far_exp")
+    near_dte = _sf(te.get("near_dte"))
+    far_dte = _sf(te.get("far_dte"))
+    if near_exp and far_exp and near_dte is not None and far_dte is not None and near_dte < 30.0 < far_dte:
+        w2 = (30.0 - near_dte) / (far_dte - near_dte)
+        w1 = 1.0 - w2
+        f_near = _compute_cal_to_var_factor(ts_epoch, near_exp, near_dte)
+        f_far = _compute_cal_to_var_factor(ts_epoch, far_exp, far_dte)
+        f_d30 = round(w1 * f_near + w2 * f_far, 5)
+    elif te.get("d30_exp"):
+        f_d30 = _compute_cal_to_var_factor(ts_epoch, te.get("d30_exp"), te.get("d30_dte") or 30)
+    else:
+        f_d30 = _compute_cal_to_var_factor(ts_epoch, None, 30)
+
+    return {"d1": f_d1, "d9": f_d9, "d30": f_d30, "d90": f_d90}
+
+
+def _compute_sample_var_slopes(
+    sample_obj: Optional[Dict[str, Any]],
+    tenor_exps: Optional[Dict[str, Any]],
+) -> Dict[str, float]:
+    """
+    Return variance-time adjusted equal-delta slopes for one sample.
+    Uses stored `v_*` slopes if present, otherwise computes retroactively from per-tenor
+    raw IVs (`d1_put`, `d9_put`, ...) and `ts`.
+    """
+    if not isinstance(sample_obj, dict) or sample_obj.get("ts") is None:
+        return {}
+    pre: Dict[str, float] = {}
+    all_present = True
+    for k in _SURFACE_METRIC_KEYS:
+        fv = _sf(sample_obj.get(f"v_{k}"))
+        if fv is not None:
+            pre[k] = round(fv, 2)
+        else:
+            all_present = False
+    if all_present:
+        return pre
+
+    vf = _compute_tenor_var_factors(float(sample_obj["ts"]), tenor_exps)
+    var_ivs: Dict[str, Optional[float]] = {}
+    for t_key in ("d1", "d9", "d30", "d90"):
+        fac = vf.get(t_key, 1.0)
+        for leg in ("put", "atm", "call"):
+            raw_v = _sf(sample_obj.get(f"{t_key}_{leg}"))
+            var_ivs[f"{t_key}_{leg}"] = (raw_v * fac) if raw_v is not None else None
+
+    out = dict(pre)
+    pairs = (
+        ("put_1_9", "d1_put", "d9_put"),
+        ("atm_1_9", "d1_atm", "d9_atm"),
+        ("call_1_9", "d1_call", "d9_call"),
+        ("put_9_30", "d9_put", "d30_put"),
+        ("atm_9_30", "d9_atm", "d30_atm"),
+        ("call_9_30", "d9_call", "d30_call"),
+        ("put_30_90", "d30_put", "d90_put"),
+        ("atm_30_90", "d30_atm", "d90_atm"),
+        ("call_30_90", "d30_call", "d90_call"),
+    )
+    for k, fk, bk in pairs:
+        if k not in out:
+            diff_v = _diff_opt(var_ivs.get(fk), var_ivs.get(bk))
+            if diff_v is not None:
+                out[k] = diff_v
+    return out
+
+
+def _max_rolling_2h_abs_shift(pts: List[Tuple[float, float]]) -> Optional[float]:
+    """Two-pointer scan computing maximum |val[j] - val[i]| for 0 < ts[j] - ts[i] <= 7200s."""
+    n = len(pts)
+    if n < 2:
+        return 0.0 if n == 1 else None
+    best = 0.0
+    for i in range(n):
+        ts_i, v_i = pts[i]
+        for j in range(i + 1, n):
+            dt = pts[j][0] - ts_i
+            if dt > 7200.0:
+                break
+            d = abs(pts[j][1] - v_i)
+            if d > best:
+                best = d
+    return round(best, 2)
+
+
+def _summarize_session_samples(
+    samples: List[Dict[str, Any]],
+    tenor_exps: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Compress a session's 1-minute sample ring into per-cell daily dispersion statistics."""
+    if not samples or len(samples) < 5:
+        return None
+    var_rows = [_compute_sample_var_slopes(s, tenor_exps) for s in samples]
+    summary_metrics: Dict[str, Dict[str, float]] = {}
+    for k in _SURFACE_METRIC_KEYS:
+        raw_pts: List[Tuple[float, float]] = []
+        var_pts: List[Tuple[float, float]] = []
+        for idx, s in enumerate(samples):
+            ts_val = _sf(s.get("ts"))
+            if ts_val is None:
+                continue
+            rv = _sf(s.get(k))
+            if rv is not None:
+                raw_pts.append((ts_val, rv))
+            vv = _sf(var_rows[idx].get(k))
+            if vv is not None:
+                var_pts.append((ts_val, vv))
+        if len(raw_pts) < 2 and len(var_pts) < 2:
+            continue
+        cell_sum: Dict[str, float] = {}
+        if raw_pts:
+            r_vals = [p[1] for p in raw_pts]
+            cell_sum["close_raw"] = round(r_vals[-1], 2)
+            cell_sum["session_delta_raw"] = round(r_vals[-1] - r_vals[0], 2)
+            cell_sum["range_raw"] = round(max(r_vals) - min(r_vals), 2)
+            m2_raw = _max_rolling_2h_abs_shift(raw_pts)
+            if m2_raw is not None:
+                cell_sum["max_abs_2h_raw"] = m2_raw
+        if var_pts:
+            v_vals = [p[1] for p in var_pts]
+            cell_sum["close_var"] = round(v_vals[-1], 2)
+            cell_sum["session_delta_var"] = round(v_vals[-1] - v_vals[0], 2)
+            cell_sum["range_var"] = round(max(v_vals) - min(v_vals), 2)
+            m2_var = _max_rolling_2h_abs_shift(var_pts)
+            if m2_var is not None:
+                cell_sum["max_abs_2h_var"] = m2_var
+        if cell_sum:
+            summary_metrics[k] = cell_sum
+    if not summary_metrics:
+        return None
+    return {
+        "sample_count": len(samples),
+        "metrics": summary_metrics,
+    }
+
+
+def _compute_rolling_history_stats(
+    history: Optional[Dict[str, Any]],
+    current_sess_date: str,
+) -> Tuple[int, Dict[str, Dict[str, float]]]:
+    """
+    Compute per-cell rolling RMS dispersion across strictly prior archived sessions (`d < current_sess_date`)
+    so today's move never contaminates its own Z-score denominator.
+    """
+    if not isinstance(history, dict) or not history:
+        return 0, {}
+    cur = str(current_sess_date or "")[:10]
+    prior_dates = sorted(
+        d for d in history.keys()
+        if isinstance(d, str) and len(d) == 10 and (not cur or d < cur) and isinstance(history.get(d), dict)
+    )
+    if not prior_dates:
+        return 0, {}
+
+    stats: Dict[str, Dict[str, float]] = {}
+    for k in _SURFACE_METRIC_KEYS:
+        sess_deltas: List[float] = []
+        d2h_abs: List[float] = []
+        ranges: List[float] = []
+        for d in prior_dates:
+            m = (history[d].get("metrics") or {}).get(k)
+            if not isinstance(m, dict):
+                continue
+            sd = _sf(m.get("session_delta_var"))
+            if sd is None:
+                sd = _sf(m.get("session_delta_raw"))
+            if sd is not None:
+                sess_deltas.append(sd)
+            d2 = _sf(m.get("max_abs_2h_var"))
+            if d2 is None:
+                d2 = _sf(m.get("max_abs_2h_raw"))
+            if d2 is not None:
+                d2h_abs.append(abs(d2))
+            rg = _sf(m.get("range_var"))
+            if rg is None:
+                rg = _sf(m.get("range_raw"))
+            if rg is not None:
+                ranges.append(rg)
+
+        n_k = max(len(sess_deltas), len(d2h_abs))
+        if n_k == 0:
+            continue
+        sigma_sess = math.sqrt(sum(x * x for x in sess_deltas) / len(sess_deltas)) if sess_deltas else 0.35
+        sigma_2h = math.sqrt(sum(x * x for x in d2h_abs) / len(d2h_abs)) if d2h_abs else sigma_sess
+        mean_rng = (sum(ranges) / len(ranges)) if ranges else 0.5
+        stats[k] = {
+            "n": float(n_k),
+            "sigma_sess_var": max(0.15, round(sigma_sess, 4)),
+            "sigma_2h_var": max(0.15, round(sigma_2h, 4)),
+            "mean_range_var": max(0.15, round(mean_rng, 4)),
+        }
+    return len(prior_dates), stats
+
+
 def update_equal_delta_rotation(
     ring: Optional[Dict[str, Any]],
     session_date: Optional[str],
@@ -159,6 +524,8 @@ def update_equal_delta_rotation(
     rr_30d: Optional[Dict[str, Any]],
     rr_4m: Optional[Dict[str, Any]] = None,
     persist_path: Optional[str] = DEFAULT_EQ_DELTA_RING_PATH,
+    history: Optional[Dict[str, Any]] = None,
+    history_path: Optional[str] = DEFAULT_EQ_DELTA_HISTORY_PATH,
 ) -> Dict[str, Any]:
     """
     Track 1-minute intraday samples of equal-delta 25D term slopes across the
@@ -222,14 +589,80 @@ def update_equal_delta_rotation(
     has_live_vals = any(v is not None for v in curr_vals.values())
     has_any_slope = has_live_vals or has_d1 or has_d9 or has_d30 or has_d90 or has_nf
 
+    d30_dte = 30 if rr30.get("is_constant_maturity") else rr30.get("dte")
+    existing_te = ring.get("tenor_exps") if isinstance(ring.get("tenor_exps"), dict) else {}
+    live_tenor_exps: Dict[str, Any] = dict(existing_te)
+    te_updates = {
+        "d1_exp": d1.get("expiration") or None,
+        "d1_dte": d1.get("dte"),
+        "d9_exp": d9.get("expiration") or None,
+        "d9_dte": d9.get("dte"),
+        "near_exp": near.get("expiration") or None,
+        "near_dte": near.get("dte"),
+        "far_exp": far.get("expiration") or None,
+        "far_dte": far.get("dte"),
+        "d30_exp": rr30.get("expiration") or None,
+        "d30_dte": d30_dte,
+        "d90_exp": d90.get("expiration") or None,
+        "d90_dte": d90.get("dte"),
+    }
+    for tk, tv in te_updates.items():
+        if tv is not None:
+            live_tenor_exps[tk] = tv
+
     mutated = False
     if sess_key and ring.get("session_date") != sess_key:
         if has_live_vals:
+            prev_sess = str(ring.get("session_date") or "")[:10]
+            prev_samples = list(ring.get("samples") or [])
+            if prev_sess and len(prev_samples) >= 10 and isinstance(history, dict):
+                prev_sum = _summarize_session_samples(prev_samples, existing_te)
+                if prev_sum:
+                    history[prev_sess] = prev_sum
+                    if history_path:
+                        try:
+                            save_equal_delta_history(history, history_path)
+                        except Exception as e:
+                            print(f" [Eq-Delta History] Rollover save warning: {e}")
             ring["session_date"] = sess_key
             ring["samples"] = []
+            ring["tenor_exps"] = {k: v for k, v in te_updates.items() if v is not None}
+            live_tenor_exps = dict(ring["tenor_exps"])
+            ring["_last_hist_save_n"] = 0
             mutated = True
         elif not ring.get("session_date"):
             ring["session_date"] = sess_key
+    elif live_tenor_exps != existing_te:
+        ring["tenor_exps"] = live_tenor_exps
+        mutated = True
+
+    active_tenor_exps = ring.get("tenor_exps") if isinstance(ring.get("tenor_exps"), dict) else live_tenor_exps
+    var_factors = _compute_tenor_var_factors(ts_epoch, active_tenor_exps)
+    var_ivs: Dict[str, Optional[float]] = {
+        "d1_put": d1_put * var_factors["d1"] if d1_put is not None else None,
+        "d1_atm": d1_atm * var_factors["d1"] if d1_atm is not None else None,
+        "d1_call": d1_call * var_factors["d1"] if d1_call is not None else None,
+        "d9_put": d9_put * var_factors["d9"] if d9_put is not None else None,
+        "d9_atm": d9_atm * var_factors["d9"] if d9_atm is not None else None,
+        "d9_call": d9_call * var_factors["d9"] if d9_call is not None else None,
+        "d30_put": d30_put * var_factors["d30"] if d30_put is not None else None,
+        "d30_atm": d30_atm * var_factors["d30"] if d30_atm is not None else None,
+        "d30_call": d30_call * var_factors["d30"] if d30_call is not None else None,
+        "d90_put": d90_put * var_factors["d90"] if d90_put is not None else None,
+        "d90_atm": d90_atm * var_factors["d90"] if d90_atm is not None else None,
+        "d90_call": d90_call * var_factors["d90"] if d90_call is not None else None,
+    }
+    curr_var_vals: Dict[str, Optional[float]] = {
+        "put_1_9": _diff_opt(var_ivs["d1_put"], var_ivs["d9_put"]),
+        "atm_1_9": _diff_opt(var_ivs["d1_atm"], var_ivs["d9_atm"]),
+        "call_1_9": _diff_opt(var_ivs["d1_call"], var_ivs["d9_call"]),
+        "put_9_30": _diff_opt(var_ivs["d9_put"], var_ivs["d30_put"]),
+        "atm_9_30": _diff_opt(var_ivs["d9_atm"], var_ivs["d30_atm"]),
+        "call_9_30": _diff_opt(var_ivs["d9_call"], var_ivs["d30_call"]),
+        "put_30_90": _diff_opt(var_ivs["d30_put"], var_ivs["d90_put"]),
+        "atm_30_90": _diff_opt(var_ivs["d30_atm"], var_ivs["d90_atm"]),
+        "call_30_90": _diff_opt(var_ivs["d30_call"], var_ivs["d90_call"]),
+    }
 
     samples: List[Dict[str, Any]] = ring["samples"]
     if has_live_vals:
@@ -239,6 +672,9 @@ def update_equal_delta_rotation(
             for rk, rv in raw_ivs.items():
                 if rv is not None:
                     sample_row[rk] = round(rv, 3)
+            for vk, vv in curr_var_vals.items():
+                if vv is not None:
+                    sample_row[f"v_{vk}"] = vv
             samples.append(sample_row)
             if len(samples) > 480:
                 del samples[:-480]
@@ -249,6 +685,19 @@ def update_equal_delta_rotation(
             save_equal_delta_ring(ring, persist_path)
         except Exception as e:
             print(f" [Eq-Delta Ring] Save warning: {e}")
+
+    if isinstance(history, dict) and sess_key and len(samples) >= 5:
+        last_saved_n = int(ring.get("_last_hist_save_n") or 0)
+        if sess_key not in history or (len(samples) - last_saved_n) >= 5:
+            today_sum = _summarize_session_samples(samples, active_tenor_exps)
+            if today_sum:
+                history[sess_key] = today_sum
+                ring["_last_hist_save_n"] = len(samples)
+                if history_path:
+                    try:
+                        save_equal_delta_history(history, history_path)
+                    except Exception as e:
+                        print(f" [Eq-Delta History] Save warning: {e}")
 
     metric_labels = {
         "put_1_9": "25D Put (1D-9D)",
@@ -274,8 +723,26 @@ def update_equal_delta_rotation(
     metrics: Dict[str, Dict[str, Any]] = {}
     max_abs_delta = 0.0
     max_range = 0.0
+    max_scaled_delta = 0.0
+    max_scaled_range = 0.0
+    max_z_score = 0.0
+    any_z_active = False
     dominant_metric: Optional[str] = None
-    best_move_score = -1.0
+    dominant_metric_raw: Optional[str] = None
+    best_move_score_raw = -1.0
+    best_norm_score = -1.0
+
+    sample_var_rows = [_compute_sample_var_slopes(s, active_tenor_exps) for s in samples]
+    hist_days, hist_stats = _compute_rolling_history_stats(history, sess_key)
+
+    d1_dte_w = max(1.0, min(4.0, float(_sf(d1.get("dte")) or _sf(active_tenor_exps.get("d1_dte")) or 1.0)))
+    d9_dte_w = max(5.0, min(15.0, float(_sf(d9.get("dte")) or _sf(active_tenor_exps.get("d9_dte")) or 9.0)))
+    d30_dte_w = max(21.0, min(45.0, float(_sf(d30_dte) or 30.0)))
+    seg_weights = {
+        "1_9": (d1_dte_w / 30.0) ** TENOR_SCALING_ALPHA,
+        "9_30": (d9_dte_w / 30.0) ** TENOR_SCALING_ALPHA,
+        "30_90": (d30_dte_w / 30.0) ** TENOR_SCALING_ALPHA,
+    }
 
     anchor_ts = float(ts_epoch) if (has_live_vals or not samples) else float(samples[-1]["ts"])
     cutoff_2h = anchor_ts - 7200.0
@@ -289,15 +756,84 @@ def update_equal_delta_rotation(
         delta_2h = round(cur - ref_2h, 2) if (cur is not None and ref_2h is not None) else None
         rng = round(max(series) - min(series), 2) if len(series) >= 2 else (0.0 if cur is not None else None)
 
+        # Variance-weighted trading-day IV series for this slope cell
+        cur_var = curr_var_vals.get(k)
+        var_series: List[float] = []
+        var_win_2h: List[float] = []
+        for idx_s, s in enumerate(samples):
+            vv = sample_var_rows[idx_s].get(k)
+            if vv is not None:
+                var_series.append(vv)
+                if float(s["ts"]) >= cutoff_2h:
+                    var_win_2h.append(vv)
+        if cur_var is None and var_series:
+            cur_var = var_series[-1]
+        open_var = var_series[0] if var_series else cur_var
+        ref_2h_var = var_win_2h[0] if var_win_2h else open_var
+        sess_delta_var = round(cur_var - open_var, 2) if (cur_var is not None and open_var is not None) else sess_delta
+        delta_2h_var = round(cur_var - ref_2h_var, 2) if (cur_var is not None and ref_2h_var is not None) else delta_2h
+        rng_var = (
+            round(max(var_series) - min(var_series), 2)
+            if len(var_series) >= 2
+            else (0.0 if cur_var is not None else rng)
+        )
+
+        # Zero-history tenor vol-of-vol scaling: (T_short / 30)^0.45
+        if k.endswith("_1_9"):
+            w_t = seg_weights["1_9"]
+        elif k.endswith("_9_30"):
+            w_t = seg_weights["9_30"]
+        elif k.endswith("_30_90"):
+            w_t = seg_weights["30_90"]
+        else:
+            w_t = 1.0
+
+        scaled_sess_var = round(sess_delta_var * w_t, 2) if sess_delta_var is not None else None
+        scaled_2h_var = round(delta_2h_var * w_t, 2) if delta_2h_var is not None else None
+        scaled_rng_var = round(rng_var * w_t, 2) if rng_var is not None else None
+        scaled_sess_raw = round(sess_delta * w_t, 2) if sess_delta is not None else None
+        scaled_2h_raw = round(delta_2h * w_t, 2) if delta_2h is not None else None
+
+        # Multi-day rolling Z-score when >= MIN_ZSCORE_HISTORY_DAYS prior sessions exist for this cell
+        z_sess: Optional[float] = None
+        z_2h: Optional[float] = None
+        z_signed: Optional[float] = None
+        z_abs: Optional[float] = None
+        cell_hist = hist_stats.get(k)
+        if cell_hist and cell_hist.get("n", 0.0) >= float(MIN_ZSCORE_HISTORY_DAYS):
+            any_z_active = True
+            if sess_delta_var is not None:
+                z_sess = round(sess_delta_var / cell_hist["sigma_sess_var"], 2)
+            if delta_2h_var is not None:
+                z_2h = round(delta_2h_var / cell_hist["sigma_2h_var"], 2)
+            z_abs = max(abs(z_sess or 0.0), abs(z_2h or 0.0))
+            if z_2h is not None and (z_sess is None or abs(z_2h) >= abs(z_sess)):
+                z_signed = z_2h
+            else:
+                z_signed = z_sess
+
         eff_delta = max(abs(sess_delta or 0.0), abs(delta_2h or 0.0))
+        scaled_eff = max(abs(scaled_sess_var or 0.0), abs(scaled_2h_var or 0.0))
+        norm_rank = z_abs if z_abs is not None else (scaled_eff + (scaled_rng_var or 0.0) * 0.01)
+
         if cur is not None and k in active_keys:
             if eff_delta > max_abs_delta:
                 max_abs_delta = round(eff_delta, 2)
             if rng is not None and rng > max_range:
                 max_range = round(rng, 2)
-            move_rank = max(eff_delta, (rng or 0.0) * 0.75)
-            if move_rank > best_move_score:
-                best_move_score = move_rank
+            if scaled_eff > max_scaled_delta:
+                max_scaled_delta = round(scaled_eff, 2)
+            if scaled_rng_var is not None and scaled_rng_var > max_scaled_range:
+                max_scaled_range = round(scaled_rng_var, 2)
+            if z_abs is not None and z_abs > max_z_score:
+                max_z_score = round(z_abs, 2)
+
+            move_rank_raw = max(eff_delta, (rng or 0.0) * 0.75)
+            if move_rank_raw > best_move_score_raw:
+                best_move_score_raw = move_rank_raw
+                dominant_metric_raw = k
+            if norm_rank > best_norm_score:
+                best_norm_score = norm_rank
                 dominant_metric = k
 
         metrics[k] = {
@@ -307,6 +843,21 @@ def update_equal_delta_rotation(
             "session_delta": sess_delta,
             "delta_2h": delta_2h,
             "intraday_range": rng,
+            "current_var": cur_var,
+            "open_var": open_var,
+            "session_delta_var": sess_delta_var,
+            "delta_2h_var": delta_2h_var,
+            "intraday_range_var": rng_var,
+            "tenor_weight": round(w_t, 4),
+            "scaled_session_delta": scaled_sess_var,
+            "scaled_delta_2h": scaled_2h_var,
+            "scaled_range": scaled_rng_var,
+            "scaled_session_delta_raw": scaled_sess_raw,
+            "scaled_delta_2h_raw": scaled_2h_raw,
+            "z_session": z_sess,
+            "z_2h": z_2h,
+            "z_score": z_signed,
+            "norm_score": round(norm_rank, 3),
         }
 
     def _build_leg(d1_v, d9_v, d30_v, d90_v, near_v, far_v, k19, k930, k3090, knf):
@@ -341,7 +892,6 @@ def update_equal_delta_rotation(
         "call": _build_leg(d1_call, d9_call, d30_call, d90_call, near_call, far_call, "call_1_9", "call_9_30", "call_30_90", "call_nf"),
     }
 
-    d30_dte = 30 if rr30.get("is_constant_maturity") else rr30.get("dte")
     d1_rr = _sf(d1.get("raw_rr"))
     d9_rr = _sf(d9.get("raw_rr"))
     d30_rr = _sf(rr30.get("raw_rr"))
@@ -352,6 +902,8 @@ def update_equal_delta_rotation(
             return None
         s_ts = float(sample_obj["ts"])
         tenors_out: Dict[str, Dict[str, float]] = {}
+        tenors_var_out: Dict[str, Dict[str, float]] = {}
+        snap_vf = _compute_tenor_var_factors(s_ts, active_tenor_exps)
         for t_key in ("d1", "d9", "d30", "d90"):
             p_v = _sf(sample_obj.get(f"{t_key}_put"))
             a_v = _sf(sample_obj.get(f"{t_key}_atm"))
@@ -364,6 +916,17 @@ def update_equal_delta_rotation(
                     "raw_rr": round(p_v - c_v, 2),
                     "butterfly": round(0.5 * (p_v + c_v) - a_v, 2),
                 }
+                fac_t = snap_vf.get(t_key, 1.0)
+                pv = p_v * fac_t
+                av = a_v * fac_t
+                cv = c_v * fac_t
+                tenors_var_out[t_key] = {
+                    "put_iv": round(pv, 3),
+                    "atm_iv": round(av, 3),
+                    "call_iv": round(cv, 3),
+                    "raw_rr": round(pv - cv, 2),
+                    "butterfly": round(0.5 * (pv + cv) - av, 2),
+                }
         slopes_out: Dict[str, float] = {}
         for sk in (
             "put_1_9", "atm_1_9", "call_1_9",
@@ -373,12 +936,15 @@ def update_equal_delta_rotation(
             sv = _sf(sample_obj.get(sk))
             if sv is not None:
                 slopes_out[sk] = round(sv, 2)
+        slopes_var_out = _compute_sample_var_slopes(sample_obj, active_tenor_exps)
         return {
             "ts": round(s_ts, 2),
             "age_min": round(max(0.0, (anchor_ts - s_ts) / 60.0), 1),
             "exact_iv": len(tenors_out) >= 2,
             "tenors": tenors_out,
+            "tenors_var": tenors_var_out,
             "slopes": slopes_out,
+            "slopes_var": slopes_var_out,
         }
 
     def _pick_lookback_sample(lookback_sec: float) -> Optional[Dict[str, Any]]:
@@ -429,7 +995,16 @@ def update_equal_delta_rotation(
         "snapshots": snapshots,
         "max_abs_delta": round(max_abs_delta, 2),
         "max_range": round(max_range, 2),
+        "max_scaled_delta": round(max_scaled_delta, 2),
+        "max_scaled_range": round(max_scaled_range, 2),
+        "max_z_score": round(max_z_score, 2) if any_z_active else None,
+        "norm_method": "zscore" if any_z_active else "tenor_scale",
+        "history_days": hist_days,
+        "min_zscore_days": MIN_ZSCORE_HISTORY_DAYS,
+        "var_factors": {k: round(v, 4) for k, v in var_factors.items()},
+        "var_days": _compute_tenor_var_days(ts_epoch, active_tenor_exps),
         "dominant_metric": dominant_metric,
+        "dominant_metric_raw": dominant_metric_raw,
     }
 
 
@@ -442,8 +1017,23 @@ def get_equal_delta_rotation_history(
         src = ring if isinstance(ring, dict) else {}
         sess_date = str(src.get("session_date") or "")[:10]
         raw_samples = list(src.get("samples") or [])
+        tenor_exps = dict(src.get("tenor_exps") or {})
     limit = max(1, min(480, int(max_points or 480)))
-    slice_samples = [dict(item) for item in raw_samples[-limit:] if isinstance(item, dict)]
+    slice_samples: List[Dict[str, Any]] = []
+    for item in raw_samples[-limit:]:
+        if not isinstance(item, dict):
+            continue
+        row_copy = dict(item)
+        if any(f"v_{k}" not in row_copy for k in _SURFACE_METRIC_KEYS):
+            var_map = _compute_sample_var_slopes(row_copy, tenor_exps)
+            for k, v in var_map.items():
+                if f"v_{k}" not in row_copy:
+                    row_copy[f"v_{k}"] = v
+        if row_copy.get("ts") is not None:
+            vf_row = _compute_tenor_var_factors(float(row_copy["ts"]), tenor_exps)
+            for tk, fv in vf_row.items():
+                row_copy[f"vf_{tk}"] = round(fv, 4)
+        slice_samples.append(row_copy)
     return {
         "status": "ok",
         "session_date": sess_date,
@@ -959,15 +1549,25 @@ def evaluate_vol_playbook(
     rot_live_ready = (not is_historical) and rot_avail and rot_samples >= 2
     max_d = _sf(rot.get("max_abs_delta")) or 0.0
     max_r = _sf(rot.get("max_range")) or 0.0
+    max_scaled_d = _sf(rot.get("max_scaled_delta"))
+    max_scaled_r = _sf(rot.get("max_scaled_range"))
+    max_z = _sf(rot.get("max_z_score"))
+    norm_method = str(rot.get("norm_method") or "tenor_scale")
+    hist_days = int(rot.get("history_days") or 0)
     rot_m = rot.get("metrics") or {}
     surface_mode = str(rot.get("surface_mode") or "NEAR_FAR")
 
-    put_9_30_cur = _sf((rot_m.get("put_9_30") or {}).get("current"))
-    atm_9_30_cur = _sf((rot_m.get("atm_9_30") or {}).get("current"))
-    call_9_30_cur = _sf((rot_m.get("call_9_30") or {}).get("current"))
-    put_30_90_cur = _sf((rot_m.get("put_30_90") or {}).get("current"))
-    atm_30_90_cur = _sf((rot_m.get("atm_30_90") or {}).get("current"))
-    call_30_90_cur = _sf((rot_m.get("call_30_90") or {}).get("current"))
+    def _m_level(cell_key: str) -> Optional[float]:
+        cell = rot_m.get(cell_key) or {}
+        v = _sf(cell.get("current_var"))
+        return v if v is not None else _sf(cell.get("current"))
+
+    put_9_30_cur = _m_level("put_9_30")
+    atm_9_30_cur = _m_level("atm_9_30")
+    call_9_30_cur = _m_level("call_9_30")
+    put_30_90_cur = _m_level("put_30_90")
+    atm_30_90_cur = _m_level("atm_30_90")
+    call_30_90_cur = _m_level("call_30_90")
 
     put_nf_cur = _sf((rot_m.get("put_nf") or {}).get("current"))
     put_nf_del = _sf((rot_m.get("put_nf") or {}).get("session_delta"))
@@ -980,9 +1580,17 @@ def evaluate_vol_playbook(
             surface_vals = (put_9_30_cur, atm_9_30_cur, call_9_30_cur, put_30_90_cur, atm_30_90_cur, call_30_90_cur)
             disloc_met = any(v is not None and abs(v) >= 1.5 for v in surface_vals)
             disloc_val = f"9-30 P:{_fmt(put_9_30_cur, signed=True)}/C:{_fmt(call_9_30_cur, signed=True)} | 30-90 P:{_fmt(put_30_90_cur, signed=True)}/C:{_fmt(call_30_90_cur, signed=True)}"
+            if norm_method == "zscore" and max_z is not None:
+                c1_crit = ("Tenor-Normalized Slope Z-Score >= 1.5σ", 45.0, max_z >= 1.5, f"{max_z:.2f}σ ({hist_days}d)", True)
+                eff_sd_txt = f"max Z {max_z:.2f}σ"
+            else:
+                eff_sd = max_scaled_d if max_scaled_d is not None else max_d
+                c1_crit = ("Tenor-Scaled Slope Shift >= 0.50 eq-pts", 45.0, eff_sd >= 0.50, f"{eff_sd:.2f} eq-pts (raw {max_d:.2f})", True)
+                eff_sd_txt = f"eq-shift {eff_sd:.2f} pts"
+            eff_sr = max_scaled_r if max_scaled_r is not None else max_r
             crit6 = [
-                ("Session / 2h Slope Shift >= 1.5 vol pts", 45.0, max_d >= 1.5, f"{max_d:.2f} pts", True),
-                ("Intraday Equal-Delta Range >= 2.0 pts", 35.0, max_r >= 2.0, f"{max_r:.2f} pts", True),
+                c1_crit,
+                ("Tenor-Scaled Intraday Range >= 0.80 eq-pts", 35.0, eff_sr >= 0.80, f"{eff_sr:.2f} eq-pts (raw {max_r:.2f})", True),
                 ("Cross-Tenor 25D Wing / ATM Dislocation", 20.0, disloc_met, disloc_val, True),
             ]
             s6_score, s6_conf, s6_conds = _score_weighted(crit6)
@@ -1002,7 +1610,7 @@ def evaluate_vol_playbook(
                 s6_structs.append("30D 25D Call rich vs 90D: Sell 30D 25D call vs 90D 25D call (30D/90D Call Calendar)")
             if not s6_structs:
                 s6_structs = ["Dynamic 9D/30D/90D Equal-Delta Calendar / Diagonal Adjustment"]
-            s6_summary = f"9D/30D/90D rotation led by {dom_lbl}: max shift {max_d:.2f} pts, range {max_r:.2f} pts ({rot_samples}m sampled)."
+            s6_summary = f"9D/30D/90D rotation led by {dom_lbl}: {eff_sd_txt}, eq-range {eff_sr:.2f} pts ({rot_samples}m sampled)."
         else:
             crit6 = [
                 ("Session / 2h Slope Shift >= 1.5 vol pts", 45.0, max_d >= 1.5, f"{max_d:.2f} pts", True),
