@@ -37,6 +37,7 @@ let optTsShowCallouts = true;
 let optTsShowEventLabels = true;
 let optTsPollTimer = null;
 let cachedOptTsVersion = null;
+let cachedTradesVersion = null;
 let optTsSelectedSlots = []; // Up to 2 clicked expiries compared side-by-side
 let optTsSkewSeqCounter = 0;
 
@@ -8348,7 +8349,7 @@ function updateVixFuturesUI(vf, spotVix) {
     popSpotBasis.textContent = bStr;
   }
   if (popInvPairs) {
-    popInvPairs.textContent = `${vf.inv_count || 0} / ${vf.total_pairs || 0} Inverted`;
+    popInvPairs.textContent = `${vf.inv_count || 0} / ${vf.total_pairs || 0} Inverted${vf.is_m1_roll_pinned ? ' · M1 pinned' : ''}`;
     popInvPairs.className = `text-[9px] font-mono ${vf.inv_count >= 3 ? 'text-red-400 font-bold' : 'text-slate-400'}`;
   }
   if (popDesc) {
@@ -8359,8 +8360,12 @@ function updateVixFuturesUI(vf, spotVix) {
   if (popTableBody && Array.isArray(vf.contracts)) {
     popTableBody.innerHTML = vf.contracts.map((c, i) => {
       const diffVal = (typeof c.diff === 'number') ? c.diff : (typeof c.spread === 'number' ? c.spread : null);
-      const isInv = Boolean(c.is_inverted) || (diffVal !== null && diffVal < -0.01);
-      const isFlat = Boolean(c.is_flat) || (diffVal !== null && Math.abs(diffVal) <= 0.01);
+      const isInv = (typeof c.is_inverted === 'boolean')
+        ? c.is_inverted
+        : (diffVal !== null && diffVal <= -0.15);
+      const isFlat = (typeof c.is_flat === 'boolean')
+        ? c.is_flat
+        : (!isInv && diffVal !== null && Math.abs(diffVal) < 0.15);
       const isLast = (i === vf.contracts.length - 1);
       const spreadStr = (diffVal !== null) ? `${diffVal >= 0 ? '+' : ''}${diffVal.toFixed(2)}` : (isLast ? '—' : '-');
       const pctStr = (typeof c.contango_pct === 'number') ? `${c.contango_pct >= 0 ? '+' : ''}${c.contango_pct.toFixed(2)}%` : (isLast ? '—' : '-');
@@ -9260,6 +9265,18 @@ function updateUI(data) {
           loadOptTermStructure(false);
         } else if (cachedOptTsVersion === null) {
           cachedOptTsVersion = incomingOptTsVer;
+        }
+      }
+
+      const incomingTradesVer = data.trades_version;
+      if (typeof incomingTradesVer === 'number') {
+        if (cachedTradesVersion !== null && incomingTradesVer > cachedTradesVersion) {
+          cachedTradesVersion = incomingTradesVer;
+          if (window.OvervixTradeBook && typeof window.OvervixTradeBook.fetchTrades === 'function') {
+            window.OvervixTradeBook.fetchTrades();
+          }
+        } else if (cachedTradesVersion === null) {
+          cachedTradesVersion = incomingTradesVer;
         }
       }
 

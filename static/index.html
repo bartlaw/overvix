@@ -2288,7 +2288,15 @@
         <!-- P&L Timeline Sparkline & Check-in History -->
         <div id="sc-trk-history-box" class="hidden bg-[#0b0f19] border border-slate-800 rounded-lg p-2.5 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">P&amp;L Timeline &amp; Recorded Check-Ins</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">P&amp;L Timeline &amp; Recorded Check-Ins</span>
+              <span id="sc-trk-replay-badge" class="text-[10px] sc-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/70">Click row to inspect evolution</span>
+              <div class="inline-flex items-center gap-1">
+                <button id="sc-btn-trk-hist-prev" type="button" class="px-1.5 py-0.5 rounded text-[10px] sc-mono-num bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed" title="Step to older check-in (Down arrow)">&larr; Older</button>
+                <button id="sc-btn-trk-hist-next" type="button" class="px-1.5 py-0.5 rounded text-[10px] sc-mono-num bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed" title="Step to newer check-in (Up arrow)">Newer &rarr;</button>
+                <button id="sc-btn-trk-hist-live" type="button" class="hidden px-2 py-0.5 rounded text-[10px] sc-mono-num font-semibold bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-600/70 cursor-pointer" title="Return calculator to live trade state">Live</button>
+              </div>
+            </div>
             <div id="sc-trk-sparkline" class="flex items-center"></div>
           </div>
           <div class="overflow-x-auto max-h-44 overflow-y-auto">

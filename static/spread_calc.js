@@ -76,6 +76,8 @@
     activeTrade: null,
     lockedEntryDebitPts: null,
     liveMarkState: null,
+    activeHistorySnapIdx: null,
+    liveSpotBeforeReplay: null,
     savedExpByKey: {},
   };
 
@@ -1423,6 +1425,14 @@
     });
 
     const liveNowRes = evaluateSpreadPnL(sc.spot, 0, 0, 0, false, entryBaselinePts);
+    let replayLabel = '';
+    if (isTracking && sc.activeHistorySnapIdx !== null && Array.isArray(sc.activeTrade.snapshots)) {
+      const rSnap = sc.activeTrade.snapshots[sc.activeHistorySnapIdx];
+      if (rSnap) {
+        const shortTime = String(rSnap.as_of_et || '').slice(5, 16).trim();
+        replayLabel = shortTime ? `Replay ${shortTime}` : 'Replay';
+      }
+    }
     chartData = {
       spots,
       pcts,
@@ -1436,6 +1446,7 @@
       scenarioPnL: scenRes.pnlDollar,
       entrySpotPin: isTracking ? Number(sc.activeTrade.entry_spot) : null,
       liveNowPnL: isTracking ? (netDebitDollar - entryBaselineDollar) : liveNowRes.pnlDollar,
+      replayLabel,
       isTracking,
       rangePct,
       kpiCrossings: crossings,
@@ -1671,11 +1682,11 @@
         ctx.lineWidth = 1.8;
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = '#e2e8f0';
+        ctx.fillStyle = chartData.replayLabel ? '#fcd34d' : '#e2e8f0';
         ctx.font = '9px monospace';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(`Now ${fmtDollar(chartData.liveNowPnL)}`, nx + 8, ny);
+        ctx.fillText(`${chartData.replayLabel || 'Now'} ${fmtDollar(chartData.liveNowPnL)}`, nx + 8, ny);
         ctx.restore();
       }
     }
@@ -1913,13 +1924,26 @@
     }
     banner.classList.remove('hidden');
 
-    const est = _estimateTradeLiveState(trade);
+    const snapsChron = Array.isArray(trade.snapshots) ? trade.snapshots : [];
+    const isReplay = (
+      sc.activeHistorySnapIdx !== null
+      && sc.activeHistorySnapIdx >= 0
+      && sc.activeHistorySnapIdx < snapsChron.length
+    );
+    const replaySnap = isReplay ? snapsChron[sc.activeHistorySnapIdx] : null;
+    const estTrade = isReplay
+      ? { ...trade, status: (replaySnap.source === 'close' ? 'closed' : 'open'), snapshots: snapsChron.slice(0, sc.activeHistorySnapIdx + 1) }
+      : trade;
+    const est = _estimateTradeLiveState(estTrade);
     if (!est) return;
     sc.liveMarkState = est;
 
     const stBadge = document.getElementById('sc-trk-status-badge');
     if (stBadge) {
-      if (est.isClosed) {
+      if (isReplay) {
+        stBadge.textContent = 'REPLAY';
+        stBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/40';
+      } else if (est.isClosed) {
         stBadge.textContent = 'CLOSED';
         stBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-slate-700 text-slate-300 border border-slate-600';
       } else if (est.frontRem <= 0) {
@@ -1932,22 +1956,37 @@
     }
 
     _setText('sc-trk-name', trade.name || 'Saved Spread');
-    const spotDiffPct = est.spotMovePct;
-    _setText('sc-trk-meta', `Entered ${trade.created_at_et || '--'} @ SPX ${Number(trade.entry_spot || 0).toFixed(2)} (Spot ${spotDiffPct >= 0 ? '+' : ''}${spotDiffPct.toFixed(2)}%)${trade.notes ? ' · ' + trade.notes : ''}`);
+    const dispSpot = (isReplay && typeof replaySnap.spot === 'number' && replaySnap.spot > 0) ? Number(replaySnap.spot) : Number(sc.spot || 0);
+    const entrySpotNum = Number(trade.entry_spot || 0);
+    const spotDiffPct = entrySpotNum > 0 ? ((dispSpot - entrySpotNum) / entrySpotNum) * 100 : est.spotMovePct;
+    const replaySuffix = isReplay ? ` · Viewing check-in ${replaySnap.as_of_et || '--'} @ SPX ${dispSpot.toFixed(2)}` : '';
+    _setText('sc-trk-meta', `Entered ${trade.created_at_et || '--'} @ SPX ${entrySpotNum.toFixed(2)} (Spot ${spotDiffPct >= 0 ? '+' : ''}${spotDiffPct.toFixed(2)}%)${replaySuffix}${trade.notes ? ' · ' + trade.notes : ''}`);
+
+    const qtyNum = Math.max(1, Number(trade.qty || 1));
+    const valPts = (isReplay && typeof replaySnap.spread_val_pts === 'number') ? Number(replaySnap.spread_val_pts) : est.liveSpreadValPts;
+    const valUsd = valPts * MULTIPLIER * qtyNum;
+    const pnlUsd = (isReplay && typeof replaySnap.pnl_usd === 'number') ? Number(replaySnap.pnl_usd) : est.pnlUsd;
+    const pnlPts = (isReplay && typeof replaySnap.pnl_pts === 'number') ? Number(replaySnap.pnl_pts) : est.pnlPts;
+    const roiPct = (isReplay && typeof replaySnap.roi_pct === 'number') ? Number(replaySnap.roi_pct) : est.roiPct;
+    const fRem = (isReplay && typeof replaySnap.front_dte_rem === 'number') ? Number(replaySnap.front_dte_rem) : est.frontRem;
+    const bRem = (isReplay && typeof replaySnap.back_dte_rem === 'number') ? Number(replaySnap.back_dte_rem) : est.backRem;
+    const srcText = isReplay
+      ? `REPLAY · ${String(replaySnap.source || 'MARK').toUpperCase()} @ ${replaySnap.as_of_et || '--'}`
+      : est.srcLabel;
 
     _setText('sc-trk-entry-debit', fmtCostDollar(est.entryDebitUsd));
-    _setText('sc-trk-entry-sub', `${est.entryDebitPts.toFixed(2)} pts × ${trade.qty || 1}`);
-    _setText('sc-trk-live-val', fmtCostDollar(est.liveSpreadValUsd));
-    _setText('sc-trk-live-src', `${est.liveSpreadValPts.toFixed(2)} pts · ${est.srcLabel}`);
+    _setText('sc-trk-entry-sub', `${est.entryDebitPts.toFixed(2)} pts × ${qtyNum}`);
+    _setText('sc-trk-live-val', fmtCostDollar(valUsd));
+    _setText('sc-trk-live-src', `${valPts.toFixed(2)} pts · ${srcText}`);
 
-    _setText('sc-trk-pnl-lbl', est.isClosed ? 'Realized P&L' : 'Unrealized P&L');
+    _setText('sc-trk-pnl-lbl', isReplay ? 'Replay Check-In P&L' : (est.isClosed ? 'Realized P&L' : 'Unrealized P&L'));
     const pnlEl = document.getElementById('sc-trk-pnl');
     if (pnlEl) {
-      pnlEl.textContent = fmtDollar(est.pnlUsd);
-      pnlEl.className = `text-sm font-bold sc-mono-num mt-0.5 ${est.pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
+      pnlEl.textContent = fmtDollar(pnlUsd);
+      pnlEl.className = `text-sm font-bold sc-mono-num mt-0.5 ${pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
     }
-    _setText('sc-trk-roi', `${est.pnlPts >= 0 ? '+' : ''}${est.pnlPts.toFixed(2)} pts · ${est.roiPct >= 0 ? '+' : ''}${est.roiPct.toFixed(1)}% ROI`);
-    _setText('sc-trk-dte', `${est.frontRem <= 0 ? '0D (Exp)' : est.frontRem.toFixed(2) + 'D'} / ${est.backRem.toFixed(2)}D`);
+    _setText('sc-trk-roi', `${pnlPts >= 0 ? '+' : ''}${pnlPts.toFixed(2)} pts · ${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(1)}% ROI`);
+    _setText('sc-trk-dte', `${fRem <= 0 ? '0D (Exp)' : fRem.toFixed(2) + 'D'} / ${bRem.toFixed(2)}D`);
     _setText('sc-trk-elapsed', est.elapsedLabel);
 
     const setAttr = (id, v) => {
@@ -1962,26 +2001,49 @@
     setAttr('sc-trk-attr-basis', est.attributionUsd.basis);
 
     const btnClose = document.getElementById('sc-btn-trk-close');
-    if (btnClose) btnClose.textContent = est.isClosed ? 'Reopen Trade' : 'Close Trade';
+    if (btnClose) btnClose.textContent = (trade.status === 'closed') ? 'Reopen Trade' : 'Close Trade';
     const btnMark = document.getElementById('sc-btn-trk-mark');
-    if (btnMark) btnMark.classList.toggle('hidden', est.isClosed);
+    if (btnMark) btnMark.classList.toggle('hidden', trade.status === 'closed');
+
+    const replayBadge = document.getElementById('sc-trk-replay-badge');
+    if (replayBadge) {
+      if (isReplay) {
+        replayBadge.textContent = `REPLAY ${sc.activeHistorySnapIdx + 1}/${snapsChron.length} · ${replaySnap.as_of_et || '--'}`;
+        replayBadge.className = 'text-[10px] sc-mono-num px-1.5 py-0.5 rounded bg-amber-950/90 text-amber-300 border border-amber-500/60 font-semibold';
+      } else {
+        replayBadge.textContent = snapsChron.length ? `Live (${snapsChron.length} check-ins · click row to replay)` : 'No check-ins yet';
+        replayBadge.className = 'text-[10px] sc-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/70';
+      }
+    }
+    const btnHistLive = document.getElementById('sc-btn-trk-hist-live');
+    if (btnHistLive) btnHistLive.classList.toggle('hidden', !isReplay);
+    const btnHistPrev = document.getElementById('sc-btn-trk-hist-prev');
+    if (btnHistPrev) btnHistPrev.disabled = snapsChron.length === 0 || (isReplay && sc.activeHistorySnapIdx <= 0);
+    const btnHistNext = document.getElementById('sc-btn-trk-hist-next');
+    if (btnHistNext) btnHistNext.disabled = snapsChron.length === 0 || (isReplay && sc.activeHistorySnapIdx >= snapsChron.length - 1);
 
     const sparkEl = document.getElementById('sc-trk-sparkline');
     if (sparkEl) sparkEl.innerHTML = _buildSparklineSvg(trade.snapshots);
 
     const tbody = document.getElementById('sc-trk-history-tbody');
     if (tbody) {
-      const snaps = [...(trade.snapshots || [])].reverse();
-      tbody.innerHTML = snaps.map((s) => {
+      const snaps = [...snapsChron].reverse();
+      tbody.innerHTML = snaps.map((s, revIdx) => {
+        const origIdx = snapsChron.length - 1 - revIdx;
+        const isSelRow = isReplay && origIdx === sc.activeHistorySnapIdx;
         const legsArr = Array.isArray(s.legs) ? s.legs : [];
-        const fIv = legsArr.find((l) => l.id === 'shortA' || l.id === 'callShort')?.iv;
-        const bIv = legsArr.find((l) => l.id === 'longB' || l.id === 'callLong')?.iv;
+        const fIv = (legsArr.find((l) => l.id === 'shortA' || l.id === 'callShort') || legsArr[0])?.iv;
+        const bIv = (legsArr.find((l) => l.id === 'longB' || l.id === 'callLong') || legsArr[legsArr.length - 1])?.iv;
         const ivStr = (fIv != null && bIv != null) ? `${Number(fIv).toFixed(1)}% / ${Number(bIv).toFixed(1)}%` : '--';
         const pVal = Number(s.pnl_usd || 0);
         const pCol = pVal >= 0 ? 'text-emerald-300' : 'text-rose-300';
-        const srcTag = s.source === 'entry' ? 'ENTRY' : String(s.source || 'MARK').toUpperCase();
-        return `<tr>
-          <td class="py-1 px-2 text-slate-300">${_escHtml(s.as_of_et || '--')}</td>
+        const baseSrc = s.source === 'entry' ? 'ENTRY' : String(s.source || 'MARK').toUpperCase();
+        const srcTag = s.auto ? `${baseSrc} · AUTO` : baseSrc;
+        const rowCls = isSelRow
+          ? 'bg-amber-500/15 ring-1 ring-inset ring-amber-400/60 cursor-pointer hover:bg-amber-500/20 transition-colors'
+          : 'cursor-pointer hover:bg-slate-800/70 transition-colors';
+        return `<tr data-snap-idx="${origIdx}" class="${rowCls}" title="Click to load this check-in into the calculator (click again to return live)">
+          <td class="py-1 px-2 ${isSelRow ? 'text-amber-200 font-semibold' : 'text-slate-300'}">${isSelRow ? '<span class="text-amber-300 mr-1">&#9654;</span>' : ''}${_escHtml(s.as_of_et || '--')}</td>
           <td class="py-1 px-2 text-cyan-300">${_escHtml(srcTag)}</td>
           <td class="py-1 px-2 text-slate-200">${Number(s.spot || 0).toFixed(2)}</td>
           <td class="py-1 px-2 text-slate-400">${Number(s.front_dte_rem || 0).toFixed(2)}D / ${Number(s.back_dte_rem || 0).toFixed(2)}D</td>
@@ -1995,14 +2057,132 @@
   }
 
   function exitTrackingMode(skipRecalc = false) {
+    if (sc.activeHistorySnapIdx !== null && typeof sc.liveSpotBeforeReplay === 'number' && isFinite(sc.liveSpotBeforeReplay) && sc.liveSpotBeforeReplay > 0) {
+      sc.spot = sc.liveSpotBeforeReplay;
+    }
     sc.activeTradeId = null;
     sc.activeTrade = null;
     sc.lockedEntryDebitPts = null;
     sc.liveMarkState = null;
+    sc.activeHistorySnapIdx = null;
+    sc.liveSpotBeforeReplay = null;
     document.getElementById('sc-tracker-banner')?.classList.add('hidden');
     document.getElementById('sc-trk-edit-box')?.classList.add('hidden');
     document.getElementById('sc-trk-close-box')?.classList.add('hidden');
     if (!skipRecalc) recalculateAll();
+  }
+
+  function loadHistorySnapshotIntoCalc(snapIdx) {
+    const trade = sc.activeTrade;
+    if (!trade) return;
+    const snaps = Array.isArray(trade.snapshots) ? trade.snapshots : [];
+    const idx = Number(snapIdx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= snaps.length) return;
+    const snap = snaps[idx];
+    if (!snap) return;
+
+    if (sc.activeHistorySnapIdx === null) {
+      sc.liveSpotBeforeReplay = sc.spot;
+    }
+    sc.activeHistorySnapIdx = idx;
+
+    if (typeof snap.spot === 'number' && isFinite(snap.spot) && snap.spot > 0) {
+      sc.spot = +Number(snap.spot).toFixed(2);
+    }
+    if (typeof snap.front_dte_rem === 'number' && isFinite(snap.front_dte_rem)) {
+      sc.shortDTE = +Math.max(0, Number(snap.front_dte_rem)).toFixed(2);
+    }
+    if (typeof snap.back_dte_rem === 'number' && isFinite(snap.back_dte_rem)) {
+      sc.longDTE = +Math.max(0.05, Number(snap.back_dte_rem)).toFixed(2);
+    }
+
+    const snapLegById = {};
+    const snapLegs = Array.isArray(snap.legs) ? snap.legs : [];
+    snapLegs.forEach((sl) => {
+      if (sl && sl.id) snapLegById[sl.id] = sl;
+    });
+    const tradeLegs = Array.isArray(trade.legs) ? trade.legs : [];
+
+    if (sc.mode === 'double') {
+      const applyDbl = (legId, ivKey, ovrKey) => {
+        const tl = tradeLegs.find((l) => l.id === legId);
+        const sl = snapLegById[legId];
+        if (sl && typeof sl.iv === 'number' && isFinite(sl.iv)) {
+          sc[ivKey] = +Number(sl.iv).toFixed(2);
+        } else if (tl) {
+          sc[ivKey] = +Number(tl.entry_iv || sc[ivKey]).toFixed(2);
+        }
+        sc[ovrKey] = (sl && typeof sl.mid === 'number' && isFinite(sl.mid)) ? +Number(sl.mid).toFixed(2) : null;
+      };
+      applyDbl('putShort', 'dblPutShortIV', 'dblPutShortOverride');
+      applyDbl('putLong', 'dblPutLongIV', 'dblPutLongOverride');
+      applyDbl('callShort', 'dblCallShortIV', 'dblCallShortOverride');
+      applyDbl('callLong', 'dblCallLongIV', 'dblCallLongOverride');
+    } else if (sc.mode === 'custom') {
+      sc.customLegs.forEach((leg, i) => {
+        const tl = tradeLegs.find((l) => l.id === leg.id) || tradeLegs[i];
+        const sl = snapLegById[leg.id] || snapLegs[i];
+        if (sl && typeof sl.iv === 'number' && isFinite(sl.iv)) {
+          leg.iv = +Number(sl.iv).toFixed(2);
+        } else if (tl) {
+          leg.iv = +Number(tl.entry_iv || leg.iv).toFixed(2);
+        }
+        leg.override = (sl && typeof sl.mid === 'number' && isFinite(sl.mid)) ? +Number(sl.mid).toFixed(2) : null;
+      });
+      renderCustomLegsUI();
+    } else {
+      const tShort = tradeLegs.find((l) => l.id === 'shortA') || tradeLegs[0];
+      const tLong = tradeLegs.find((l) => l.id === 'longB') || tradeLegs[tradeLegs.length - 1];
+      const sA = snapLegById.shortA || snapLegs[0];
+      const lB = snapLegById.longB || snapLegs[snapLegs.length - 1];
+      if (sA && typeof sA.iv === 'number' && isFinite(sA.iv)) {
+        sc.shortIV = +Number(sA.iv).toFixed(2);
+      } else if (tShort) {
+        sc.shortIV = +Number(tShort.entry_iv || sc.shortIV).toFixed(2);
+      }
+      sc.shortOverride = (sA && typeof sA.mid === 'number' && isFinite(sA.mid)) ? +Number(sA.mid).toFixed(2) : null;
+
+      if (lB && typeof lB.iv === 'number' && isFinite(lB.iv)) {
+        sc.longIV = +Number(lB.iv).toFixed(2);
+      } else if (tLong) {
+        sc.longIV = +Number(tLong.entry_iv || sc.longIV).toFixed(2);
+      }
+      sc.longOverride = (lB && typeof lB.mid === 'number' && isFinite(lB.mid)) ? +Number(lB.mid).toFixed(2) : null;
+    }
+
+    sc.spotMovePct = 0.0;
+    sc.evalTimePct = 0;
+    sc.frontIvShift = 0.0;
+    sc.ivShift = 0.0;
+
+    ensureStrikesVisibleRange();
+    syncInputsFromState();
+    recalculateAll();
+
+    const activeRow = document.querySelector(`#sc-trk-history-tbody tr[data-snap-idx="${idx}"]`);
+    if (activeRow && typeof activeRow.scrollIntoView === 'function') {
+      activeRow.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function exitHistoryReplay() {
+    if (!sc.activeTrade) return;
+    if (typeof sc.liveSpotBeforeReplay === 'number' && isFinite(sc.liveSpotBeforeReplay) && sc.liveSpotBeforeReplay > 0) {
+      sc.spot = sc.liveSpotBeforeReplay;
+    }
+    loadTradeIntoTracker(sc.activeTrade);
+  }
+
+  function stepHistorySnapshot(delta) {
+    const snaps = Array.isArray(sc.activeTrade?.snapshots) ? sc.activeTrade.snapshots : [];
+    if (!snaps.length) return;
+    let target;
+    if (sc.activeHistorySnapIdx === null) {
+      target = delta < 0 ? snaps.length - 1 : 0;
+    } else {
+      target = Math.max(0, Math.min(snaps.length - 1, sc.activeHistorySnapIdx + delta));
+    }
+    loadHistorySnapshotIntoCalc(target);
   }
 
   function loadTradeIntoTracker(tradeOrId) {
@@ -2011,6 +2191,8 @@
     sc.activeTradeId = trade.id;
     sc.activeTrade = trade;
     sc.lockedEntryDebitPts = Number(trade.entry_debit_pts || 0);
+    sc.activeHistorySnapIdx = null;
+    sc.liveSpotBeforeReplay = null;
     sc.activePreset = '';
 
     const legs = trade.legs || [];
@@ -3297,9 +3479,23 @@
       }
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && sc.isOpen) {
+      if (!sc.isOpen) return;
+      if (e.key === 'Escape') {
         e.stopImmediatePropagation();
         close();
+        return;
+      }
+      const histBox = document.getElementById('sc-trk-history-box');
+      const isHistOpen = Boolean(sc.activeTrade && histBox && !histBox.classList.contains('hidden'));
+      const isField = Boolean(e.target && /^(INPUT|TEXTAREA|SELECT)$/i.test(e.target.tagName));
+      if (isHistOpen && !isField) {
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          stepHistorySnapshot(1);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          stepHistorySnapshot(-1);
+        }
       }
     });
 
@@ -3570,6 +3766,20 @@
     document.getElementById('sc-btn-trk-confirm-close')?.addEventListener('click', confirmCloseTrade);
     document.getElementById('sc-btn-trk-history')?.addEventListener('click', () => {
       document.getElementById('sc-trk-history-box')?.classList.toggle('hidden');
+    });
+    document.getElementById('sc-btn-trk-hist-prev')?.addEventListener('click', () => stepHistorySnapshot(-1));
+    document.getElementById('sc-btn-trk-hist-next')?.addEventListener('click', () => stepHistorySnapshot(1));
+    document.getElementById('sc-btn-trk-hist-live')?.addEventListener('click', exitHistoryReplay);
+    document.getElementById('sc-trk-history-tbody')?.addEventListener('click', (e) => {
+      const tr = e.target && typeof e.target.closest === 'function' ? e.target.closest('tr[data-snap-idx]') : null;
+      if (!tr) return;
+      const idx = Number(tr.getAttribute('data-snap-idx'));
+      if (!Number.isInteger(idx)) return;
+      if (idx === sc.activeHistorySnapIdx) {
+        exitHistoryReplay();
+      } else {
+        loadHistorySnapshotIntoCalc(idx);
+      }
     });
     document.getElementById('sc-btn-trk-exit')?.addEventListener('click', () => exitTrackingMode(false));
 

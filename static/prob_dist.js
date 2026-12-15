@@ -3,6 +3,7 @@
   'use strict';
 
   const DAYS_PER_YEAR = 365;
+  const MIN_DAYS = 1800 / 86400; // 30-min floor (~0.0208D) matching backend expiry-skew t_cal
   const RISK_FREE_RATE = 0.045;
   const DIV_YIELD = 0.013;
   const GRID_POINTS = 460;
@@ -136,8 +137,55 @@
     return bsCall(F, K, T, sigma) - (F - K);
   }
 
+  function formatDaysLabel(days) {
+    if (!Number.isFinite(days)) return '--';
+    if (Math.abs(days - Math.round(days)) < 0.005) return `${Math.round(days)}D`;
+    if (days < 10) return `${days.toFixed(2)}D`;
+    return `${days.toFixed(1)}D`;
+  }
+
+  function resolveExactCalendarDays({
+    tCal = null,
+    dteExact = null,
+    expiration = '',
+    settlement = 'PM',
+    fallbackDays = 30,
+    isHistorical = false,
+    preferLiveClock = false,
+  }) {
+    const liveClockDays = () => {
+      if (
+        !isHistorical &&
+        expiration &&
+        window.OvervixTradeBook &&
+        typeof window.OvervixTradeBook.computeRemainingDte === 'function'
+      ) {
+        const rem = window.OvervixTradeBook.computeRemainingDte(expiration, settlement);
+        if (Number.isFinite(rem) && rem > 0) return Math.max(MIN_DAYS, rem);
+      }
+      return null;
+    };
+
+    if (preferLiveClock) {
+      const lc = liveClockDays();
+      if (lc !== null) return lc;
+    }
+    if (typeof tCal === 'number' && Number.isFinite(tCal) && tCal > 0) {
+      return Math.max(MIN_DAYS, tCal * DAYS_PER_YEAR);
+    }
+    if (typeof dteExact === 'number' && Number.isFinite(dteExact) && dteExact > 0) {
+      return Math.max(MIN_DAYS, dteExact);
+    }
+    if (!preferLiveClock) {
+      const lc = liveClockDays();
+      if (lc !== null) return lc;
+    }
+    const fb = Number(fallbackDays);
+    return Math.max(MIN_DAYS, Number.isFinite(fb) && fb > 0 ? fb : 1);
+  }
+
   function carryForward(spot, days) {
-    const T = Math.max(1, days) / DAYS_PER_YEAR;
+    const T = Math.max(MIN_DAYS, days) / DAYS_PER_YEAR;
     return spot * Math.exp((RISK_FREE_RATE - DIV_YIELD) * T);
   }
 
@@ -571,7 +619,7 @@
 
   function runModelWithParams(p) {
     const F = p.F;
-    const T = Math.max(1, p.days) / DAYS_PER_YEAR;
+    const T = Math.max(MIN_DAYS, p.days) / DAYS_PER_YEAR;
     const sigmaAtm = Math.max(0.02, p.atmIv / 100);
     const atmMove = sigmaAtm * Math.sqrt(T);
 
@@ -1471,7 +1519,7 @@
     if (els['prob-hint-fwd']) {
       els['prob-hint-fwd'].textContent = state.liveSync ? state.spotHint : 'Manual What-If forward';
     }
-    if (els['prob-val-days']) els['prob-val-days'].textContent = `${state.days}D`;
+    if (els['prob-val-days']) els['prob-val-days'].textContent = formatDaysLabel(state.days);
     if (els['prob-val-atm-iv']) els['prob-val-atm-iv'].textContent = `${state.atmIv.toFixed(2)}%`;
 
     const rawRrPts = state.atmIv * state.normRr;
@@ -1490,13 +1538,13 @@
       if (state.F < sMin || state.F > sMax) syncForwardBounds(state.F);
       else els['prob-slider-fwd'].value = String(state.F);
     }
-    if (els['prob-slider-days']) els['prob-slider-days'].value = String(state.days);
+    if (els['prob-slider-days']) els['prob-slider-days'].value = String(Math.min(252, Math.max(1, Math.round(state.days))));
     if (els['prob-slider-atm-iv']) els['prob-slider-atm-iv'].value = String(state.atmIv);
     if (els['prob-slider-skew']) els['prob-slider-skew'].value = String(state.normRr);
     if (els['prob-slider-curv']) els['prob-slider-curv'].value = String(state.normBf);
 
     els.dayChips.forEach((chip) => {
-      const active = Number(chip.dataset.probDays) === state.days;
+      const active = Math.abs(Number(chip.dataset.probDays) - state.days) < 0.05;
       chip.className = `prob-day-chip flex-1 font-mono text-[10px] py-0.5 rounded border text-center transition cursor-pointer ${
         active
           ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50 font-bold'
@@ -1542,9 +1590,16 @@
     if (els['btn-prob-tenor-expiry']) {
       if (state.customExpirySlot) {
         els['btn-prob-tenor-expiry'].classList.remove('hidden');
-        const iso = state.customExpirySlot.iso_date || state.customExpirySlot.data?.iso_date || '';
-        const dte = state.customExpirySlot.data?.dte_days ?? state.customExpirySlot.dte_days;
-        els['btn-prob-tenor-expiry'].textContent = iso ? `${iso.slice(5)}${typeof dte === 'number' ? ` (${dte}D)` : ''}` : 'Expiry';
+        const sd = state.customExpirySlot.data || {};
+        const iso = state.customExpirySlot.iso_date || sd.iso_date || '';
+        const dteDisp = (typeof sd.dte_exact === 'number' && sd.dte_exact > 0)
+          ? sd.dte_exact
+          : ((typeof sd.t_cal === 'number' && sd.t_cal > 0)
+            ? sd.t_cal * DAYS_PER_YEAR
+            : ((typeof state.customExpirySlot.pt?.t_cal === 'number' && state.customExpirySlot.pt.t_cal > 0)
+              ? state.customExpirySlot.pt.t_cal * DAYS_PER_YEAR
+              : (sd.dte_days ?? state.customExpirySlot.dte_days)));
+        els['btn-prob-tenor-expiry'].textContent = iso ? `${iso.slice(5)}${typeof dteDisp === 'number' && dteDisp > 0 ? ` (${formatDaysLabel(dteDisp)})` : ''}` : 'Expiry';
       } else {
         els['btn-prob-tenor-expiry'].classList.add('hidden');
       }
@@ -1636,7 +1691,7 @@
       : 'Carry-adjusted forward (r=4.5%, q=1.3%)';
 
     function buildSmileAnchorsBundle(smile, F, days) {
-      const T = Math.max(1, days) / DAYS_PER_YEAR;
+      const T = Math.max(MIN_DAYS, days) / DAYS_PER_YEAR;
       const sqrtT = Math.sqrt(T);
       const sigAtm = Number(smile.atm_iv) / 100;
       const sigP = Number(smile.put_iv) / 100;
@@ -1780,7 +1835,17 @@
       const slot = state.customExpirySlot;
       const d = slot.data;
       const sm = d.smile;
-      const days = Math.max(1, Math.round(d.dte_days ?? slot.dte_days ?? 30));
+      const iso = d.iso_date || slot.iso_date || '';
+      const settlement = d.settlement || slot.pt?.settlement || (String(d.trading_class || slot.pt?.trading_class || '').toUpperCase() === 'SPX' ? 'AM' : 'PM');
+      const days = resolveExactCalendarDays({
+        tCal: (typeof d.t_cal === 'number' && d.t_cal > 0) ? d.t_cal : slot.pt?.t_cal,
+        dteExact: d.dte_exact,
+        expiration: iso || d.exp || slot.pt?.exp,
+        settlement,
+        fallbackDays: d.dte_days ?? slot.dte_days ?? 30,
+        isHistorical,
+        preferLiveClock: true,
+      });
       const fwd = (slot.pt && slot.pt.forward_price > 0)
         ? slot.pt.forward_price
         : (d.forward_price > 0 ? d.forward_price : carryForward(d.spot_ref || spxSpot, days));
@@ -1804,7 +1869,6 @@
         vixLabel = 'VIX';
       }
 
-      const iso = d.iso_date || slot.iso_date || '';
       const bundle = buildSmileAnchorsBundle(sm, fwd, days);
       return {
         F: fwd,
@@ -1819,7 +1883,7 @@
         anchors10d: bundle.anchors10d,
         wing10Meta: bundle.wing10Meta,
         liveAnchorMeta: bundle.liveAnchorMeta,
-        sourceBadge: `Row 4${bundle.has5Pt ? ' 5-Pt' : ''} · ${iso || 'Expiry'} (${days}D)`,
+        sourceBadge: `Row 4${bundle.has5Pt ? ' 5-Pt' : ''} · ${iso || 'Expiry'} (${formatDaysLabel(days)})`,
       };
     }
 
@@ -1834,17 +1898,41 @@
       smile = rrRoot?.tenors?.d1 || null;
       vixBench = payload?.vix1d?.current ?? payload?.market?.vix1d?.current ?? null;
       vixLabel = 'VIX1D';
-      defaultDays = (smile && smile.dte) ? Math.max(1, Math.round(smile.dte)) : 1;
+      defaultDays = resolveExactCalendarDays({
+        tCal: smile?.t_cal,
+        dteExact: smile?.dte_exact,
+        expiration: smile?.expiration,
+        settlement: smile?.settlement || 'PM',
+        fallbackDays: (smile && smile.dte) ? Number(smile.dte) : 1,
+        isHistorical,
+        preferLiveClock: false,
+      });
     } else if (tenorKey === 'd9') {
       smile = rrRoot?.tenors?.d9 || null;
       vixBench = payload?.vix9d?.current ?? payload?.market?.vix9d?.current ?? null;
       vixLabel = 'VIX9D';
-      defaultDays = (smile && smile.dte) ? Math.max(1, Math.round(smile.dte)) : 9;
+      defaultDays = resolveExactCalendarDays({
+        tCal: smile?.t_cal,
+        dteExact: smile?.dte_exact,
+        expiration: smile?.expiration,
+        settlement: smile?.settlement || 'PM',
+        fallbackDays: (smile && smile.dte) ? Number(smile.dte) : 9,
+        isHistorical,
+        preferLiveClock: false,
+      });
     } else if (tenorKey === 'd90') {
       smile = rrRoot?.tenors?.d90 || null;
       vixBench = payload?.market?.vix3m?.current ?? payload?.reference_closes?.vix3m ?? null;
       vixLabel = 'VIX3M';
-      defaultDays = (smile && smile.dte) ? Math.max(1, Math.round(smile.dte)) : 90;
+      defaultDays = resolveExactCalendarDays({
+        tCal: smile?.t_cal,
+        dteExact: smile?.dte_exact,
+        expiration: smile?.expiration,
+        settlement: smile?.settlement || 'PM',
+        fallbackDays: (smile && smile.dte) ? Number(smile.dte) : 90,
+        isHistorical,
+        preferLiveClock: false,
+      });
     } else {
       smile = rrRoot;
       vixBench = isGthVix
@@ -1927,7 +2015,7 @@
       state.assetPair,
       state.activeTenor,
       Math.round(snap.F * 10),
-      snap.days,
+      snap.days.toFixed(3),
       snap.atmIv.toFixed(2),
       snap.normRr.toFixed(4),
       snap.normBf.toFixed(4),
@@ -2200,7 +2288,7 @@
     const modePct = res.pctMove[res.modeSmileIdx];
     return {
       tenor: tenorKey.toUpperCase(),
-      days: params.days,
+      days: Number.isFinite(params.days) ? Number(params.days.toFixed(4)) : params.days,
       F: r2(res.F),
       atmIv: r2(atmIvPct),
       normRr: r4(params.normRr),

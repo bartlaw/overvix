@@ -101,6 +101,8 @@ from calendar_artifact_engine import (
     compute_vx30_metrics,
     evaluate_overvix_confirmation,
     compute_overnight_intraday_split,
+    is_nyse_half_day,
+    is_nyse_trading_day,
     us_nyse_holidays,
 )
 from swing_divergence_engine import (
@@ -439,6 +441,10 @@ class DashboardState:
         self.opt_ts_last_refresh_ts: float = 0.0
         self.opt_ts_last_error: Optional[str] = None
         self.opt_ts_version: int = 0
+        self.trades_version: int = 0
+        self.is_auto_marking_trades: bool = False
+        self.last_auto_mark_slot: str = ""
+        self.last_auto_mark_ts: float = 0.0
         self.opt_ts_lock: Optional[asyncio.Lock] = None
         self.opt_ts_skew_lock: Optional[asyncio.Lock] = None
         self.opt_ts_skew_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
@@ -1810,6 +1816,8 @@ async def fetch_expiry_25d_skew(
             "trading_class": tc_clean,
             "settlement": settlement_eff,
             "dte_days": dte_days,
+            "t_cal": round(float(t_cal), 8),
+            "dte_exact": round(float(t_cal) * 365.0, 4),
             "spot_ref": round(float(spot_val), 2),
             "spot_src": spot_s,
             "source": src_label,
@@ -1822,16 +1830,21 @@ async def fetch_expiry_25d_skew(
             "interval_events": int_evs,
         }
 
+    def _refresh_cached_skew_copy(cached_entry_data: Dict[str, Any]) -> Dict[str, Any]:
+        cached_copy = dict(cached_entry_data)
+        cached_copy["source"] = "cached"
+        cached_copy["t_cal"] = round(float(t_cal), 8)
+        cached_copy["dte_exact"] = round(float(t_cal) * 365.0, 4)
+        ref_30d, vs_30d = _compute_vs_30d(cached_copy.get("smile"))
+        cached_copy["ref_30d_norm_rr"] = ref_30d
+        cached_copy["vs_30d_norm_rr"] = vs_30d
+        return cached_copy
+
     cache_key = (exp_clean, tc_clean)
     if not force_refresh:
         cached_entry = state.opt_ts_skew_cache.get(cache_key)
         if cached_entry and (time.time() - cached_entry[0]) < 60.0:
-            cached_copy = dict(cached_entry[1])
-            cached_copy["source"] = "cached"
-            ref_30d, vs_30d = _compute_vs_30d(cached_copy.get("smile"))
-            cached_copy["ref_30d_norm_rr"] = ref_30d
-            cached_copy["vs_30d_norm_rr"] = vs_30d
-            return cached_copy
+            return _refresh_cached_skew_copy(cached_entry[1])
 
     if state.opt_ts_skew_lock is None:
         state.opt_ts_skew_lock = asyncio.Lock()
@@ -1840,12 +1853,7 @@ async def fetch_expiry_25d_skew(
         if not force_refresh:
             cached_entry = state.opt_ts_skew_cache.get(cache_key)
             if cached_entry and (time.time() - cached_entry[0]) < 60.0:
-                cached_copy = dict(cached_entry[1])
-                cached_copy["source"] = "cached"
-                ref_30d, vs_30d = _compute_vs_30d(cached_copy.get("smile"))
-                cached_copy["ref_30d_norm_rr"] = ref_30d
-                cached_copy["vs_30d_norm_rr"] = vs_30d
-                return cached_copy
+                return _refresh_cached_skew_copy(cached_entry[1])
 
         spot_ref, spot_src = _resolve_live_spx_ref_spot()
         snap_events = (snap_pt.get("interval_events") if snap_pt else None) or []
@@ -5781,6 +5789,27 @@ def compute_live_payload() -> Dict[str, Any]:
             ts_pt = next((p for p in ts_pts if str(p.get("exp") or "")[:8] == exp_s[:8]), None)
         has_tier1_ev_t = any(bool(ev.get("tier") == 1 or ev.get("is_custom")) for ev in ((ts_pt.get("interval_events") if ts_pt else None) or []) if isinstance(ev, dict))
 
+        settlement_t = "AM" if tc_up == "SPX" else "PM"
+        t_cal_val: Optional[float] = None
+        if len(exp_s) >= 8:
+            try:
+                exp_d = datetime.strptime(exp_s[:8], "%Y%m%d").date()
+                settle_dt = datetime.combine(
+                    exp_d,
+                    dtime(9, 30) if settlement_t == "AM" else dtime(16, 0),
+                    tzinfo=ET_TZ,
+                )
+                t_cal_val = max(
+                    1800.0 / (365.0 * 86400.0),
+                    (settle_dt - now_et).total_seconds() / (365.0 * 86400.0),
+                )
+            except Exception:
+                t_cal_val = None
+        if t_cal_val is None and ts_pt and isinstance(ts_pt.get("t_cal"), (int, float)) and float(ts_pt["t_cal"]) > 0:
+            t_cal_val = max(1800.0 / (365.0 * 86400.0), float(ts_pt["t_cal"]))
+        if t_cal_val is None:
+            t_cal_val = max(1, int(dte_val or 1)) / 365.0
+
         smile = compute_tenor_smile(
             put_iv=p_iv,
             atm_iv=a_iv,
@@ -5811,6 +5840,9 @@ def compute_live_payload() -> Dict[str, Any]:
             call10_ask=c10_ask,
         )
         if smile:
+            smile["t_cal"] = round(float(t_cal_val), 8)
+            smile["dte_exact"] = round(float(t_cal_val) * 365.0, 4)
+            smile["settlement"] = settlement_t
             state.spx_rr_tenor_cache[role] = smile
             smiles_by_role[role] = smile
 
@@ -6036,21 +6068,44 @@ def compute_live_payload() -> Dict[str, Any]:
                 c_pct = (diff / p1) * 100.0
                 items[i]['diff'] = round(diff, 2)
                 items[i]['contango_pct'] = round(c_pct, 2)
-                items[i]['is_inverted'] = bool(diff < -0.01)
-                items[i]['is_flat'] = bool(abs(diff) <= 0.01)
+                is_pair_inv = bool(diff <= -0.15 or c_pct <= -0.75)
+                is_pair_flat = bool((not is_pair_inv) and abs(diff) < 0.15 and abs(c_pct) < 0.75)
+                items[i]['is_inverted'] = is_pair_inv
+                items[i]['is_flat'] = is_pair_flat
+
+        m1_dte = items[0].get('dte') if n > 0 else None
+        is_m1_roll_pinned = bool(m1_dte is not None and int(m1_dte) <= 3 and n >= 3)
+        if n > 0:
+            items[0]['is_roll_pinned'] = is_m1_roll_pinned
 
         m1_price = items[0].get('price') if n > 0 else None
         m2_price = items[1].get('price') if n > 1 else None
+        m3_price = items[2].get('price') if n > 2 else None
         m4_price = items[3].get('price') if n > 3 else None
         m7_price = items[6].get('price') if n > 6 else (items[-1].get('price') if n > 0 else None)
 
         m1_m2_diff = None
         m1_m2_pct = None
-        is_front_inverted = False
+        is_m1_m2_inverted = False
         if m1_price and m2_price and m1_price > 0:
             m1_m2_diff = round(m2_price - m1_price, 2)
             m1_m2_pct = round((m1_m2_diff / m1_price) * 100.0, 2)
-            is_front_inverted = bool(m1_m2_pct <= -0.50 or m1_m2_diff <= -0.15)
+            is_m1_m2_inverted = bool(m1_m2_pct <= -0.50 or m1_m2_diff <= -0.15)
+
+        m2_m3_diff = None
+        m2_m3_pct = None
+        is_m2_m3_inverted = False
+        if m2_price and m3_price and m2_price > 0:
+            m2_m3_diff = round(m3_price - m2_price, 2)
+            m2_m3_pct = round((m2_m3_diff / m2_price) * 100.0, 2)
+            is_m2_m3_inverted = bool(m2_m3_pct <= -0.50 or m2_m3_diff <= -0.15)
+
+        if is_m1_roll_pinned:
+            is_front_inverted = is_m2_m3_inverted
+            front_pct_eff = m2_m3_pct
+        else:
+            is_front_inverted = is_m1_m2_inverted
+            front_pct_eff = m1_m2_pct
 
         m4_m7_diff = None
         m4_m7_pct = None
@@ -6058,75 +6113,91 @@ def compute_live_payload() -> Dict[str, Any]:
         if m4_price and m7_price and m4_price > 0:
             m4_m7_diff = round(m7_price - m4_price, 2)
             m4_m7_pct = round((m4_m7_diff / m4_price) * 100.0, 2)
-            is_mid_inverted = bool(m4_m7_pct <= -0.50 or m4_m7_diff <= -0.15)
+            is_mid_inverted = bool(m4_m7_diff <= -0.35 or m4_m7_pct <= -1.50)
 
-        pair_diffs = [it['diff'] for it in items[:-1] if it.get('diff') is not None]
-        inv_count = sum(1 for d in pair_diffs if d < -0.01)
-        flat_count = sum(1 for d in pair_diffs if abs(d) <= 0.01)
-        total_pairs = len(pair_diffs)
+        inv_count = sum(1 for it in items[:-1] if it.get('diff') is not None and it.get('is_inverted'))
+        flat_count = sum(1 for it in items[:-1] if it.get('diff') is not None and it.get('is_flat'))
+        total_pairs = sum(1 for it in items[:-1] if it.get('diff') is not None)
+
+        back_pairs = items[1:-1] if n >= 3 else items[:-1]
+        back_inv_count = sum(1 for it in back_pairs if it.get('diff') is not None and it.get('is_inverted'))
+        back_total_pairs = sum(1 for it in back_pairs if it.get('diff') is not None)
 
         spot_basis = None
         if spot_vix and m1_price:
             spot_basis = round(spot_vix - m1_price, 2)
 
-        # Macro curve slope: M1 vs back month (M7 or last available)
-        macro_diff = None
-        macro_pct = None
-        is_macro_inverted = False
-        if m1_price and m7_price and m1_price > 0:
-            macro_diff = round(m7_price - m1_price, 2)
-            macro_pct = round((macro_diff / m1_price) * 100.0, 2)
-            is_macro_inverted = bool(macro_pct <= -2.0 or macro_diff <= -0.45)
+        # Back-end curve slope: M2 -> M7 (excludes M1 expiry-week spot pinning)
+        m2_m7_diff = None
+        m2_m7_pct = None
+        is_back_inverted = False
+        back_ref_price = m2_price if (n >= 3 and m2_price and m2_price > 0) else m1_price
+        if back_ref_price and m7_price and back_ref_price > 0:
+            m2_m7_diff = round(m7_price - back_ref_price, 2)
+            m2_m7_pct = round((m2_m7_diff / back_ref_price) * 100.0, 2)
+            is_back_inverted = bool(m2_m7_diff <= -0.50 or m2_m7_pct <= -2.0)
 
         # Safe formatted strings for descriptions when market is closed or contracts pending ticks
         m1_m2_pct_str = f"{m1_m2_pct:+.2f}%" if m1_m2_pct is not None else "N/A"
         m1_m2_diff_str = f"{m1_m2_diff:+.2f} pts" if m1_m2_diff is not None else "N/A"
+        m2_m3_pct_str = f"{m2_m3_pct:+.2f}%" if m2_m3_pct is not None else "N/A"
+        m2_m3_diff_str = f"{m2_m3_diff:+.2f} pts" if m2_m3_diff is not None else "N/A"
+        m2_m7_pct_str = f"{m2_m7_pct:+.2f}%" if m2_m7_pct is not None else "N/A"
+        m2_m7_diff_str = f"{m2_m7_diff:+.2f} pts" if m2_m7_diff is not None else "N/A"
         m4_m7_pct_str = f"{m4_m7_pct:+.2f}%" if m4_m7_pct is not None else "N/A"
 
-        # Standard Classification (with CFE tick deadbands so flat/wavy curves do not false-trigger):
+        # Standard Classification (with CFE tick deadbands & M1 roll-week pinning guard):
         # 1. FULL BACKWARDATION:
-        #    Meaningful front inversion AND meaningful macro inversion AND (mid inverted or majority of pairs inverted).
-        if is_front_inverted and is_macro_inverted and (is_mid_inverted or (total_pairs > 0 and inv_count >= (total_pairs + 1) // 2)):
+        #    Meaningful front inversion AND meaningful back-curve (M2->M7) inversion AND (mid inverted or majority of back pairs inverted).
+        if is_front_inverted and is_back_inverted and (is_mid_inverted or (back_total_pairs > 0 and back_inv_count >= (back_total_pairs + 1) // 2)):
             regime = "FULL BACKWARDATION"
             badge = "FULL BACKWARDATION"
             badge_class = "bg-red-950/90 text-red-300 border border-red-700 animate-pulse font-bold"
             tag = "🚨 FULL BACKWARDATION"
-            desc = f"Full Curve Backwardation: {inv_count} of {total_pairs} monthly spreads inverted. Front M1/M2 contango is {m1_m2_pct_str} ({m1_m2_diff_str}). Severe persistent stress across term structure."
+            front_seg_str = f"M2/M3 {m2_m3_pct_str} ({m2_m3_diff_str})" if is_m1_roll_pinned else f"M1/M2 {m1_m2_pct_str} ({m1_m2_diff_str})"
+            desc = f"Full Curve Backwardation: {inv_count} of {total_pairs} monthly spreads inverted ({front_seg_str}, M2→M7 {m2_m7_pct_str} / {m2_m7_diff_str}). Severe persistent stress across term structure."
         # 2. FRONT BACKWARDATION:
-        #    Meaningful front inversion (M1/M2 <= -0.50% or <= -0.15 pts), without sustained full-curve backwardation.
+        #    Meaningful front inversion (M1/M2, or M2/M3 when M1 <= 3DTE), without sustained full-curve backwardation.
         elif is_front_inverted:
             regime = "FRONT BACKWARDATION"
             badge = "FRONT BACKWARDATION"
             badge_class = "bg-amber-950/80 text-amber-300 border border-amber-800 font-bold"
             tag = "⚠️ FRONT BACKWARDATION"
-            desc = f"Front-Month Backwardation: Near-term inversion (M1/M2: {m1_m2_pct_str}, {m1_m2_diff_str}), while mid/back curve holds at {m4_m7_pct_str}. Localized event risk."
+            if is_m1_roll_pinned:
+                desc = f"Front-Month Backwardation (M1 {m1_dte}DTE pinned): M2/M3 inverted ({m2_m3_pct_str}, {m2_m3_diff_str}), while M2→M7 holds at {m2_m7_pct_str} ({m2_m7_diff_str}). Localized front stress."
+            else:
+                desc = f"Front-Month Backwardation: Near-term inversion (M1/M2: {m1_m2_pct_str}, {m1_m2_diff_str}), while M2→M7 holds at {m2_m7_pct_str} ({m2_m7_diff_str}). Localized event risk."
         # 3. BELLY INVERSION:
-        #    Front is not inverted, but mid/back curve inverts (M4/M7 <= -0.50% or <= -0.15 pts).
+        #    Front is not inverted, but mid/back curve inverts (M4/M7 <= -1.50% or <= -0.35 pts).
         elif not is_front_inverted and is_mid_inverted:
             regime = "BELLY INVERSION"
             badge = "BELLY INVERSION"
             badge_class = "bg-rose-950/80 text-rose-300 border border-rose-800 font-bold"
             tag = "⚠️ BELLY INVERSION"
             desc = f"Mid-Curve Inversion: Front roll is not inverted, but back curve inverts (M4/M7: {m4_m7_pct_str}). Intermediate term stress."
-        # 4. FLATTENING (includes narrow flat/wavy transition curves):
-        #    Front roll contango is compressed (-0.50% < M1/M2 < +1.00%) or macro curve slightly negative.
-        elif (m1_m2_pct is not None and -0.50 < m1_m2_pct < 1.0) or is_macro_inverted:
+        # 4. FLATTENING (includes narrow flat/wavy transition curves & M1 expiry-week spot-pinned curves):
+        elif (front_pct_eff is not None and -0.75 < front_pct_eff < 1.0) or is_back_inverted or (is_m1_roll_pinned and is_m1_m2_inverted):
             regime = "FLATTENING"
             badge = "FLATTENING"
             badge_class = "bg-slate-800 text-amber-200 border border-slate-700 font-semibold"
             tag = "FLATTENING"
-            if m1_m2_pct is not None and m1_m2_pct < 0:
-                desc = f"Flat / Wavy Transition Curve: Term structure compressed near zero (M1/M2: {m1_m2_pct_str}, M4/M7: {m4_m7_pct_str}). No sustained full-curve backwardation."
+            if is_m1_roll_pinned and is_m1_m2_inverted:
+                desc = f"Flat Curve (M1 {m1_dte}DTE spot-pinned): M1/M2 ({m1_m2_pct_str}, {m1_m2_diff_str}) reflects expiry convergence to Spot, while M2/M3 ({m2_m3_pct_str}, {m2_m3_diff_str}) and back strip M2→M7 ({m2_m7_pct_str}, {m2_m7_diff_str}) remain flat."
+            elif front_pct_eff is not None and front_pct_eff < 0:
+                desc = f"Flat / Wavy Transition Curve: Term structure compressed near zero (M1/M2: {m1_m2_pct_str}, M2→M7: {m2_m7_pct_str}). No sustained full-curve backwardation."
             else:
                 desc = f"Curve Flattening: Front contango compressed near zero (M1/M2: {m1_m2_pct_str}). Pre-inversion transition."
         # 5. CONTANGO:
-        #    Normal upward-sloping curve (M1/M2 >= +1.00% and M7 >= M1).
+        #    Normal upward-sloping curve.
         else:
             regime = "CONTANGO"
             badge = "CONTANGO"
             badge_class = "bg-emerald-950 text-emerald-300 border border-emerald-800 font-semibold"
             tag = "CONTANGO"
-            desc = f"Normal Contango: Standard upward-sloping curve (M1/M2: {m1_m2_pct_str}). Volatility risk premium healthy."
+            if is_m1_roll_pinned:
+                desc = f"Normal Contango (M1 {m1_dte}DTE pinned): Post-roll curve M2/M3 is upward-sloping ({m2_m3_pct_str}, {m2_m3_diff_str}). Volatility risk premium healthy."
+            else:
+                desc = f"Normal Contango: Standard upward-sloping curve (M1/M2: {m1_m2_pct_str}). Volatility risk premium healthy."
 
         vx30_metrics = compute_vx30_metrics(items, spot_vix=spot_vix, vix_pt_change=vix_pt_change)
 
@@ -6138,11 +6209,19 @@ def compute_live_payload() -> Dict[str, Any]:
             "description": desc,
             "m1_m2_diff": m1_m2_diff,
             "m1_m2_pct": m1_m2_pct,
+            "m2_m3_diff": m2_m3_diff,
+            "m2_m3_pct": m2_m3_pct,
+            "m2_m7_diff": m2_m7_diff,
+            "m2_m7_pct": m2_m7_pct,
             "m4_m7_diff": m4_m7_diff,
             "m4_m7_pct": m4_m7_pct,
+            "is_m1_roll_pinned": is_m1_roll_pinned,
+            "m1_dte": m1_dte,
             "is_front_inverted": is_front_inverted,
             "is_mid_inverted": is_mid_inverted,
+            "is_back_inverted": is_back_inverted,
             "inv_count": inv_count,
+            "back_inv_count": back_inv_count,
             "total_pairs": total_pairs,
             "spot_basis": spot_basis,
             "spot_vix": round(float(spot_vix), 2) if (spot_vix is not None and spot_vix > 0) else None,
@@ -6820,6 +6899,7 @@ def compute_live_payload() -> Dict[str, Any]:
         "session_date": state.active_session_date,
         "hist_version": state.hist_version,
         "opt_ts_version": state.opt_ts_version,
+        "trades_version": state.trades_version,
         "mode": mode_tag,
         "is_rth_active": is_live_rth,
         "session_status": session_status,
@@ -7175,6 +7255,12 @@ async def broadcast_loop():
                     and (now - state.opt_ts_last_refresh_ts >= 1800.0)
                 ):
                     asyncio.create_task(fetch_spx_option_term_structure(state.ib))
+
+                # Scheduled hourly RTH auto-mark for open trades (runs even with no active browser tabs)
+                if not state.is_auto_marking_trades:
+                    mark_slot = get_rth_hourly_mark_slot(now_et)
+                    if mark_slot and mark_slot != state.last_auto_mark_slot:
+                        asyncio.create_task(run_scheduled_trade_marks(mark_slot))
 
             if not state.active_websockets:
                 continue
@@ -8076,6 +8162,10 @@ def _save_saved_trades(trades: List[Dict[str, Any]]) -> None:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(trades, f, indent=2)
         os.replace(tmp_path, SAVED_TRADES_PATH)
+    try:
+        state.trades_version += 1
+    except Exception:
+        pass
 
 
 def _calc_leg_rem_dte_et(exp_or_iso: str, trading_class: str, now_et: datetime) -> float:
@@ -8550,8 +8640,7 @@ async def update_spread_trade(trade_id: str, req: SpreadTradeUpdateRequest):
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
 
 
-@app.post("/api/spread-trades/{trade_id}/mark")
-async def mark_spread_trade(trade_id: str):
+async def _mark_spread_trade_impl(trade_id: str, is_auto: bool = False):
     try:
         trades = _load_saved_trades()
         trade = next((t for t in trades if t.get("id") == trade_id), None)
@@ -8706,6 +8795,8 @@ async def mark_spread_trade(trade_id: str):
             "source": snap_source,
             "legs": snap_legs,
         }
+        if is_auto:
+            snap["auto"] = True
         snaps = trade.setdefault("snapshots", [])
         snaps.append(snap)
         if len(snaps) > 200:
@@ -8724,6 +8815,94 @@ async def mark_spread_trade(trade_id: str):
         })
     except Exception as ex:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
+@app.post("/api/spread-trades/{trade_id}/mark")
+async def mark_spread_trade(trade_id: str):
+    return await _mark_spread_trade_impl(trade_id, is_auto=False)
+
+
+def get_rth_hourly_mark_slot(now_et: datetime) -> Optional[str]:
+    """
+    Return an hourly RTH scheduled mark slot key (`YYYY-MM-DD HH:MM`) during NYSE regular
+    trading hours (hourly 10:00..15:00 + 15:55 close mark, or 10:00..12:00 + 12:55 on half-days),
+    or None outside mark windows, weekends, and NYSE holidays.
+    """
+    if now_et.tzinfo is None:
+        now_et = ET_TZ.localize(now_et)
+    else:
+        now_et = now_et.astimezone(ET_TZ)
+    d = now_et.date()
+    if not is_nyse_trading_day(d):
+        return None
+    t = now_et.time()
+    if is_nyse_half_day(d):
+        windows = (
+            (dtime(10, 0), dtime(10, 10)),
+            (dtime(11, 0), dtime(11, 10)),
+            (dtime(12, 0), dtime(12, 10)),
+            (dtime(12, 55), dtime(13, 0)),
+        )
+    else:
+        windows = (
+            (dtime(10, 0), dtime(10, 10)),
+            (dtime(11, 0), dtime(11, 10)),
+            (dtime(12, 0), dtime(12, 10)),
+            (dtime(13, 0), dtime(13, 10)),
+            (dtime(14, 0), dtime(14, 10)),
+            (dtime(15, 0), dtime(15, 10)),
+            (dtime(15, 55), dtime(16, 0)),
+        )
+    for start_t, end_t in windows:
+        if start_t <= t < end_t:
+            return f"{d.isoformat()} {start_t.strftime('%H:%M')}"
+    return None
+
+
+async def run_scheduled_trade_marks(slot_key: str) -> Dict[str, int]:
+    """Background task to auto-mark all open saved trades once per hourly RTH slot."""
+    if state.is_auto_marking_trades:
+        return {"marked": 0, "skipped": 0, "errors": 0}
+    state.is_auto_marking_trades = True
+    state.last_auto_mark_slot = slot_key
+    state.last_auto_mark_ts = time.time()
+    marked = 0
+    skipped = 0
+    errors = 0
+    try:
+        open_trades = [t for t in _load_saved_trades() if isinstance(t, dict) and t.get("status") == "open"]
+        if not open_trades:
+            return {"marked": 0, "skipped": 0, "errors": 0}
+        now_utc = datetime.now(timezone.utc)
+        for t in open_trades:
+            tid = t.get("id")
+            if not tid:
+                continue
+            snaps_t = t.get("snapshots") or []
+            last_snap_t = snaps_t[-1] if snaps_t and isinstance(snaps_t[-1], dict) else None
+            if last_snap_t and last_snap_t.get("ts_utc"):
+                try:
+                    last_dt = datetime.fromisoformat(str(last_snap_t["ts_utc"]))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    if (now_utc - last_dt).total_seconds() < 120.0:
+                        skipped += 1
+                        continue
+                except Exception:
+                    pass
+            try:
+                res = await _mark_spread_trade_impl(tid, is_auto=True)
+                if isinstance(res, dict) and res.get("status") == "ok":
+                    marked += 1
+                else:
+                    errors += 1
+            except Exception:
+                errors += 1
+            await asyncio.sleep(0.5)
+        print(f"[Auto-Mark] RTH slot {slot_key} ET: marked {marked}/{len(open_trades)} open trades (skipped={skipped}, errors={errors}).")
+        return {"marked": marked, "skipped": skipped, "errors": errors}
+    finally:
+        state.is_auto_marking_trades = False
 
 
 @app.delete("/api/spread-trades/{trade_id}")

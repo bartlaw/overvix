@@ -2128,7 +2128,7 @@
         type: 'scatter',
         mode: xArr.length <= 4 ? 'lines+markers' : 'lines',
         connectgaps: true,
-        line: { color: '#34d399', width: 1.9, dash: 'dash' },
+        line: { color: '#34d399', width: 1.5 },
         marker: { color: '#34d399', size: 5 },
         customdata: tsNums,
         hovertemplate: 'ATM: <b>%{y:+.2f} pt</b><extra></extra>',
