@@ -18,7 +18,16 @@ from zoneinfo import ZoneInfo
 from scipy.optimize import brentq
 from scipy.stats import norm
 
-from calendar_artifact_engine import us_nyse_holidays
+from calendar_artifact_engine import (
+    EFF_DAYS_PER_YEAR,
+    W_HALF,
+    W_OFF,
+    W_ON,
+    W_RTH,
+    is_nyse_half_day,
+    is_nyse_trading_day,
+    us_nyse_holidays,
+)
 
 
 DEFAULT_TS_HISTORY_PATH = os.path.join(os.path.dirname(__file__), "data", "term_structure_history.json")
@@ -30,33 +39,11 @@ MAX_HISTORY_DAYS = 30
 MIN_0DTE_SECONDS = 1800  # Drop expiries with < 30 minutes remaining
 MIN_TRADING_YEARS = 1.0 / (252.0 * 6.5)
 
-# Variance-Weighted Time Clock constants (~261.06 effective days/yr, calibrated on SPX OHLC + options surface)
-W_RTH = 0.70
-W_ON = 0.30
-W_OFF = 0.08
-W_HALF = W_ON + 0.50 * W_RTH  # 0.65 (Overnight + half RTH to 13:00 ET close)
-EFF_DAYS_PER_YEAR = 252.0 + 113.25 * W_OFF
 MIN_VAR_DAYS = 0.02
 MIN_VAR_YEARS = MIN_VAR_DAYS / EFF_DAYS_PER_YEAR
 
-
-def _is_trading_day(d: date) -> bool:
-    if d.weekday() >= 5:
-        return False
-    return d not in us_nyse_holidays(d.year)
-
-
-def _is_nyse_half_day(d: date) -> bool:
-    """True for weekday NYSE 13:00 ET early-close sessions (Jul 3, Black Friday, Dec 24)."""
-    if not _is_trading_day(d):
-        return False
-    if d.month == 12 and d.day == 24:
-        return True
-    if d.month == 11 and d.weekday() == 4 and 23 <= d.day <= 29:
-        return True
-    if d.month == 7 and d.day == 3:
-        return True
-    return False
+_is_trading_day = is_nyse_trading_day
+_is_nyse_half_day = is_nyse_half_day
 
 
 def _compute_variance_time_years(now_et: datetime, exp_date: date, settlement: str) -> float:

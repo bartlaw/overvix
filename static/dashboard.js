@@ -8198,13 +8198,23 @@ function updateOvervixArtifactUI(activeOv, vixPtChg) {
     const np = cal.n_30d_prev;
     const nc = cal.n_30d;
     const dn = cal.delta_n_30d;
-    popNDays.textContent = (typeof np === 'number' && typeof nc === 'number')
-      ? `30D Trd: ${np} → ${nc} (${dn >= 0 ? '+' : ''}${dn}d)`
-      : '30D Trd: -- → --';
+    const evp = cal.eff_var_30d_prev;
+    const evc = cal.eff_var_30d;
+    const dev = cal.delta_eff_var_30d;
+    if (typeof evp === 'number' && typeof evc === 'number') {
+      const dStr = (typeof dev === 'number') ? `${dev >= 0 ? '+' : ''}${dev.toFixed(2)}v` : '--';
+      popNDays.textContent = `30D Var-T: ${evp.toFixed(2)} → ${evc.toFixed(2)} (${dStr})`;
+      popNDays.title = `Unified Var-T 30D effective days (w_off=0.08, half-day=0.65) · Raw Trd: ${np ?? '--'} → ${nc ?? '--'} (${typeof dn === 'number' ? (dn >= 0 ? '+' : '') + dn + 'd' : '--'})`;
+    } else {
+      popNDays.textContent = (typeof np === 'number' && typeof nc === 'number')
+        ? `30D Trd: ${np} → ${nc} (${dn >= 0 ? '+' : ''}${dn}d)`
+        : '30D Var-T: -- → --';
+    }
   }
   if (popLambda) {
     const lam = cal.lambda_empirical;
     popLambda.textContent = (typeof lam === 'number') ? `λ=${lam.toFixed(2)}` : 'λ=--';
+    popLambda.title = 'Empirical calendar drift factor calibrated on Var-T clock (w_off=0.08, w_half=0.65)';
   }
   if (btnToggleMode) {
     const isClean = (calMode === 'calendar_clean');

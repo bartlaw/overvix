@@ -15,8 +15,16 @@ import numpy as np
 import pandas as pd
 
 
-WEEKEND_WEIGHT_REF = 0.30
-DEFAULT_LAMBDA_EMPIRICAL = 0.85
+# Unified Variance-Weighted Time Clock constants (shared with term_structure_engine.py)
+W_RTH = 0.70
+W_ON = 0.30
+W_OFF = 0.08
+W_HALF = W_ON + 0.50 * W_RTH  # 0.65 (Overnight + half RTH to 13:00 ET close)
+EFF_DAYS_PER_YEAR = 252.0 + 113.25 * W_OFF  # ~261.06 eff. days/yr
+
+WEEKEND_WEIGHT_REF = W_OFF
+HALF_DAY_WEIGHT_REF = W_HALF
+DEFAULT_LAMBDA_EMPIRICAL = 0.55  # Scaled to W_OFF=0.08 basis (equivalent physical prior to 0.85 at w=0.30)
 DEFAULT_BETA_VIX3M = 0.55
 
 
@@ -160,33 +168,74 @@ def count_trading_days_30d(as_of: date) -> int:
     return count
 
 
+def is_nyse_half_day(d: date) -> bool:
+    """True for weekday NYSE 13:00 ET early-close sessions (Jul 3, Black Friday, Dec 24)."""
+    if not is_nyse_trading_day(d):
+        return False
+    if d.month == 12 and d.day == 24:
+        return True
+    if d.month == 11 and d.weekday() == 4 and 23 <= d.day <= 29:
+        return True
+    if d.month == 7 and d.day == 3:
+        return True
+    return False
+
+
+@lru_cache(maxsize=4096)
+def count_effective_var_days_30d(as_of: date) -> float:
+    """
+    Sum Var-T effective variance-days inside (as_of, as_of + 30 calendar days]:
+      - Full NYSE trading day = 1.00
+      - NYSE 13:00 ET half-day (Jul 3, Black Friday, Dec 24) = W_HALF (0.65)
+      - Weekend / NYSE holiday = W_OFF (0.08)
+    """
+    total = 0.0
+    for offset in range(1, 31):
+        cur = as_of + timedelta(days=offset)
+        if is_nyse_half_day(cur):
+            total += W_HALF
+        elif is_nyse_trading_day(cur):
+            total += 1.0
+        else:
+            total += W_OFF
+    return round(total, 4)
+
+
 def calendar_unit_move(
     prior_vix: float,
     n_curr: int,
     n_prev: int,
     weekend_weight: float = WEEKEND_WEIGHT_REF,
+    eff_curr: Optional[float] = None,
+    eff_prev: Optional[float] = None,
 ) -> float:
     """
     Theoretical mechanical VIX point shift when rolling from prior session's
-    30-calendar-day trading-day count (n_prev) to current session (n_curr).
+    30-calendar-day variance-time horizon (eff_prev) to current session (eff_curr).
     """
     if prior_vix is None or not math.isfinite(prior_vix) or prior_vix <= 0:
         return 0.0
+    if eff_curr is not None and eff_prev is not None:
+        e_prev = float(eff_prev)
+        e_curr = float(eff_curr)
+        if abs(e_curr - e_prev) < 1e-9 or e_prev <= 0 or e_curr <= 0:
+            return 0.0
+        return float(prior_vix) * (math.sqrt(e_curr / e_prev) - 1.0)
     if n_curr == n_prev:
         return 0.0
     w = max(0.0, min(1.0, float(weekend_weight)))
-    eff_prev = float(n_prev) + w * float(30 - n_prev)
-    eff_curr = float(n_curr) + w * float(30 - n_curr)
-    if eff_prev <= 0 or eff_curr <= 0:
+    eff_prev_v = float(n_prev) + w * float(30 - n_prev)
+    eff_curr_v = float(n_curr) + w * float(30 - n_curr)
+    if eff_prev_v <= 0 or eff_curr_v <= 0:
         return 0.0
-    return float(prior_vix) * (math.sqrt(eff_curr / eff_prev) - 1.0)
+    return float(prior_vix) * (math.sqrt(eff_curr_v / eff_prev_v) - 1.0)
 
 
 def classify_session_calendar_context(
     session_date: Union[date, datetime, str],
     prior_session_date: Optional[Union[date, datetime, str]] = None,
 ) -> Dict[str, Any]:
-    """Classify session calendar transitions (Monday roll, Friday bleed, holidays)."""
+    """Classify session calendar transitions (Monday roll, Friday bleed, holidays, half-days)."""
     d = _coerce_date(session_date)
     if d is None:
         return {
@@ -197,6 +246,12 @@ def classify_session_calendar_context(
             "n_30d": 21,
             "n_30d_prev": 21,
             "delta_n_30d": 0,
+            "eff_var_30d": 21.24,
+            "eff_var_30d_prev": 21.24,
+            "delta_eff_var_30d": 0.0,
+            "is_half_day": False,
+            "weekend_weight_ref": W_OFF,
+            "half_day_weight_ref": W_HALF,
             "session_tag": "NORMAL",
         }
 
@@ -210,6 +265,10 @@ def classify_session_calendar_context(
     n_curr = count_trading_days_30d(d)
     n_prev = count_trading_days_30d(prior_d)
     delta_n = int(n_curr - n_prev)
+
+    eff_curr = round(count_effective_var_days_30d(d), 2)
+    eff_prev = round(count_effective_var_days_30d(prior_d), 2)
+    delta_eff = round(eff_curr - eff_prev, 2)
 
     if gap_from_prior >= 4 or gap_from_prior == 2:
         session_tag = "POST-HOLIDAY"
@@ -230,6 +289,12 @@ def classify_session_calendar_context(
         "n_30d": n_curr,
         "n_30d_prev": n_prev,
         "delta_n_30d": delta_n,
+        "eff_var_30d": eff_curr,
+        "eff_var_30d_prev": eff_prev,
+        "delta_eff_var_30d": delta_eff,
+        "is_half_day": is_nyse_half_day(d),
+        "weekend_weight_ref": W_OFF,
+        "half_day_weight_ref": W_HALF,
         "session_tag": session_tag,
     }
 
@@ -249,7 +314,8 @@ def fit_calendar_vix_effect(
         "lambda_empirical": round(float(prior_lambda), 3),
         "beta_vix3m": round(DEFAULT_BETA_VIX3M, 3),
         "sample_days": 0,
-        "weekend_weight_ref": WEEKEND_WEIGHT_REF,
+        "weekend_weight_ref": W_OFF,
+        "half_day_weight_ref": W_HALF,
     }
     if df_daily is None or not isinstance(df_daily, pd.DataFrame) or df_daily.empty:
         return default_out
@@ -301,7 +367,9 @@ def fit_calendar_vix_effect(
 
         n_curr = count_trading_days_30d(d_curr)
         n_prev = count_trading_days_30d(d_prev)
-        cal_unit = calendar_unit_move(v_prev, n_curr, n_prev, WEEKEND_WEIGHT_REF)
+        eff_curr = count_effective_var_days_30d(d_curr)
+        eff_prev = count_effective_var_days_30d(d_prev)
+        cal_unit = calendar_unit_move(v_prev, n_curr, n_prev, W_OFF, eff_curr=eff_curr, eff_prev=eff_prev)
         rows_x.append([1.0, spx_pct, cal_unit])
         rows_y.append(vix_pt)
 
@@ -335,7 +403,8 @@ def fit_calendar_vix_effect(
         "lambda_empirical": round(lam, 3),
         "beta_vix3m": round(beta_v3m, 3),
         "sample_days": int(sample_days),
-        "weekend_weight_ref": WEEKEND_WEIGHT_REF,
+        "weekend_weight_ref": W_OFF,
+        "half_day_weight_ref": W_HALF,
     }
 
 
@@ -352,12 +421,21 @@ def estimate_calendar_adjustment(
         lam = max(0.0, min(1.5, float(cal_params["lambda_empirical"])))
 
     p_vix = float(prior_vix) if (prior_vix is not None and math.isfinite(float(prior_vix))) else 0.0
-    unit_pts = calendar_unit_move(p_vix, ctx["n_30d"], ctx["n_30d_prev"], WEEKEND_WEIGHT_REF)
+    unit_pts = calendar_unit_move(
+        p_vix,
+        ctx["n_30d"],
+        ctx["n_30d_prev"],
+        W_OFF,
+        eff_curr=ctx.get("eff_var_30d"),
+        eff_prev=ctx.get("eff_var_30d_prev"),
+    )
     cal_pts = round(lam * unit_pts, 2)
 
     is_artifact_window = bool(
         ctx["gap_from_prior"] >= 2
         or ctx["gap_to_next"] >= 3
+        or ctx.get("is_half_day")
+        or abs(ctx.get("delta_eff_var_30d", 0.0)) >= 0.30
         or abs(cal_pts) >= 0.25
     )
 
