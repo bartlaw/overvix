@@ -8298,15 +8298,96 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
 
         now_utc = datetime.now(timezone.utc)
         now_et = now_utc.astimezone(ET_TZ)
+
+        rem_dtes: Dict[str, float] = {}
+        live_req_legs: List[Dict[str, Any]] = []
+        for leg_r in legs_raw:
+            lid = leg_r.get("id")
+            exp_s = str(leg_r.get("exp") or leg_r.get("iso_date") or "").replace("-", "").strip()[:8]
+            tc = str(leg_r.get("trading_class") or "SPXW").upper()
+            rem = _calc_leg_rem_dte_et(exp_s, tc, now_et)
+            rem_dtes[lid] = rem
+            if rem > 0 and len(exp_s) == 8 and exp_s.isdigit():
+                live_req_legs.append({
+                    "id": lid,
+                    "exp": exp_s,
+                    "trading_class": tc,
+                    "strike": float(leg_r.get("strike") or 0.0),
+                    "right": str(leg_r.get("right") or "C").upper()[:1],
+                })
+
+        quotes_map: Dict[str, Dict[str, Any]] = {}
+        spot_ref: Optional[float] = None
+        warnings_list: List[str] = []
+        if live_req_legs:
+            try:
+                q_res = await fetch_custom_option_quotes(state.ib, live_req_legs)
+                if q_res.get("status") == "ok":
+                    quotes_map = q_res.get("quotes") or {}
+                    spot_ref = q_res.get("spot_ref")
+                else:
+                    warnings_list.append(q_res.get("detail") or "IBKR offline — kept calculator entry prices")
+            except Exception as qe:
+                warnings_list.append(f"Live entry mark failed ({qe}) — kept calculator entry prices")
+
+        live_priced_count = 0
+        init_snap_legs: List[Dict[str, Any]] = []
+        for leg_r in legs_raw:
+            lid = leg_r.get("id")
+            q = quotes_map.get(lid) or {}
+            q_mid = q.get("mid")
+            if not q.get("error") and isinstance(q_mid, (int, float)) and q_mid >= 0:
+                px = round(float(q_mid), 4)
+                leg_r["entry_price"] = px
+                leg_r["entry_price_source"] = "ibkr"
+                if isinstance(q.get("iv"), (int, float)) and q["iv"] > 0:
+                    leg_r["entry_iv"] = round(float(q["iv"]), 2)
+                if rem_dtes.get(lid, 0.0) > 0:
+                    leg_r["entry_dte"] = round(rem_dtes[lid], 3)
+                if isinstance(q.get("strike"), (int, float)) and q["strike"] > 0 and abs(float(q["strike"]) - float(leg_r["strike"])) > 0.01:
+                    warnings_list.append(f"Snapped {int(round(float(leg_r['strike'])))}→{int(round(float(q['strike'])))}{leg_r['right']}")
+                    leg_r["strike"] = float(q["strike"])
+                init_snap_legs.append({
+                    "id": lid,
+                    "mid": px,
+                    "bid": round(float(q["bid"]), 4) if isinstance(q.get("bid"), (int, float)) else None,
+                    "ask": round(float(q["ask"]), 4) if isinstance(q.get("ask"), (int, float)) else None,
+                    "iv": round(float(leg_r["entry_iv"]), 2),
+                    "delta": round(float(q["delta"]), 3) if isinstance(q.get("delta"), (int, float)) else None,
+                    "dte_rem": round(float(leg_r["entry_dte"]), 3),
+                    "expired": False,
+                    "source": "ibkr",
+                })
+                live_priced_count += 1
+            else:
+                if q.get("error"):
+                    warnings_list.append(q["error"])
+                init_snap_legs.append({
+                    "id": lid,
+                    "mid": round(float(leg_r["entry_price"]), 4),
+                    "bid": None,
+                    "ask": None,
+                    "iv": round(float(leg_r["entry_iv"]), 2),
+                    "delta": None,
+                    "dte_rem": round(float(leg_r["entry_dte"]), 3),
+                    "expired": False,
+                    "source": leg_r.get("entry_price_source") or "theo",
+                })
+
         all_dtes = [float(l["entry_dte"]) for l in legs_raw]
         front_dtes = [float(l["entry_dte"]) for l in legs_raw if l.get("bucket") == "front"]
         back_dtes = [float(l["entry_dte"]) for l in legs_raw if l.get("bucket") == "back"]
 
-        entry_debit_pts = float(req.entry_debit_pts)
+        if live_priced_count > 0:
+            entry_debit_pts = sum(int(l["side"]) * int(l["ratio"]) * float(l["entry_price"]) for l in legs_raw)
+        else:
+            entry_debit_pts = float(req.entry_debit_pts)
+        entry_spot = round(float(spot_ref), 2) if (isinstance(spot_ref, (int, float)) and spot_ref > 0) else round(float(req.entry_spot), 2)
+
         init_snap = {
             "ts_utc": now_utc.isoformat(),
             "as_of_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
-            "spot": round(float(req.entry_spot), 2),
+            "spot": entry_spot,
             "spread_val_pts": round(entry_debit_pts, 4),
             "pnl_pts": 0.0,
             "pnl_usd": 0.0,
@@ -8314,20 +8395,7 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
             "front_dte_rem": round(min(front_dtes) if front_dtes else min(all_dtes), 3),
             "back_dte_rem": round(max(back_dtes) if back_dtes else max(all_dtes), 3),
             "source": "entry",
-            "legs": [
-                {
-                    "id": l["id"],
-                    "mid": round(float(l["entry_price"]), 4),
-                    "bid": None,
-                    "ask": None,
-                    "iv": round(float(l["entry_iv"]), 2),
-                    "delta": None,
-                    "dte_rem": round(float(l["entry_dte"]), 3),
-                    "expired": False,
-                    "source": l.get("entry_price_source") or "theo",
-                }
-                for l in legs_raw
-            ],
+            "legs": init_snap_legs,
         }
 
         trade = {
@@ -8344,7 +8412,7 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
             "qty": qty,
             "created_at_utc": now_utc.isoformat(),
             "created_at_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
-            "entry_spot": round(float(req.entry_spot), 2),
+            "entry_spot": entry_spot,
             "entry_debit_pts": round(entry_debit_pts, 4),
             "entry_debit_usd": round(entry_debit_pts * 100.0 * qty, 2),
             "entry_greeks": req.entry_greeks or {},
@@ -8362,6 +8430,9 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
             "trade": trade,
             "trades": sorted_trades,
             "open_count": _count_open_trades(sorted_trades),
+            "entry_priced_live": (live_priced_count == len(legs_raw) and live_priced_count > 0),
+            "live_priced_count": live_priced_count,
+            "warnings": warnings_list,
         })
     except Exception as ex:
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})

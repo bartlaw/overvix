@@ -2038,7 +2038,12 @@
     sc.longDTE = +Math.max(0.1, bRem).toFixed(2);
 
     const lastSnap = (trade.snapshots && trade.snapshots.length) ? trade.snapshots[trade.snapshots.length - 1] : null;
-    const hasFreshIbkr = !!(lastSnap && lastSnap.source && lastSnap.source !== 'entry');
+    const hasFreshIbkr = !!(
+      lastSnap && (
+        (lastSnap.source && lastSnap.source !== 'entry') ||
+        (Array.isArray(lastSnap.legs) && lastSnap.legs.some((sl) => sl && sl.source === 'ibkr' && typeof sl.mid === 'number'))
+      )
+    );
     const isCustomTrade = trade.mode === 'custom' || (sc.mode !== 'double' && (legs.length !== 2 || legs.some((l) => (l.ratio || 1) > 1)));
 
     if (sc.mode === 'double') {
@@ -2205,10 +2210,11 @@
     }
 
     const draft = _buildCurrentSpreadTradePayload(defName, '');
+    const needsLiveMids = Array.isArray(draft.legs) && draft.legs.some((l) => l.entry_price_source !== 'mid');
     document.getElementById('sc-tws-drawer')?.classList.add('hidden');
     _setVal('sc-save-name', defName);
     _setVal('sc-save-notes', '');
-    _setText('sc-save-preview', `Entry Cost: ${fmtCostDollar(draft.entry_debit_pts * MULTIPLIER * sc.qty)} (${draft.entry_debit_pts.toFixed(2)} pts × ${sc.qty}) @ SPX ${sc.spot.toFixed(2)}`);
+    _setText('sc-save-preview', `Entry Cost: ${fmtCostDollar(draft.entry_debit_pts * MULTIPLIER * sc.qty)} (${draft.entry_debit_pts.toFixed(2)} pts × ${sc.qty}) @ SPX ${sc.spot.toFixed(2)}${needsLiveMids ? ' · locks live IBKR mids on Save' : ''}`);
     document.getElementById('sc-save-error')?.classList.add('hidden');
     drawer.classList.remove('hidden');
     document.getElementById('sc-save-name')?.focus();
@@ -2493,7 +2499,11 @@
       return;
     }
     const payload = _buildCurrentSpreadTradePayload(name, (notesEl?.value || '').trim());
-    if (btn) btn.disabled = true;
+    const origBtnText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Fetching IBKR Entry...';
+    }
     try {
       const resp = await fetch('/api/spread-trades', {
         method: 'POST',
@@ -2507,7 +2517,22 @@
       _tb()?.syncTrades(data.trades, { updatedTradeId: data.trade?.id });
       document.getElementById('sc-save-drawer')?.classList.add('hidden');
       if (data.trade) {
+        if (typeof data.trade.entry_spot === 'number' && data.trade.entry_spot > 0) {
+          sc.spot = data.trade.entry_spot;
+        }
         loadTradeIntoTracker(data.trade);
+        const stEl = document.getElementById('sc-trk-action-status');
+        if (stEl) {
+          if (data.warnings && data.warnings.length) {
+            stEl.textContent = `Saved (${data.warnings[0]})`;
+            stEl.className = 'text-[10px] sc-mono-num text-amber-300 mr-1';
+            stEl.classList.remove('hidden');
+          } else if (data.entry_priced_live) {
+            stEl.textContent = 'Saved @ live IBKR mids';
+            stEl.className = 'text-[10px] sc-mono-num text-emerald-300 mr-1';
+            stEl.classList.remove('hidden');
+          }
+        }
       }
     } catch (err) {
       if (errEl) {
@@ -2515,7 +2540,10 @@
         errEl.classList.remove('hidden');
       }
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origBtnText || 'Save Trade';
+      }
     }
   }
 

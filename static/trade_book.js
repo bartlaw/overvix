@@ -166,6 +166,12 @@
     const snaps = Array.isArray(trade.snapshots) ? trade.snapshots : [];
     const lastSnap = snaps.length ? snaps[snaps.length - 1] : null;
     const hasPostSnap = !!(lastSnap && lastSnap.source && lastSnap.source !== 'entry');
+    const hasIbkrLegAnchor = !!(
+      lastSnap &&
+      Array.isArray(lastSnap.legs) &&
+      lastSnap.legs.some((sl) => sl && sl.source === 'ibkr' && typeof sl.mid === 'number')
+    );
+    const hasAnchorSnap = hasPostSnap || hasIbkrLegAnchor;
     const snapLegById = {};
     if (lastSnap && Array.isArray(lastSnap.legs)) {
       lastSnap.legs.forEach((sl) => { if (sl && sl.id) snapLegById[sl.id] = sl; });
@@ -182,11 +188,11 @@
     let anyExpired = false;
     let srcLabel = hasPostSnap
       ? `Est from ${String(lastSnap.source || 'IBKR').toUpperCase()} (${lastSnap.as_of_et || '--'})`
-      : 'Live BSM Curve Est';
+      : (hasIbkrLegAnchor ? `Est from IBKR Entry (${lastSnap.as_of_et || '--'})` : 'Live BSM Curve Est');
 
     const spotMovePct = entrySpot > 0 ? ((refSpot - entrySpot) / entrySpot) * 100 : 0;
-    const snapAgeMin = hasPostSnap && lastSnap.ts_utc ? (Date.now() - Date.parse(lastSnap.ts_utc)) / 60000 : Infinity;
-    const exactSnapMatch = hasPostSnap && snapAgeMin <= 5 && Math.abs(refSpot - Number(lastSnap.spot || refSpot)) <= 1.2;
+    const snapAgeMin = hasAnchorSnap && lastSnap.ts_utc ? (Date.now() - Date.parse(lastSnap.ts_utc)) / 60000 : Infinity;
+    const exactSnapMatch = hasAnchorSnap && snapAgeMin <= 5 && Math.abs(refSpot - Number(lastSnap.spot || refSpot)) <= 1.2;
 
     const legMarks = legs.map((leg) => {
       const remDte = computeRemainingDte(leg.iso_date, leg.settlement);
@@ -196,7 +202,7 @@
       if (leg.bucket === 'back' && (backRem === null || remDte > backRem)) backRem = remDte;
 
       const sLeg = snapLegById[leg.id];
-      const curIv = (hasPostSnap && sLeg && typeof sLeg.iv === 'number' && sLeg.iv > 0) ? sLeg.iv : Number(leg.entry_iv || 18);
+      const curIv = (hasAnchorSnap && sLeg && typeof sLeg.iv === 'number' && sLeg.iv > 0) ? sLeg.iv : Number(leg.entry_iv || 18);
       const entryDte = Math.max(0, Number(leg.entry_dte || 0));
       const entryIv = Number(leg.entry_iv || curIv);
 
@@ -208,7 +214,7 @@
       let markPx = p3;
       if (remDte <= 0) {
         markPx = _legPriceAt(refSpot, leg, 0, 0);
-      } else if (hasPostSnap && sLeg && typeof sLeg.mid === 'number' && sLeg.source === 'ibkr') {
+      } else if (hasAnchorSnap && sLeg && typeof sLeg.mid === 'number' && sLeg.source === 'ibkr') {
         const snapDte = Math.max(0.001, Number(sLeg.dte_rem || remDte));
         const bsmAtSnap = _legPriceAt(Number(lastSnap.spot || refSpot), leg, snapDte, curIv);
         markPx = Math.max(0, Number(sLeg.mid) + (p3 - bsmAtSnap));
@@ -229,7 +235,9 @@
 
     if (exactSnapMatch && !anyExpired) {
       liveSpreadValPts = Number(lastSnap.spread_val_pts);
-      srcLabel = `${String(lastSnap.source || 'IBKR').toUpperCase()} @ ${lastSnap.as_of_et || '--'}`;
+      srcLabel = hasPostSnap
+        ? `${String(lastSnap.source || 'IBKR').toUpperCase()} @ ${lastSnap.as_of_et || '--'}`
+        : `IBKR ENTRY @ ${lastSnap.as_of_et || '--'}`;
     } else if (anyExpired && trade.status === 'open') {
       srcLabel = `${srcLabel} · Front Expired`;
     }
