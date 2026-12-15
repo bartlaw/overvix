@@ -246,7 +246,9 @@
       });
     });
 
-    const pickedRows = [];
+    const extraPickedRows = [];
+    const allPickedRefs = [];
+    const normExp8 = (s) => String(s || '').replace(/\D/g, '').slice(0, 8);
     const extSlots = Array.isArray(state.externalExpirySlots) ? state.externalExpirySlots : [];
     extSlots.forEach((slot, idx) => {
       const d = slot && slot.data ? slot.data : null;
@@ -261,10 +263,17 @@
       const dte = Math.max(0.25, dteRaw);
       let varFactor = 1.0;
       let varDays = dte;
-      if (isFinitePos(d.t_cal) && isFinitePos(d.t_var)) {
-        const rawFac = Math.sqrt(Number(d.t_cal) / Number(d.t_var));
+      const ptObj = (slot && slot.pt) ? slot.pt : null;
+      const tCalVal = (ptObj && isFinitePos(ptObj.t_cal))
+        ? Number(ptObj.t_cal)
+        : (isFinitePos(d.t_cal) ? Number(d.t_cal) : null);
+      const tVarVal = (ptObj && isFinitePos(ptObj.t_var))
+        ? Number(ptObj.t_var)
+        : (isFinitePos(d.t_var) ? Number(d.t_var) : null);
+      if (tCalVal !== null && tVarVal !== null) {
+        const rawFac = Math.sqrt(tCalVal / tVarVal);
         if (useVar) varFactor = Math.max(0.45, Math.min(1.35, rawFac));
-        varDays = Number(d.t_var) * 261.06;
+        varDays = tVarVal * 261.06;
       }
       const putIv = putIvRaw * varFactor;
       const atmIv = atmIvRaw * varFactor;
@@ -274,6 +283,25 @@
       const expStr = slot.exp || '';
       const isoStr = d.iso_date || slot.iso_date || '';
       const shortDate = fmtShortExpDate(expStr, isoStr);
+      const pickSub = shortDate ? `${pickTag} ${shortDate}` : pickTag;
+
+      const pickExp8 = normExp8(expStr || isoStr);
+      const matchedBase = baseRows.find((r) => {
+        if (!r || r.pickTag) return false;
+        const baseExp8 = normExp8(r.expiration);
+        if (pickExp8 && baseExp8 && pickExp8 === baseExp8) return true;
+        if (r.key === 'd30' && r.isConstant && dteRaw === 30) return true;
+        return false;
+      });
+      if (matchedBase) {
+        matchedBase.pickTag = pickTag;
+        matchedBase.pickKey = slot.key;
+        matchedBase.slotRef = slot;
+        matchedBase.pickSub = pickSub;
+        allPickedRefs.push(matchedBase);
+        return;
+      }
+
       const rawRrRaw = isFiniteNum(smile.raw_rr) ? Number(smile.raw_rr) : (putIvRaw - callIvRaw);
       const rawRr = useVar ? (putIv - callIv) : rawRrRaw;
       const normRr = isFiniteNum(smile.norm_rr) ? Number(smile.norm_rr) : (atmIvRaw > 0 ? rawRrRaw / atmIvRaw : null);
@@ -286,14 +314,15 @@
       const put10IvRaw = (isFinitePos(smile.put10_iv) && smile.put10_liquid !== false) ? Number(smile.put10_iv) : null;
       const call10IvRaw = (isFinitePos(smile.call10_iv) && smile.call10_liquid !== false) ? Number(smile.call10_iv) : null;
 
-      pickedRows.push({
+      const pickedRow = {
         key: `pick_${slot.key}`,
         isPicked: true,
         pickTag,
         pickKey: slot.key,
         slotRef: slot,
         label: `${dteRaw}D`,
-        sub: shortDate ? `${pickTag} ${shortDate}` : pickTag,
+        sub: pickSub,
+        pickSub,
         dte,
         dteDisplay: dteRaw,
         varDays,
@@ -319,10 +348,12 @@
         put10IvRaw,
         call10IvRaw,
         rawRr10d: isFiniteNum(smile.raw_rr_10d) ? Number(smile.raw_rr_10d) * varFactor : null,
-      });
+      };
+      extraPickedRows.push(pickedRow);
+      allPickedRefs.push(pickedRow);
     });
 
-    const rows = [...baseRows, ...pickedRows].sort((a, b) => (
+    const rows = [...baseRows, ...extraPickedRows].sort((a, b) => (
       (a.dte - b.dte) || ((a.isPicked ? 1 : 0) - (b.isPicked ? 1 : 0))
     ));
 
@@ -347,9 +378,9 @@
         bf: a.butterfly - b.butterfly,
       });
     }
-    if (pickedRows.length === 2) {
-      const pA = pickedRows.find((r) => r.pickTag === 'A') || pickedRows[0];
-      const pB = pickedRows.find((r) => r.pickTag === 'B') || pickedRows[1];
+    if (allPickedRefs.length === 2) {
+      const pA = allPickedRefs.find((r) => r.pickTag === 'A') || allPickedRefs[0];
+      const pB = allPickedRefs.find((r) => r.pickTag === 'B') || allPickedRefs[1];
       spreads.push({
         label: 'Picked A–B',
         isPickedSpread: true,
@@ -364,8 +395,8 @@
     return {
       rows,
       baseRows,
-      pickedCount: pickedRows.length,
-      pickedTags: pickedRows.map((r) => r.pickTag),
+      pickedCount: allPickedRefs.length,
+      pickedTags: allPickedRefs.map((r) => r.pickTag),
       spreads,
       useVarTime: useVar,
       isGth,
@@ -1016,16 +1047,16 @@
     state.lastRenderedRows = rows;
     state.lastRenderedX = xVals;
     const xTickText = rows.map((r) => {
-      if (r.isPicked) {
+      if (r.pickTag) {
         const tagClr = r.pickTag === 'B' ? '#fbbf24' : '#22d3ee';
-        return `<b style="color:${tagClr}">${r.label}</b><br><span style="font-size:8.5px;color:${tagClr};font-weight:700">${r.sub}</span>`;
+        return `<b style="color:${tagClr}">${r.label}</b><br><span style="font-size:8.5px;color:${tagClr};font-weight:700">${r.pickSub || r.sub}</span>`;
       }
       return `<b>${r.label}</b><br><span style="font-size:8.5px;color:#64748b">${r.sub}</span>`;
     });
 
     const pickColorFor = (r) => (r.pickTag === 'B' ? '#fbbf24' : '#22d3ee');
     const mkMarkerStyle = (r, baseClr, baseSize) => (
-      r.isPicked
+      r.pickTag
         ? { symbol: 'diamond', size: baseSize + 2, color: baseClr, lineClr: pickColorFor(r), lineW: 2 }
         : { symbol: 'circle', size: baseSize, color: baseClr, lineClr: '#0b0f19', lineW: 1.5 }
     );
@@ -1045,7 +1076,7 @@
     const pickedShapes = [];
     const pickedBadgeAnns = [];
     rows.forEach((r, idx) => {
-      if (!r.isPicked) return;
+      if (!r.pickTag) return;
       const clr = r.pickTag === 'B' ? 'rgba(251, 191, 36, 0.55)' : 'rgba(34, 211, 238, 0.55)';
       const txtClr = r.pickTag === 'B' ? '#fbbf24' : '#22d3ee';
       const xPos = xVals[idx];
@@ -1132,7 +1163,9 @@
         : '';
       return [
         r.key,
-        r.isConstant ? '30D Const' : (r.isPicked ? `${r.pickTag} · ${fmtMaturity(r.expiration, r.dteDisplay)}` : fmtMaturity(r.expiration, r.dteDisplay)),
+        r.isConstant
+          ? (r.pickTag ? `${r.pickTag} · 30D Const` : '30D Const')
+          : (r.pickTag ? `${r.pickTag} · ${fmtMaturity(r.expiration, r.dteDisplay)}` : fmtMaturity(r.expiration, r.dteDisplay)),
         `${r.putIv.toFixed(2)}%`,
         `${r.atmIv.toFixed(2)}%`,
         `${r.callIv.toFixed(2)}%`,
@@ -1390,7 +1423,7 @@
       .then(() => bindPlotClick(ivEl));
 
     if (els['eq-ribbon-iv-meta']) {
-      const dteSummary = rows.map((r) => `${r.isPicked ? `[${r.pickTag}]${r.label}` : r.label}:${r.isPicked ? r.dteDisplay : r.dte}d`).join(' · ');
+      const dteSummary = rows.map((r) => `${r.pickTag ? `[${r.pickTag}]${r.label}` : r.label}:${r.isPicked ? r.dteDisplay : r.dte}d`).join(' · ');
       const spotStr = surface.refSpot ? ` · Ref ${surface.refSpot.toFixed(0)}` : '';
       const ghostSuffix = hasGhost
         ? ` · Ghost: ${ghost.label}`
