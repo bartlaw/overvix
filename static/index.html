@@ -46,8 +46,10 @@
 </head>
 <body class="bg-[#080c14] text-slate-100 min-h-screen flex flex-col antialiased selection:bg-cyan-500 selection:text-black">
 
+  <!-- STICKY TOP CHROME (Header + Historical Banner + Master Confluence Bar) -->
+  <div id="sticky-top-chrome" class="sticky top-0 z-40">
   <!-- TOP HEADER -->
-  <header class="border-b border-slate-800 bg-[#0c1220]/90 backdrop-blur sticky top-0 z-40">
+  <header class="relative z-20 border-b border-slate-800 bg-[#0c1220]/95 backdrop-blur">
     <div class="max-w-[1720px] w-full mx-auto px-4 py-2 flex items-center justify-between gap-2">
       
       <!-- Left: Brand & Ultra-Compact Session Replay Controls (Option B) -->
@@ -248,7 +250,7 @@
   </div>
 
   <!-- MASTER CONFLUENCE BANNER -->
-  <div class="bg-[#090e1a] border-b border-slate-800/80">
+  <div id="master-confluence-bar" class="relative z-10 bg-[#090e1a]/95 backdrop-blur border-b border-slate-800/80 shadow-md shadow-black/30">
     <div class="max-w-[1720px] mx-auto px-4 py-2">
       <div id="confluence-banner" class="flex items-center justify-between px-4 py-2.5 rounded-lg bg-slate-900 border border-slate-800 transition duration-300">
         <div class="flex flex-wrap items-center gap-2">
@@ -329,7 +331,7 @@
           </div>
 
           <!-- GLOBAL SAVED TRADES BOOK POPOVER -->
-          <div id="popover-trade-book" class="hidden absolute right-0 top-full mt-2 w-[580px] max-w-[94vw] max-h-[82vh] overflow-y-auto bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl p-3.5 z-40 text-xs backdrop-blur-md">
+          <div id="popover-trade-book" class="hidden absolute right-0 top-full mt-2 w-[580px] max-w-[94vw] max-h-[78vh] overflow-y-auto bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl p-3.5 z-40 text-xs backdrop-blur-md">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5 mb-2.5">
               <div class="flex items-center gap-2">
                 <h4 class="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
@@ -357,7 +359,7 @@
           </div>
 
           <!-- UNIFIED VOL PLAYBOOK RADAR POPOVER (SPX-Only) -->
-          <div id="popover-vol-playbook" class="hidden absolute right-0 top-full mt-2 w-[560px] max-w-[94vw] max-h-[82vh] overflow-y-auto bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl p-3.5 z-40 text-xs backdrop-blur-md">
+          <div id="popover-vol-playbook" class="hidden absolute right-0 top-full mt-2 w-[560px] max-w-[94vw] max-h-[78vh] overflow-y-auto bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl p-3.5 z-40 text-xs backdrop-blur-md">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2 mb-2.5">
               <div>
                 <h4 class="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
@@ -439,6 +441,7 @@
       </div>
     </div>
   </div>
+  </div><!-- /#sticky-top-chrome -->
 
   <!-- MAIN DASHBOARD CONTENT -->
   <main class="flex-1 max-w-[1720px] w-full mx-auto p-4 space-y-4">
@@ -1474,12 +1477,12 @@
         <div class="ml-auto flex flex-wrap items-center gap-1.5 flex-shrink-0">
           <!-- Overlay Toggles -->
           <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800 text-[11px] font-medium">
-            <button id="btn-optts-0dte" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-teal-300 transition cursor-pointer whitespace-nowrap" title="Toggle 0DTE expiration point on chart and Front IV HUD (off by default)">+ 0DTE</button>
-            <button id="btn-optts-prev" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-cyan-300 transition cursor-pointer whitespace-nowrap" title="Overlay Prior Close ATM IV &amp; FIV snapshot (when available)">+ Prev Close</button>
-            <button id="btn-optts-base" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-violet-500/85 text-white shadow-sm transition cursor-pointer whitespace-nowrap" title="Overlay smoothed Ex-Event Base ATM Curve (Tier-1 catalyst variance stripped)">+ Base Curve</button>
-            <button id="btn-optts-fwdmove" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-yellow-400/85 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Overlay daily &amp; weekly Interval Forward Move background bars (Base Move + Catalyst Premium; weekend/holiday &amp; short-week gaps hatched)">+ Fwd Move</button>
-            <button id="btn-optts-callouts" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-amber-500/90 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Toggle Tier-1 catalyst &amp; earnings callouts above FIV peaks">+ Callouts</button>
-            <button id="btn-optts-event-labels" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-sky-500/90 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Toggle vertical macro &amp; catalyst event labels along the bottom of the chart">+ Event Labels</button>
+            <button id="btn-optts-0dte" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-teal-300 transition cursor-pointer whitespace-nowrap" title="Toggle 0DTE expiration point on chart and Front IV HUD (off by default)">0DTE</button>
+            <button id="btn-optts-prev" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-cyan-300 transition cursor-pointer whitespace-nowrap" title="Overlay Prior Close ATM IV &amp; FIV snapshot (when available)">Prev Close</button>
+            <button id="btn-optts-base" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-violet-500/85 text-white shadow-sm transition cursor-pointer whitespace-nowrap" title="Overlay smoothed Ex-Event Base ATM Curve (Tier-1 catalyst variance stripped)">Base Curve</button>
+            <button id="btn-optts-fwdmove" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-yellow-400/85 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Overlay daily &amp; weekly Interval Forward Move background bars (Base Move + Catalyst Premium; weekend/holiday &amp; short-week gaps hatched)">Fwd Move</button>
+            <button id="btn-optts-callouts" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-amber-500/90 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Toggle Tier-1 catalyst &amp; earnings callouts above FIV peaks">Callouts</button>
+            <button id="btn-optts-event-labels" type="button" class="px-2 py-1 rounded-md text-[11px] font-semibold bg-sky-500/90 text-black shadow-sm transition cursor-pointer whitespace-nowrap" title="Toggle vertical macro &amp; catalyst event labels along the bottom of the chart">Event Labels</button>
           </div>
 
           <!-- Custom Macro / Earnings Events Manager -->

@@ -70,6 +70,7 @@
     chartRangePct: CHART_RANGE_DEFAULT,
     // Saved Trade Tracker State (Trade Book list owned by window.OvervixTradeBook)
     launchSource: 'Term Structure',
+    returnToPopover: null,
     contextProvider: null,
     activeTradeId: null,
     activeTrade: null,
@@ -600,6 +601,30 @@
         spotMove: 1.0, evalTimePct: 50, frontIvShift: 1.5, ivShift: 0.0, heatmapMode: 'front',
         strategyLabel: 'Reverse Call Cal',
         hint: 'Long Near 25Δ Call / Short 30D 25Δ Call (Equal-Delta Skew)',
+      };
+    }
+
+    if (/30d\/90d call|30d 25d call rich/i.test(txt)) {
+      return {
+        mode: 'single', type: 'call',
+        frontDte: 30, frontMin: 21, frontMax: 45,
+        backDte: 90, backMin: 60, backMax: 120,
+        frontDelta: 0.25, backDelta: 0.25,
+        spotMove: 0.0, evalTimePct: 45, frontIvShift: -1.5, ivShift: -0.5, heatmapMode: 'back',
+        strategyLabel: '30D/90D Call Cal',
+        hint: 'Sell 30D 25Δ Call / Buy 90D 25Δ Call',
+      };
+    }
+
+    if (/25d call rich|sell 9d 25d call|sell front 25d call/i.test(txt)) {
+      return {
+        mode: 'single', type: 'call',
+        frontDte: 9, frontMin: 5, frontMax: 15,
+        backDte: 30, backMin: 21, backMax: 45,
+        frontDelta: 0.25, backDelta: 0.25,
+        spotMove: 0.0, evalTimePct: 50, frontIvShift: -1.5, ivShift: -0.5, heatmapMode: 'back',
+        strategyLabel: 'Eq-Delta Call Diag',
+        hint: 'Sell Near 25Δ Call / Buy 30D 25Δ Call (Equal-Delta Surface)',
       };
     }
 
@@ -2041,7 +2066,7 @@
     const hasFreshIbkr = !!(
       lastSnap && (
         (lastSnap.source && lastSnap.source !== 'entry') ||
-        (Array.isArray(lastSnap.legs) && lastSnap.legs.some((sl) => sl && sl.source === 'ibkr' && typeof sl.mid === 'number'))
+        (Array.isArray(lastSnap.legs) && lastSnap.legs.some((sl) => sl && (sl.source === 'ibkr' || sl.source === 'ibkr_model') && typeof sl.mid === 'number'))
       )
     );
     const isCustomTrade = trade.mode === 'custom' || (sc.mode !== 'double' && (legs.length !== 2 || legs.some((l) => (l.ratio || 1) > 1)));
@@ -2857,6 +2882,13 @@
 
       syncInputsFromState();
       recalculateAll();
+      const missingTwoSided = Object.values(q).some((ql) => (
+        ql && !ql.error && typeof ql.mid === 'number' &&
+        !(typeof ql.bid === 'number' && typeof ql.ask === 'number' && ql.bid > 0 && ql.ask > 0 && ql.ask >= ql.bid)
+      ));
+      if (missingTwoSided && !errs.length) {
+        errs.push(`Model prices @ ${payload.as_of_et || 'IBKR'} (no live bid/ask)`);
+      }
       if (stEl) {
         stEl.textContent = errs.length ? errs[0] : `Live Mids @ ${payload.as_of_et || 'IBKR'}`;
         stEl.className = `text-[10px] sc-mono-num ${errs.length ? 'text-amber-300' : 'text-emerald-300'}`;
@@ -2874,8 +2906,21 @@
   }
 
   function close() {
+    const returnTarget = sc.returnToPopover;
     sc.isOpen = false;
+    sc.returnToPopover = null;
     document.getElementById('modal-spread-calc')?.classList.add('hidden');
+    if (returnTarget === 'trade_book') {
+      setTimeout(() => {
+        _tb()?.openPopover();
+      }, 0);
+    } else if (returnTarget === 'vol_playbook') {
+      setTimeout(() => {
+        document.getElementById('popover-swing-div')?.classList.add('hidden');
+        document.getElementById('popover-trade-book')?.classList.add('hidden');
+        document.getElementById('popover-vol-playbook')?.classList.remove('hidden');
+      }, 0);
+    }
   }
 
   function setContextProvider(fn) {
@@ -2888,6 +2933,15 @@
     const ptsRaw = (snap && Array.isArray(snap.points)) ? snap.points : [];
     const selSlots = Array.isArray(ctx && ctx.selectedSlots) ? ctx.selectedSlots : [];
     sc.launchSource = (ctx && ctx.source) || 'Term Structure';
+    if (ctx && ctx.returnToPopover) {
+      sc.returnToPopover = ctx.returnToPopover;
+    } else if (ctx && ctx.fromTradeBook) {
+      sc.returnToPopover = 'trade_book';
+    } else if (ctx && (ctx.fromVolPlaybook || ctx.source === 'Vol Playbook')) {
+      sc.returnToPopover = 'vol_playbook';
+    } else {
+      sc.returnToPopover = null;
+    }
 
     // Collect cached 25d smile data from inspected slots
     sc.skewByKey = {};
@@ -3113,12 +3167,21 @@
     if (!modal) return;
     sc.initialized = true;
 
-    document.getElementById('sc-btn-close')?.addEventListener('click', close);
+    document.getElementById('sc-btn-close')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      close();
+    });
     modal.addEventListener('click', (e) => {
-      if (e.target === modal) close();
+      if (e.target === modal) {
+        e.stopPropagation();
+        close();
+      }
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && sc.isOpen) close();
+      if (e.key === 'Escape' && sc.isOpen) {
+        e.stopImmediatePropagation();
+        close();
+      }
     });
 
     document.querySelectorAll('.sc-preset-btn').forEach((btn) => {
@@ -3392,7 +3455,10 @@
     document.getElementById('sc-btn-trk-exit')?.addEventListener('click', () => exitTrackingMode(false));
 
     if (_tb()) {
-      _tb().registerCalculator('calendar_diagonal', (trade) => openSavedTrade(trade));
+      _tb().registerCalculator('calendar_diagonal', (trade) => {
+        const baseCtx = typeof sc.contextProvider === 'function' ? sc.contextProvider() : {};
+        openSavedTrade(trade, { ...baseCtx, fromTradeBook: true });
+      });
     }
     window.addEventListener('overvix:trades-changed', (ev) => {
       if (!sc.activeTradeId) return;

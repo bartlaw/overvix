@@ -169,8 +169,9 @@
     const hasIbkrLegAnchor = !!(
       lastSnap &&
       Array.isArray(lastSnap.legs) &&
-      lastSnap.legs.some((sl) => sl && sl.source === 'ibkr' && typeof sl.mid === 'number')
+      lastSnap.legs.some((sl) => sl && (sl.source === 'ibkr' || sl.source === 'ibkr_model') && typeof sl.mid === 'number')
     );
+    const isModelEntry = hasIbkrLegAnchor && lastSnap.legs.some((sl) => sl && sl.source === 'ibkr_model');
     const hasAnchorSnap = hasPostSnap || hasIbkrLegAnchor;
     const snapLegById = {};
     if (lastSnap && Array.isArray(lastSnap.legs)) {
@@ -188,7 +189,9 @@
     let anyExpired = false;
     let srcLabel = hasPostSnap
       ? `Est from ${String(lastSnap.source || 'IBKR').toUpperCase()} (${lastSnap.as_of_et || '--'})`
-      : (hasIbkrLegAnchor ? `Est from IBKR Entry (${lastSnap.as_of_et || '--'})` : 'Live BSM Curve Est');
+      : (hasIbkrLegAnchor
+        ? (isModelEntry ? `Est from IBKR Model Entry (${lastSnap.as_of_et || '--'})` : `Est from IBKR Entry (${lastSnap.as_of_et || '--'})`)
+        : 'Live BSM Curve Est');
 
     const spotMovePct = entrySpot > 0 ? ((refSpot - entrySpot) / entrySpot) * 100 : 0;
     const snapAgeMin = hasAnchorSnap && lastSnap.ts_utc ? (Date.now() - Date.parse(lastSnap.ts_utc)) / 60000 : Infinity;
@@ -214,7 +217,7 @@
       let markPx = p3;
       if (remDte <= 0) {
         markPx = _legPriceAt(refSpot, leg, 0, 0);
-      } else if (hasAnchorSnap && sLeg && typeof sLeg.mid === 'number' && sLeg.source === 'ibkr') {
+      } else if (hasAnchorSnap && sLeg && typeof sLeg.mid === 'number' && (sLeg.source === 'ibkr' || sLeg.source === 'ibkr_model')) {
         const snapDte = Math.max(0.001, Number(sLeg.dte_rem || remDte));
         const bsmAtSnap = _legPriceAt(Number(lastSnap.spot || refSpot), leg, snapDte, curIv);
         markPx = Math.max(0, Number(sLeg.mid) + (p3 - bsmAtSnap));
@@ -237,7 +240,7 @@
       liveSpreadValPts = Number(lastSnap.spread_val_pts);
       srcLabel = hasPostSnap
         ? `${String(lastSnap.source || 'IBKR').toUpperCase()} @ ${lastSnap.as_of_et || '--'}`
-        : `IBKR ENTRY @ ${lastSnap.as_of_et || '--'}`;
+        : (isModelEntry ? `IBKR MODEL ENTRY @ ${lastSnap.as_of_et || '--'}` : `IBKR ENTRY @ ${lastSnap.as_of_et || '--'}`);
     } else if (anyExpired && trade.status === 'open') {
       srcLabel = `${srcLabel} · Front Expired`;
     }

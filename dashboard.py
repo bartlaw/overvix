@@ -8283,6 +8283,19 @@ async def list_spread_trades():
     })
 
 
+def _is_two_sided_quote(q: Dict[str, Any]) -> bool:
+    """Return True only when IBKR returned an active two-sided bid/ask quote (not pre-open/halted model fallback)."""
+    bid = q.get("bid")
+    ask = q.get("ask")
+    return (
+        isinstance(bid, (int, float))
+        and isinstance(ask, (int, float))
+        and bid > 0
+        and ask > 0
+        and ask >= bid
+    )
+
+
 @app.post("/api/spread-trades")
 async def create_spread_trade(req: SpreadTradeCreateRequest):
     try:
@@ -8331,6 +8344,8 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
                 warnings_list.append(f"Live entry mark failed ({qe}) — kept calculator entry prices")
 
         live_priced_count = 0
+        live_two_sided_count = 0
+        model_priced_count = 0
         init_snap_legs: List[Dict[str, Any]] = []
         for leg_r in legs_raw:
             lid = leg_r.get("id")
@@ -8338,8 +8353,10 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
             q_mid = q.get("mid")
             if not q.get("error") and isinstance(q_mid, (int, float)) and q_mid >= 0:
                 px = round(float(q_mid), 4)
+                has_two_sided = _is_two_sided_quote(q)
+                leg_src = "ibkr" if has_two_sided else "ibkr_model"
                 leg_r["entry_price"] = px
-                leg_r["entry_price_source"] = "ibkr"
+                leg_r["entry_price_source"] = leg_src
                 if isinstance(q.get("iv"), (int, float)) and q["iv"] > 0:
                     leg_r["entry_iv"] = round(float(q["iv"]), 2)
                 if rem_dtes.get(lid, 0.0) > 0:
@@ -8356,9 +8373,13 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
                     "delta": round(float(q["delta"]), 3) if isinstance(q.get("delta"), (int, float)) else None,
                     "dte_rem": round(float(leg_r["entry_dte"]), 3),
                     "expired": False,
-                    "source": "ibkr",
+                    "source": leg_src,
                 })
                 live_priced_count += 1
+                if has_two_sided:
+                    live_two_sided_count += 1
+                else:
+                    model_priced_count += 1
             else:
                 if q.get("error"):
                     warnings_list.append(q["error"])
@@ -8373,6 +8394,9 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
                     "expired": False,
                     "source": leg_r.get("entry_price_source") or "theo",
                 })
+
+        if model_priced_count > 0:
+            warnings_list.append("No live bid/ask (pre-open/halted — IBKR model price used)")
 
         all_dtes = [float(l["entry_dte"]) for l in legs_raw]
         front_dtes = [float(l["entry_dte"]) for l in legs_raw if l.get("bucket") == "front"]
@@ -8430,7 +8454,7 @@ async def create_spread_trade(req: SpreadTradeCreateRequest):
             "trade": trade,
             "trades": sorted_trades,
             "open_count": _count_open_trades(sorted_trades),
-            "entry_priced_live": (live_priced_count == len(legs_raw) and live_priced_count > 0),
+            "entry_priced_live": (live_two_sided_count == len(legs_raw) and live_two_sided_count > 0),
             "live_priced_count": live_priced_count,
             "warnings": warnings_list,
         })
@@ -8575,6 +8599,8 @@ async def mark_spread_trade(trade_id: str):
         spread_val_pts = 0.0
         any_expired = False
         live_priced_count = 0
+        live_two_sided_count = 0
+        model_priced_count = 0
 
         for leg in legs:
             lid = leg.get("id")
@@ -8609,7 +8635,13 @@ async def mark_spread_trade(trade_id: str):
                 q_mid = q.get("mid")
                 if not q.get("error") and isinstance(q_mid, (int, float)) and q_mid >= 0:
                     px = float(q_mid)
+                    has_two_sided = _is_two_sided_quote(q)
+                    leg_src = "ibkr" if has_two_sided else "ibkr_model"
                     live_priced_count += 1
+                    if has_two_sided:
+                        live_two_sided_count += 1
+                    else:
+                        model_priced_count += 1
                     snap_legs.append({
                         "id": lid,
                         "mid": round(px, 4),
@@ -8619,7 +8651,7 @@ async def mark_spread_trade(trade_id: str):
                         "delta": round(float(q["delta"]), 3) if isinstance(q.get("delta"), (int, float)) else None,
                         "dte_rem": round(rem, 3),
                         "expired": False,
-                        "source": "ibkr",
+                        "source": leg_src,
                     })
                     spread_val_pts += side * px
                 else:
@@ -8643,9 +8675,18 @@ async def mark_spread_trade(trade_id: str):
             detail_msg = warnings_list[0] if warnings_list else "IBKR returned no live option mids for this trade."
             return JSONResponse(status_code=502, content={"status": "error", "detail": detail_msg})
 
+        if model_priced_count > 0:
+            warnings_list.append("No live bid/ask (pre-open/halted — IBKR model price used)")
+
         all_rems = [rem_dtes[l["id"]] for l in legs if l.get("id") in rem_dtes]
         front_rems = [rem_dtes[l["id"]] for l in legs if l.get("bucket") == "front"]
         back_rems = [rem_dtes[l["id"]] for l in legs if l.get("bucket") == "back"]
+        if model_priced_count > 0 and live_two_sided_count == 0 and not any_expired:
+            snap_source = "ibkr_model"
+        elif any_expired or warnings_list:
+            snap_source = "ibkr_partial"
+        else:
+            snap_source = "ibkr"
         snap = {
             "ts_utc": now_utc.isoformat(),
             "as_of_et": now_et.strftime("%Y-%m-%d %H:%M ET"),
@@ -8656,7 +8697,7 @@ async def mark_spread_trade(trade_id: str):
             "roi_pct": 0.0,
             "front_dte_rem": round(min(front_rems) if front_rems else (min(all_rems) if all_rems else 0.0), 3),
             "back_dte_rem": round(max(back_rems) if back_rems else (max(all_rems) if all_rems else 0.0), 3),
-            "source": "ibkr_partial" if (any_expired or warnings_list) else "ibkr",
+            "source": snap_source,
             "legs": snap_legs,
         }
         snaps = trade.setdefault("snapshots", [])

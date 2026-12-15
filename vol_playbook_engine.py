@@ -979,7 +979,7 @@ def evaluate_vol_playbook(
         if surface_mode == "9D_30D_90D":
             surface_vals = (put_9_30_cur, atm_9_30_cur, call_9_30_cur, put_30_90_cur, atm_30_90_cur, call_30_90_cur)
             disloc_met = any(v is not None and abs(v) >= 1.5 for v in surface_vals)
-            disloc_val = f"9-30 P:{_fmt(put_9_30_cur, signed=True)}/C:{_fmt(call_9_30_cur, signed=True)} | 30-90 P:{_fmt(put_30_90_cur, signed=True)}"
+            disloc_val = f"9-30 P:{_fmt(put_9_30_cur, signed=True)}/C:{_fmt(call_9_30_cur, signed=True)} | 30-90 P:{_fmt(put_30_90_cur, signed=True)}/C:{_fmt(call_30_90_cur, signed=True)}"
             crit6 = [
                 ("Session / 2h Slope Shift >= 1.5 vol pts", 45.0, max_d >= 1.5, f"{max_d:.2f} pts", True),
                 ("Intraday Equal-Delta Range >= 2.0 pts", 35.0, max_r >= 2.0, f"{max_r:.2f} pts", True),
@@ -992,10 +992,14 @@ def evaluate_vol_playbook(
             s6_structs = []
             if put_9_30_cur is not None and put_9_30_cur >= 1.0:
                 s6_structs.append("9D 25D Put rich vs 30D: Sell 9D 25D put vs 30D 25D put (Put Calendar / Diagonal)")
+            if call_9_30_cur is not None and call_9_30_cur >= 1.0:
+                s6_structs.append("9D 25D Call rich vs 30D: Sell 9D 25D call vs 30D 25D call (Call Calendar / Diagonal)")
             if call_9_30_cur is not None and call_9_30_cur <= -0.8:
                 s6_structs.append("9D 25D Call crushed vs 30D: Buy 9D 25D call vs 30D 25D call")
             if put_30_90_cur is not None and put_30_90_cur >= 1.0:
                 s6_structs.append("30D 25D Put rich vs 90D: Sell 30D 25D put vs 90D 25D put (30D/90D Put Calendar)")
+            if call_30_90_cur is not None and call_30_90_cur >= 1.0:
+                s6_structs.append("30D 25D Call rich vs 90D: Sell 30D 25D call vs 90D 25D call (30D/90D Call Calendar)")
             if not s6_structs:
                 s6_structs = ["Dynamic 9D/30D/90D Equal-Delta Calendar / Diagonal Adjustment"]
             s6_summary = f"9D/30D/90D rotation led by {dom_lbl}: max shift {max_d:.2f} pts, range {max_r:.2f} pts ({rot_samples}m sampled)."
@@ -1012,6 +1016,8 @@ def evaluate_vol_playbook(
             s6_structs = []
             if put_nf_del is not None and put_nf_del >= 1.0:
                 s6_structs.append("Front 25D Put rich: Sell front 25D put vs Far 25D put (Diagonal / Put Calendar)")
+            if call_nf_del is not None and call_nf_del >= 1.0:
+                s6_structs.append("Front 25D Call rich: Sell front 25D call vs Far 25D call (Call Calendar / Diagonal)")
             if call_nf_del is not None and call_nf_del <= -0.8:
                 s6_structs.append("Front 25D Call crushed: Buy short-dated OTM call vs Far call")
             if not s6_structs:
