@@ -12809,6 +12809,23 @@ function updateOptTermStructureHUD() {
   }
 }
 
+function _computeOptTsY2Scale(maxMove) {
+  const safeMax = (typeof maxMove === 'number' && Number.isFinite(maxMove) && maxMove > 0) ? maxMove : 1.0;
+  const step = safeMax <= 1.0 ? 0.25 : (safeMax <= 2.2 ? 0.5 : (safeMax <= 4.5 ? 1.0 : 2.0));
+  const topMult = Math.max(1, Math.ceil(safeMax / step));
+  const tickvals = [];
+  const ticktext = [];
+  const decimals = step < 0.5 ? 2 : 1;
+  for (let k = 1; k <= topMult; k += 1) {
+    const val = Number((k * step).toFixed(4));
+    tickvals.push(val);
+    ticktext.push(`±${val.toFixed(decimals)}%`);
+  }
+  const topTick = tickvals[tickvals.length - 1] || safeMax;
+  const y2Max = Number(Math.max(safeMax * 2.9, topTick * 2.6).toFixed(4));
+  return { range: [0, y2Max], tickvals, ticktext, y2Max };
+}
+
 function renderOptTermStructureChart() {
   const chartEl = document.getElementById('opt-term-structure-chart');
   if (!chartEl || typeof Plotly === 'undefined') return;
@@ -12889,18 +12906,22 @@ function renderOptTermStructureChart() {
   const atmHoverCustom = [];
   const fivHoverCustom = [];
 
-  let inDailyWindow = true;
-  const dailyBarX = [];
-  const dailyBaseMove = [];
-  const dailyCatLift = [];
-  const dailyBaseFillColors = [];
-  const dailyBaseLineColors = [];
-  const dailyBasePatternShapes = [];
-  const dailyBarWidths = [];
-  const dailyBarOffsets = [];
-  let maxDailyFwdMove = 0;
+  let fwdBarRegime = 'daily';
+  const fwdBarX = [];
+  const fwdBaseMove = [];
+  const fwdCatLift = [];
+  const fwdBaseFillColors = [];
+  const fwdBaseLineColors = [];
+  const fwdBasePatternShapes = [];
+  const fwdBarWidths = [];
+  const fwdBarOffsets = [];
+  const fwdBarMeta = [];
+  let maxFwdMove = 0;
+  let lastDailyBarIso = null;
+  let firstWeeklyBarIso = null;
   const DAY_MS = 86400000;
-  const HALF_BAR_MS = 7 * 3600 * 1000;
+  const HALF_DAILY_BAR_MS = 7 * 3600 * 1000;
+  const HALF_WEEKLY_BAR_MS = 15 * 3600 * 1000;
 
   points.forEach((p) => {
     const atmVal = (typeof p[atmKey] === 'number') ? p[atmKey] : p.atm_iv;
@@ -12983,41 +13004,67 @@ function renderOptTermStructureChart() {
         dtTrdDays = (p.t_trd - prevExpPt.t_trd) * 252.0;
       }
 
-      if (inDailyWindow) {
-        const dteNum = Number(p.dte_days);
+      const dteNum = Number(p.dte_days);
+      if (fwdBarRegime === 'daily') {
         const isWeeklySwitch = (dtTrdDays != null)
           ? ((dteNum > 30 && dtTrdDays > 1.5) || dtTrdDays > 2.5)
           : ((dteNum > 30 && dtCalDays != null && dtCalDays > 4.5) || (dtCalDays != null && dtCalDays > 5.5));
         if (isWeeklySwitch) {
-          inDailyWindow = false;
+          fwdBarRegime = 'weekly';
+        }
+      }
+      if (fwdBarRegime === 'weekly') {
+        const isBeyondWeekly = (dtTrdDays != null && dtTrdDays > 6.5) || (dtCalDays != null && dtCalDays > 8.5);
+        if (isBeyondWeekly) {
+          fwdBarRegime = 'done';
         }
       }
 
-      if (inDailyWindow && typeof p.fwd_move_pct === 'number' && Number.isFinite(p.fwd_move_pct) && p.fwd_move_pct > 0) {
+      if (fwdBarRegime !== 'done' && typeof p.fwd_move_pct === 'number' && Number.isFinite(p.fwd_move_pct) && p.fwd_move_pct > 0) {
         const fwdMv = p.fwd_move_pct;
         const evMv = (typeof p.event_move_pct === 'number' && Number.isFinite(p.event_move_pct) && p.event_move_pct > 0)
           ? Math.min(p.event_move_pct, fwdMv)
           : 0;
         const baseMv = evMv > 0 ? Math.sqrt(Math.max(0, fwdMv * fwdMv - evMv * evMv)) : fwdMv;
         const catLift = Math.max(0, fwdMv - baseMv);
+        const isWeeklyBar = (fwdBarRegime === 'weekly');
         const isMultiDayGap = (dtCalDays != null && dtCalDays > 1.5) || (dtTrdDays != null && dtTrdDays > 1.5);
+        const isShortWeek = isWeeklyBar && (dtTrdDays != null && dtTrdDays < 4.5);
+        const halfBarMs = (isWeeklyBar && (dtTrdDays == null || dtTrdDays > 1.5)) ? HALF_WEEKLY_BAR_MS : HALF_DAILY_BAR_MS;
         const prevBreakDays = _countPrevRangebreakDays(p.iso_date);
 
-        dailyBarX.push(p.iso_date);
-        dailyBaseMove.push(Number(baseMv.toFixed(3)));
-        dailyCatLift.push(Number(catLift.toFixed(3)));
-        if (isMultiDayGap) {
-          dailyBaseFillColors.push('rgba(71, 85, 105, 0.16)');
-          dailyBaseLineColors.push('rgba(100, 116, 139, 0.35)');
-          dailyBasePatternShapes.push('/');
-        } else {
-          dailyBaseFillColors.push('rgba(100, 116, 139, 0.28)');
-          dailyBaseLineColors.push('rgba(148, 163, 184, 0.42)');
-          dailyBasePatternShapes.push('');
+        if (!isWeeklyBar) {
+          lastDailyBarIso = p.iso_date;
+        } else if (!firstWeeklyBarIso) {
+          firstWeeklyBarIso = p.iso_date;
         }
-        dailyBarOffsets.push(-(prevBreakDays * DAY_MS + HALF_BAR_MS));
-        dailyBarWidths.push(prevBreakDays * DAY_MS + 2 * HALF_BAR_MS);
-        maxDailyFwdMove = Math.max(maxDailyFwdMove, fwdMv);
+
+        fwdBarX.push(p.iso_date);
+        fwdBaseMove.push(Number(baseMv.toFixed(3)));
+        fwdCatLift.push(catLift > 0 ? Number(catLift.toFixed(3)) : null);
+        if (isWeeklyBar) {
+          if (isShortWeek) {
+            fwdBaseFillColors.push('rgba(56, 189, 248, 0.11)');
+            fwdBaseLineColors.push('rgba(56, 189, 248, 0.34)');
+            fwdBasePatternShapes.push('/');
+          } else {
+            fwdBaseFillColors.push('rgba(56, 189, 248, 0.17)');
+            fwdBaseLineColors.push('rgba(56, 189, 248, 0.42)');
+            fwdBasePatternShapes.push('');
+          }
+        } else if (isMultiDayGap) {
+          fwdBaseFillColors.push('rgba(71, 85, 105, 0.16)');
+          fwdBaseLineColors.push('rgba(100, 116, 139, 0.35)');
+          fwdBasePatternShapes.push('/');
+        } else {
+          fwdBaseFillColors.push('rgba(100, 116, 139, 0.28)');
+          fwdBaseLineColors.push('rgba(148, 163, 184, 0.42)');
+          fwdBasePatternShapes.push('');
+        }
+        fwdBarOffsets.push(-(prevBreakDays * DAY_MS + halfBarMs));
+        fwdBarWidths.push(prevBreakDays * DAY_MS + 2 * halfBarMs);
+        fwdBarMeta.push({ iso: p.iso_date, total: fwdMv });
+        maxFwdMove = Math.max(maxFwdMove, fwdMv);
       }
     }
 
@@ -13051,28 +13098,28 @@ function renderOptTermStructureChart() {
     `${atmTitle}: <b style="color:#4de8d6">%{customdata[4]}</b> (%{customdata[5]}) · Ex-Event Base: <b style="color:#c4b5fd">%{customdata[11]}</b><br>` +
     `${basisTitle}: <b style="color:#99f6e4">%{customdata[6]}</b> (%{customdata[7]})<br>` +
     'Total Implied Move: <b>%{customdata[8]}</b><br>' +
-    'Interval Fwd Move: <b style="color:#facc15">%{customdata[9]}</b> · Catalyst Jump: <b style="color:#c4b5fd">%{customdata[12]}</b><br>' +
+    'Interval Fwd Move: <b style="color:#93c5fd">%{customdata[9]}</b> · Catalyst Jump: <b style="color:#facc15">%{customdata[12]}</b><br>' +
     'Catalysts: <span style="color:#e2e8f0">%{customdata[10]}</span><extra></extra>'
   );
 
-  const hasDailyFwdBars = optTsShowFwdMove && dailyBarX.length > 0 && maxDailyFwdMove > 0;
+  const hasFwdBars = optTsShowFwdMove && fwdBarX.length > 0 && maxFwdMove > 0;
   const traces = [];
 
-  if (hasDailyFwdBars) {
+  if (hasFwdBars) {
     traces.push({
-      x: dailyBarX,
-      y: dailyBaseMove,
+      x: fwdBarX,
+      y: fwdBaseMove,
       type: 'bar',
       yaxis: 'y2',
-      width: dailyBarWidths,
-      offset: dailyBarOffsets,
+      width: fwdBarWidths,
+      offset: fwdBarOffsets,
       name: 'Base Fwd Move (±%)',
       legendrank: 1001,
       marker: {
-        color: dailyBaseFillColors,
-        line: { color: dailyBaseLineColors, width: 0.8 },
+        color: fwdBaseFillColors,
+        line: { color: fwdBaseLineColors, width: 0.8 },
         pattern: {
-          shape: dailyBasePatternShapes,
+          shape: fwdBasePatternShapes,
           fgcolor: 'rgba(148, 163, 184, 0.30)',
           solidity: 0.25,
           size: 6,
@@ -13080,14 +13127,14 @@ function renderOptTermStructureChart() {
       },
       hoverinfo: 'skip',
     });
-    if (dailyCatLift.some((v) => v > 0)) {
+    if (fwdCatLift.some((v) => v != null && v > 0)) {
       traces.push({
-        x: dailyBarX,
-        y: dailyCatLift,
+        x: fwdBarX,
+        y: fwdCatLift,
         type: 'bar',
         yaxis: 'y2',
-        width: dailyBarWidths,
-        offset: dailyBarOffsets,
+        width: fwdBarWidths,
+        offset: fwdBarOffsets,
         name: 'Catalyst Premium (±%)',
         legendrank: 1002,
         marker: {
@@ -13285,12 +13332,52 @@ function renderOptTermStructureChart() {
     font: { size: 12, color: '#2dd4bf', family: 'ui-sans-serif, system-ui, sans-serif' },
   });
 
+  if (hasFwdBars && lastDailyBarIso && firstWeeklyBarIso) {
+    const midTradingDays = [];
+    let curD = _addIsoDays(lastDailyBarIso, 1);
+    for (let s = 0; s < 14 && curD < firstWeeklyBarIso; s += 1) {
+      const parts = curD.split('-').map(Number);
+      const wd = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+      if (wd >= 1 && wd <= 5 && !holidaySet.has(curD)) {
+        midTradingDays.push(curD);
+      }
+      curD = _addIsoDays(curD, 1);
+    }
+    const divIso = midTradingDays.length
+      ? midTradingDays[Math.floor(midTradingDays.length / 2)]
+      : firstWeeklyBarIso;
+    shapes.push({
+      type: 'line',
+      xref: 'x',
+      yref: 'paper',
+      x0: divIso,
+      x1: divIso,
+      y0: 0,
+      y1: 0.36,
+      line: { color: 'rgba(56, 189, 248, 0.34)', width: 1, dash: 'dot' },
+      layer: 'below',
+    });
+    annotations.push({
+      xref: 'x',
+      yref: 'paper',
+      x: divIso,
+      y: 0.365,
+      text: '← Daily | Weekly →',
+      showarrow: false,
+      xanchor: 'center',
+      yanchor: 'bottom',
+      font: { size: 9, color: 'rgba(148, 163, 184, 0.78)', family: 'ui-sans-serif, system-ui, sans-serif' },
+      bgcolor: 'rgba(15, 23, 42, 0.68)',
+      borderpad: 2,
+    });
+  }
+
   // Compute y-axis bounds cleanly with extra headroom above highest FIV peak for yellow callouts
   const allVals = yAtm.concat(yFiv.filter((v) => v != null), optTsShowBase ? yBase.filter((v) => v != null) : []);
   const minIv = Math.min(...allVals);
   const maxIv = Math.max(...allVals);
   const ivSpan = Math.max(2.0, maxIv - minIv);
-  const yMin = Math.max(0, minIv - ivSpan * (hasDailyFwdBars ? 0.42 : 0.34));
+  const yMin = Math.max(0, minIv - ivSpan * (hasFwdBars ? 0.42 : 0.34));
   const yMax = maxIv + ivSpan * 0.24;
 
   // Default 90-day initial visible X window matching SpotGamma while preserving user's rangeslider zoom across clicks/toggles
@@ -13377,7 +13464,7 @@ function renderOptTermStructureChart() {
     paper_bgcolor: 'transparent',
     plot_bgcolor: 'transparent',
     autosize: true,
-    margin: { t: 42, b: 36, l: 58, r: hasDailyFwdBars ? 58 : 22 },
+    margin: { t: 42, b: 36, l: 58, r: hasFwdBars ? 58 : 22 },
     showlegend: true,
     legend: {
       orientation: 'h',
@@ -13434,34 +13521,38 @@ function renderOptTermStructureChart() {
     annotations,
   };
 
-  if (hasDailyFwdBars) {
-    const y2Step = maxDailyFwdMove <= 1.0 ? 0.25 : (maxDailyFwdMove <= 2.2 ? 0.5 : (maxDailyFwdMove <= 4.5 ? 1.0 : 2.0));
-    const y2TopMult = Math.max(1, Math.ceil(maxDailyFwdMove / y2Step));
-    const y2TickVals = [];
-    const y2TickText = [];
-    const y2Decimals = y2Step < 0.5 ? 2 : 1;
-    for (let k = 1; k <= y2TopMult; k += 1) {
-      const val = Number((k * y2Step).toFixed(4));
-      y2TickVals.push(val);
-      y2TickText.push(`±${val.toFixed(y2Decimals)}%`);
-    }
-    const y2TopTick = y2TickVals[y2TickVals.length - 1] || maxDailyFwdMove;
-    const y2Max = Math.max(maxDailyFwdMove, y2TopTick) * 3.0;
+  if (hasFwdBars) {
+    const visStartIso = String(xRangeStart || '').slice(0, 10);
+    const visEndIso = String(xRangeEnd || '').slice(0, 10);
+    let visMaxFwd = 0;
+    fwdBarMeta.forEach((b) => {
+      if ((!visStartIso || b.iso >= visStartIso) && (!visEndIso || b.iso <= visEndIso)) {
+        if (b.total > visMaxFwd) visMaxFwd = b.total;
+      }
+    });
+    const y2Scale = _computeOptTsY2Scale(visMaxFwd > 0 ? visMaxFwd : maxFwdMove);
     layout.barmode = 'stack';
     layout.yaxis2 = {
-      title: { text: 'Daily Fwd Move', font: { color: 'rgba(250, 204, 21, 0.72)', size: 10 } },
+      title: { text: 'Fwd Move (±%)', font: { color: 'rgba(147, 197, 253, 0.80)', size: 10 } },
       overlaying: 'y',
       side: 'right',
-      range: [0, y2Max],
+      range: y2Scale.range,
       tickmode: 'array',
-      tickvals: y2TickVals,
-      ticktext: y2TickText,
+      tickvals: y2Scale.tickvals,
+      ticktext: y2Scale.ticktext,
       tickfont: { color: 'rgba(148, 163, 184, 0.85)', size: 9.5 },
       showgrid: false,
       zeroline: false,
       linecolor: 'rgba(148, 163, 184, 0.20)',
       fixedrange: true,
     };
+    chartEl._optTsFwdBars = fwdBarMeta;
+    chartEl._optTsFwdBarsMax = maxFwdMove;
+    chartEl._optTsY2Max = y2Scale.y2Max;
+  } else {
+    chartEl._optTsFwdBars = null;
+    chartEl._optTsFwdBarsMax = 0;
+    chartEl._optTsY2Max = null;
   }
 
   layout.uirevision = getChartUiRevision('opt-term-structure-chart', 'optts');
@@ -13473,6 +13564,7 @@ function renderOptTermStructureChart() {
     attachDualPaneCrosshair('opt-term-structure-chart', 'rgba(0, 229, 255, 0.35)');
     if (typeof chartEl.removeAllListeners === 'function') {
       chartEl.removeAllListeners('plotly_click');
+      chartEl.removeAllListeners('plotly_relayout');
     }
     chartEl.on('plotly_click', (ev) => {
       if (!ev || !Array.isArray(ev.points) || !ev.points.length) return;
@@ -13482,6 +13574,38 @@ function renderOptTermStructureChart() {
       const targetPt = curPts.find((p) => p && p.iso_date === clickedX);
       if (targetPt) {
         toggleOptTsSkewSelection(targetPt);
+      }
+    });
+    chartEl.on('plotly_relayout', (ev) => {
+      if (!ev || !chartEl._optTsFwdBars || !chartEl._optTsFwdBars.length) return;
+      const hasXRangeChange = (
+        ev['xaxis.range[0]'] !== undefined ||
+        ev['xaxis.range[1]'] !== undefined ||
+        Array.isArray(ev['xaxis.range']) ||
+        ev['xaxis.autorange'] !== undefined
+      );
+      if (!hasXRangeChange) return;
+      const flX = (chartEl._fullLayout && chartEl._fullLayout.xaxis && Array.isArray(chartEl._fullLayout.xaxis.range))
+        ? chartEl._fullLayout.xaxis.range
+        : null;
+      const r0 = ev['xaxis.range[0]'] ?? (Array.isArray(ev['xaxis.range']) ? ev['xaxis.range'][0] : (flX ? flX[0] : null));
+      const r1 = ev['xaxis.range[1]'] ?? (Array.isArray(ev['xaxis.range']) ? ev['xaxis.range'][1] : (flX ? flX[1] : null));
+      const sIso = r0 ? String(r0).slice(0, 10) : '';
+      const eIso = r1 ? String(r1).slice(0, 10) : '';
+      let visMax = 0;
+      chartEl._optTsFwdBars.forEach((b) => {
+        if ((!sIso || b.iso >= sIso) && (!eIso || b.iso <= eIso)) {
+          if (b.total > visMax) visMax = b.total;
+        }
+      });
+      const nextScale = _computeOptTsY2Scale(visMax > 0 ? visMax : chartEl._optTsFwdBarsMax);
+      if (Math.abs((chartEl._optTsY2Max || 0) - nextScale.y2Max) > 1e-4) {
+        chartEl._optTsY2Max = nextScale.y2Max;
+        Plotly.relayout(chartEl, {
+          'yaxis2.range': nextScale.range,
+          'yaxis2.tickvals': nextScale.tickvals,
+          'yaxis2.ticktext': nextScale.ticktext,
+        });
       }
     });
   });
