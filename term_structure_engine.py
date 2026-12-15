@@ -539,6 +539,8 @@ def compute_term_structure_curve(
         fiv_cal: Optional[float] = None
         fiv_trd: Optional[float] = None
         fiv_var: Optional[float] = None
+        dt_cal_days: Optional[float] = None
+        dt_var_days: Optional[float] = None
         fwd_move_pct: Optional[float] = None
         fwd_move_pts: Optional[float] = None
         neg_fwd_var = False
@@ -557,6 +559,8 @@ def compute_term_structure_curve(
             # Total variance W = sigma_cal^2 * t_cal is conserved across all clocks
             dv_var = var_cal_i - (sigma_prev * sigma_prev * t_cal_prev)
             dt_cal = t_cal_i - t_cal_prev
+            if dt_cal > 1e-6:
+                dt_cal_days = round(dt_cal * 365.0, 2)
             if dt_cal > 1e-6 and dv_var > 0:
                 fiv_cal = round(math.sqrt(dv_var / dt_cal) * 100.0, 2)
                 fwd_move_pct = round(math.sqrt(dv_var) * 100.0, 2)
@@ -571,6 +575,8 @@ def compute_term_structure_curve(
                 neg_fwd_var_trd = True
 
             dt_var = t_var_i - t_var_prev
+            if dt_var > 1e-6:
+                dt_var_days = round(dt_var * EFF_DAYS_PER_YEAR, 2)
             if dt_var > 1e-6 and dv_var > 0:
                 fiv_var = round(math.sqrt(dv_var / dt_var) * 100.0, 2)
             elif dv_var <= 0:
@@ -591,6 +597,8 @@ def compute_term_structure_curve(
             "fiv_cal": fiv_cal,
             "fiv_trd": fiv_trd,
             "fiv_var": fiv_var,
+            "dt_cal_days": dt_cal_days,
+            "dt_var_days": dt_var_days,
             "fwd_move_pct": fwd_move_pct,
             "fwd_move_pts": fwd_move_pts,
             "neg_fwd_var": neg_fwd_var,

@@ -32,6 +32,7 @@ let optTsData = null;
 let optTsShow0Dte = false;
 let optTsShowPrev = false;
 let optTsShowBase = true;
+let optTsShowFwdMove = true;
 let optTsShowCallouts = true;
 let optTsShowOpex = true;
 let optTsPollTimer = null;
@@ -12852,12 +12853,54 @@ function renderOptTermStructureChart() {
     if (p && p.iso_date) prevByDate.set(p.iso_date, p);
   });
 
+  const firstExp = points[0].iso_date;
+  const lastExp = points[points.length - 1].iso_date;
+  const holidayVals = (Array.isArray(optTsData && optTsData.holidays) && optTsData.holidays.length)
+    ? optTsData.holidays
+    : _computeUsNyseHolidaysForRange(_addIsoDays(firstExp, -5), _addIsoDays(lastExp, 5));
+  const holidaySet = new Set(holidayVals);
+  const _countPrevRangebreakDays = (isoStr) => {
+    let count = 0;
+    let cur = _addIsoDays(isoStr, -1);
+    for (let step = 0; step < 10; step += 1) {
+      const parts = String(cur || '').split('-').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) break;
+      const wd = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+      if (wd === 0 || wd === 6 || holidaySet.has(cur)) {
+        count += 1;
+        cur = _addIsoDays(cur, -1);
+      } else {
+        break;
+      }
+    }
+    return count;
+  };
+
+  const snapByIso = new Map();
+  snap.points.forEach((pt) => {
+    if (pt && pt.iso_date) snapByIso.set(pt.iso_date, pt);
+  });
+  const EFF_DAYS_PER_YEAR = 261.06;
+
   const xDates = [];
   const yAtm = [];
   const yFiv = [];
   const yBase = [];
   const atmHoverCustom = [];
   const fivHoverCustom = [];
+
+  let inDailyWindow = true;
+  const dailyBarX = [];
+  const dailyBaseMove = [];
+  const dailyCatLift = [];
+  const dailyBaseFillColors = [];
+  const dailyBaseLineColors = [];
+  const dailyBasePatternShapes = [];
+  const dailyBarWidths = [];
+  const dailyBarOffsets = [];
+  let maxDailyFwdMove = 0;
+  const DAY_MS = 86400000;
+  const HALF_BAR_MS = 7 * 3600 * 1000;
 
   points.forEach((p) => {
     const atmVal = (typeof p[atmKey] === 'number') ? p[atmKey] : p.atm_iv;
@@ -12891,6 +12934,93 @@ function renderOptTermStructureChart() {
       ? `Fwd ${p.forward_price.toFixed(1)} (${Math.round(p.bracket_strikes[0])}/${Math.round(p.bracket_strikes[1])}C)`
       : `${Math.round(p.atm_strike)}C`;
 
+    let intervalLabel = 'First expiry';
+    if (p.prev_exp_iso) {
+      const prevExpPt = snapByIso.get(p.prev_exp_iso);
+      let dtCalDays = null;
+      if (typeof p.dt_cal_days === 'number' && Number.isFinite(p.dt_cal_days) && p.dt_cal_days > 0) {
+        dtCalDays = p.dt_cal_days;
+      } else if (
+        prevExpPt &&
+        typeof p.t_cal === 'number' && Number.isFinite(p.t_cal) &&
+        typeof prevExpPt.t_cal === 'number' && Number.isFinite(prevExpPt.t_cal) &&
+        p.t_cal > prevExpPt.t_cal
+      ) {
+        dtCalDays = (p.t_cal - prevExpPt.t_cal) * 365.0;
+      }
+
+      let dtVarDays = null;
+      if (typeof p.dt_var_days === 'number' && Number.isFinite(p.dt_var_days) && p.dt_var_days > 0) {
+        dtVarDays = p.dt_var_days;
+      } else if (
+        prevExpPt &&
+        typeof p.t_var === 'number' && Number.isFinite(p.t_var) &&
+        typeof prevExpPt.t_var === 'number' && Number.isFinite(prevExpPt.t_var) &&
+        p.t_var > prevExpPt.t_var
+      ) {
+        dtVarDays = (p.t_var - prevExpPt.t_var) * EFF_DAYS_PER_YEAR;
+      }
+
+      const calTxt = (dtCalDays != null)
+        ? (Math.abs(dtCalDays - Math.round(dtCalDays)) < 0.06 ? `${Math.round(dtCalDays)}d` : `${dtCalDays.toFixed(1)}d`)
+        : null;
+      const varTxt = (dtVarDays != null) ? `${dtVarDays.toFixed(2)}v` : null;
+      if (calTxt && varTxt) {
+        intervalLabel = `${p.prev_exp_iso} → ${p.iso_date} · ${calTxt} / ${varTxt}`;
+      } else if (calTxt || varTxt) {
+        intervalLabel = `${p.prev_exp_iso} → ${p.iso_date} · ${calTxt || varTxt}`;
+      } else {
+        intervalLabel = `${p.prev_exp_iso} → ${p.iso_date}`;
+      }
+
+      let dtTrdDays = null;
+      if (
+        prevExpPt &&
+        typeof p.t_trd === 'number' && Number.isFinite(p.t_trd) &&
+        typeof prevExpPt.t_trd === 'number' && Number.isFinite(prevExpPt.t_trd) &&
+        p.t_trd > prevExpPt.t_trd
+      ) {
+        dtTrdDays = (p.t_trd - prevExpPt.t_trd) * 252.0;
+      }
+
+      if (inDailyWindow) {
+        const dteNum = Number(p.dte_days);
+        const isWeeklySwitch = (dtTrdDays != null)
+          ? ((dteNum > 30 && dtTrdDays > 1.5) || dtTrdDays > 2.5)
+          : ((dteNum > 30 && dtCalDays != null && dtCalDays > 4.5) || (dtCalDays != null && dtCalDays > 5.5));
+        if (isWeeklySwitch) {
+          inDailyWindow = false;
+        }
+      }
+
+      if (inDailyWindow && typeof p.fwd_move_pct === 'number' && Number.isFinite(p.fwd_move_pct) && p.fwd_move_pct > 0) {
+        const fwdMv = p.fwd_move_pct;
+        const evMv = (typeof p.event_move_pct === 'number' && Number.isFinite(p.event_move_pct) && p.event_move_pct > 0)
+          ? Math.min(p.event_move_pct, fwdMv)
+          : 0;
+        const baseMv = evMv > 0 ? Math.sqrt(Math.max(0, fwdMv * fwdMv - evMv * evMv)) : fwdMv;
+        const catLift = Math.max(0, fwdMv - baseMv);
+        const isMultiDayGap = (dtCalDays != null && dtCalDays > 1.5) || (dtTrdDays != null && dtTrdDays > 1.5);
+        const prevBreakDays = _countPrevRangebreakDays(p.iso_date);
+
+        dailyBarX.push(p.iso_date);
+        dailyBaseMove.push(Number(baseMv.toFixed(3)));
+        dailyCatLift.push(Number(catLift.toFixed(3)));
+        if (isMultiDayGap) {
+          dailyBaseFillColors.push('rgba(71, 85, 105, 0.16)');
+          dailyBaseLineColors.push('rgba(100, 116, 139, 0.35)');
+          dailyBasePatternShapes.push('/');
+        } else {
+          dailyBaseFillColors.push('rgba(100, 116, 139, 0.28)');
+          dailyBaseLineColors.push('rgba(148, 163, 184, 0.42)');
+          dailyBasePatternShapes.push('');
+        }
+        dailyBarOffsets.push(-(prevBreakDays * DAY_MS + HALF_BAR_MS));
+        dailyBarWidths.push(prevBreakDays * DAY_MS + 2 * HALF_BAR_MS);
+        maxDailyFwdMove = Math.max(maxDailyFwdMove, fwdMv);
+      }
+    }
+
     const rowTuple = [
       p.dte_days,
       `${p.settlement || 'PM'} ${p.trading_class || 'SPXW'}`,
@@ -12899,7 +13029,7 @@ function renderOptTermStructureChart() {
       `${atmVal.toFixed(2)}%`,
       atmDelta,
       fivStr,
-      p.prev_exp_iso ? `${p.prev_exp_iso} → ${p.iso_date}` : 'First expiry',
+      intervalLabel,
       totMvStr,
       fwdMvStr,
       evStr,
@@ -12925,7 +13055,49 @@ function renderOptTermStructureChart() {
     'Catalysts: <span style="color:#e2e8f0">%{customdata[10]}</span><extra></extra>'
   );
 
+  const hasDailyFwdBars = optTsShowFwdMove && dailyBarX.length > 0 && maxDailyFwdMove > 0;
   const traces = [];
+
+  if (hasDailyFwdBars) {
+    traces.push({
+      x: dailyBarX,
+      y: dailyBaseMove,
+      type: 'bar',
+      yaxis: 'y2',
+      width: dailyBarWidths,
+      offset: dailyBarOffsets,
+      name: 'Base Fwd Move (±%)',
+      legendrank: 1001,
+      marker: {
+        color: dailyBaseFillColors,
+        line: { color: dailyBaseLineColors, width: 0.8 },
+        pattern: {
+          shape: dailyBasePatternShapes,
+          fgcolor: 'rgba(148, 163, 184, 0.30)',
+          solidity: 0.25,
+          size: 6,
+        },
+      },
+      hoverinfo: 'skip',
+    });
+    if (dailyCatLift.some((v) => v > 0)) {
+      traces.push({
+        x: dailyBarX,
+        y: dailyCatLift,
+        type: 'bar',
+        yaxis: 'y2',
+        width: dailyBarWidths,
+        offset: dailyBarOffsets,
+        name: 'Catalyst Premium (±%)',
+        legendrank: 1002,
+        marker: {
+          color: 'rgba(250, 204, 21, 0.58)',
+          line: { color: 'rgba(250, 204, 21, 0.85)', width: 0.8 },
+        },
+        hoverinfo: 'skip',
+      });
+    }
+  }
 
   if (optTsShowPrev && prevPlotPts.length) {
     const px = prevPlotPts.map((p) => p.iso_date);
@@ -12991,8 +13163,6 @@ function renderOptTermStructureChart() {
   }
 
   // Build vertical macro event lines & bottom rotated labels
-  const firstExp = points[0].iso_date;
-  const lastExp = points[points.length - 1].iso_date;
   const visibleEvents = allEvents.filter((ev) => {
     if (!ev || !ev.date) return false;
     if (!optTsShowOpex && ev.category === 'opex') return false;
@@ -13120,14 +13290,10 @@ function renderOptTermStructureChart() {
   const minIv = Math.min(...allVals);
   const maxIv = Math.max(...allVals);
   const ivSpan = Math.max(2.0, maxIv - minIv);
-  const yMin = Math.max(0, minIv - ivSpan * 0.34);
+  const yMin = Math.max(0, minIv - ivSpan * (hasDailyFwdBars ? 0.42 : 0.34));
   const yMax = maxIv + ivSpan * 0.24;
 
   // Default 90-day initial visible X window matching SpotGamma while preserving user's rangeslider zoom across clicks/toggles
-  const holidayVals = (Array.isArray(optTsData && optTsData.holidays) && optTsData.holidays.length)
-    ? optTsData.holidays
-    : _computeUsNyseHolidaysForRange(_addIsoDays(firstExp, -5), _addIsoDays(lastExp, 5));
-  const holidaySet = new Set(holidayVals);
   let prevTradingDay = _addIsoDays(firstExp, -1);
   for (let s = 0; s < 6; s += 1) {
     const parts = prevTradingDay.split('-').map(Number);
@@ -13211,7 +13377,7 @@ function renderOptTermStructureChart() {
     paper_bgcolor: 'transparent',
     plot_bgcolor: 'transparent',
     autosize: true,
-    margin: { t: 42, b: 36, l: 58, r: 22 },
+    margin: { t: 42, b: 36, l: 58, r: hasDailyFwdBars ? 58 : 22 },
     showlegend: true,
     legend: {
       orientation: 'h',
@@ -13267,6 +13433,36 @@ function renderOptTermStructureChart() {
     shapes,
     annotations,
   };
+
+  if (hasDailyFwdBars) {
+    const y2Step = maxDailyFwdMove <= 1.0 ? 0.25 : (maxDailyFwdMove <= 2.2 ? 0.5 : (maxDailyFwdMove <= 4.5 ? 1.0 : 2.0));
+    const y2TopMult = Math.max(1, Math.ceil(maxDailyFwdMove / y2Step));
+    const y2TickVals = [];
+    const y2TickText = [];
+    const y2Decimals = y2Step < 0.5 ? 2 : 1;
+    for (let k = 1; k <= y2TopMult; k += 1) {
+      const val = Number((k * y2Step).toFixed(4));
+      y2TickVals.push(val);
+      y2TickText.push(`±${val.toFixed(y2Decimals)}%`);
+    }
+    const y2TopTick = y2TickVals[y2TickVals.length - 1] || maxDailyFwdMove;
+    const y2Max = Math.max(maxDailyFwdMove, y2TopTick) * 3.0;
+    layout.barmode = 'stack';
+    layout.yaxis2 = {
+      title: { text: 'Daily Fwd Move', font: { color: 'rgba(250, 204, 21, 0.72)', size: 10 } },
+      overlaying: 'y',
+      side: 'right',
+      range: [0, y2Max],
+      tickmode: 'array',
+      tickvals: y2TickVals,
+      ticktext: y2TickText,
+      tickfont: { color: 'rgba(148, 163, 184, 0.85)', size: 9.5 },
+      showgrid: false,
+      zeroline: false,
+      linecolor: 'rgba(148, 163, 184, 0.20)',
+      fixedrange: true,
+    };
+  }
 
   layout.uirevision = getChartUiRevision('opt-term-structure-chart', 'optts');
   chartEl._defaultZoomReset = { xRange: [defaultXStart, defaultXEnd], yRange: [yMin, yMax] };
@@ -13644,17 +13840,27 @@ function _buildOptTsSkewCardHtml(slot, sIdx) {
   `;
 }
 
+function syncOptTsSkewToEqRibbon() {
+  if (window.OvervixEqRibbon && typeof window.OvervixEqRibbon.setExternalExpirySlots === 'function') {
+    window.OvervixEqRibbon.setExternalExpirySlots(optTsSelectedSlots);
+  }
+}
+
 function renderOptTsSkewPanel() {
   const panelEl = document.getElementById('optts-skew-panel');
   const cardsEl = document.getElementById('optts-skew-cards');
   const compareEl = document.getElementById('optts-skew-compare-bar');
   const hintEl = document.getElementById('optts-skew-hint');
-  if (!panelEl || !cardsEl) return;
+  if (!panelEl || !cardsEl) {
+    syncOptTsSkewToEqRibbon();
+    return;
+  }
 
   if (!optTsSelectedSlots.length) {
     panelEl.classList.add('hidden');
     cardsEl.innerHTML = '';
     if (compareEl) compareEl.classList.add('hidden');
+    syncOptTsSkewToEqRibbon();
     return;
   }
 
@@ -13698,6 +13904,7 @@ function renderOptTsSkewPanel() {
   }
 
   cardsEl.innerHTML = optTsSelectedSlots.map((slot, idx) => _buildOptTsSkewCardHtml(slot, idx)).join('');
+  syncOptTsSkewToEqRibbon();
 }
 
 async function loadOptTermStructure(forceRefresh = false, pollCount = 0) {
@@ -13752,6 +13959,7 @@ function setupOptTermStructureControls() {
   const btn0Dte = document.getElementById('btn-optts-0dte');
   const btnPrev = document.getElementById('btn-optts-prev');
   const btnBase = document.getElementById('btn-optts-base');
+  const btnFwdMove = document.getElementById('btn-optts-fwdmove');
   const btnCallouts = document.getElementById('btn-optts-callouts');
   const btnOpex = document.getElementById('btn-optts-opex');
   const btnEvents = document.getElementById('btn-optts-events');
@@ -13808,6 +14016,7 @@ function setupOptTermStructureControls() {
     setActive(btn0Dte, optTsShow0Dte, 'bg-teal-500/85 text-black shadow-sm', 'text-slate-400 hover:text-teal-300');
     setActive(btnPrev, optTsShowPrev, 'bg-cyan-500/80 text-black shadow-sm', 'text-slate-400 hover:text-cyan-300');
     setActive(btnBase, optTsShowBase, 'bg-violet-500/85 text-white shadow-sm', 'text-slate-400 hover:text-violet-300');
+    setActive(btnFwdMove, optTsShowFwdMove, 'bg-yellow-400/85 text-black shadow-sm', 'text-slate-400 hover:text-yellow-300');
     setActive(btnCallouts, optTsShowCallouts, 'bg-amber-500/90 text-black shadow-sm', 'text-slate-400 hover:text-amber-300');
     setActive(btnOpex, optTsShowOpex, 'bg-sky-500/90 text-black shadow-sm', 'text-slate-400 hover:text-sky-300');
   };
@@ -13830,6 +14039,13 @@ function setupOptTermStructureControls() {
   if (btnBase) {
     btnBase.addEventListener('click', () => {
       optTsShowBase = !optTsShowBase;
+      syncOptTsButtons();
+      renderOptTermStructureChart();
+    });
+  }
+  if (btnFwdMove) {
+    btnFwdMove.addEventListener('click', () => {
+      optTsShowFwdMove = !optTsShowFwdMove;
       syncOptTsButtons();
       renderOptTermStructureChart();
     });

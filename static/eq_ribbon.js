@@ -30,6 +30,7 @@
     show10dWings: false,
     ghostMode: '2h', // 'off' | '1h' | '2h' | 'open' | 'custom'
     customRefTs: null,
+    externalExpirySlots: [],
     showRotationPanel: true,
     rotSegment: null, // null -> auto-follow Playbook leader ('1_9' | '9_30' | '30_90')
     assetPair: 'SPX',
@@ -134,10 +135,27 @@
     return defaultH;
   }
 
+  function fmtShortExpDate(expStr, isoDate) {
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    if (expStr && String(expStr).length >= 8) {
+      const s = String(expStr);
+      const mIdx = Math.max(0, Math.min(11, Number(s.slice(4, 6)) - 1));
+      const day = Number(s.slice(6, 8));
+      return `${day} ${months[mIdx]}`;
+    }
+    if (isoDate && String(isoDate).length >= 10) {
+      const s = String(isoDate);
+      const mIdx = Math.max(0, Math.min(11, Number(s.slice(5, 7)) - 1));
+      const day = Number(s.slice(8, 10));
+      return `${day} ${months[mIdx]}`;
+    }
+    return '';
+  }
+
   function extractSurface(payload, meta) {
     const rr = payload && payload.risk_reversal ? payload.risk_reversal : null;
     const tenorsMap = (rr && rr.tenors) ? rr.tenors : {};
-    const rows = [];
+    const baseRows = [];
 
     TENOR_DEFS.forEach((def) => {
       const obj = def.key === 'd30' ? rr : tenorsMap[def.key];
@@ -163,11 +181,16 @@
         ? Number(obj.norm_bf)
         : (atmIv > 0 ? butterfly / atmIv : null);
 
-      rows.push({
+      baseRows.push({
         key: def.key,
+        isPicked: false,
+        pickTag: null,
+        pickKey: null,
+        slotRef: null,
         label: def.label,
         sub: def.sub,
         dte,
+        dteDisplay: dte,
         expiration: obj.expiration || '',
         isConstant: Boolean(def.key === 'd30' && obj.is_constant_maturity),
         putIv,
@@ -186,6 +209,62 @@
       });
     });
 
+    const pickedRows = [];
+    const extSlots = Array.isArray(state.externalExpirySlots) ? state.externalExpirySlots : [];
+    extSlots.forEach((slot, idx) => {
+      const d = slot && slot.data ? slot.data : null;
+      const smile = d && d.smile ? d.smile : null;
+      if (!smile) return;
+      const putIv = Number(smile.put_iv);
+      const atmIv = Number(smile.atm_iv);
+      const callIv = Number(smile.call_iv);
+      if (!isFinitePos(putIv) || !isFinitePos(atmIv) || !isFinitePos(callIv)) return;
+
+      const dteRaw = isFiniteNum(d.dte_days ?? slot.dte_days) ? Number(d.dte_days ?? slot.dte_days) : 0;
+      const dte = Math.max(0.25, dteRaw);
+      const pickTag = idx === 0 ? 'A' : 'B';
+      const expStr = slot.exp || '';
+      const isoStr = d.iso_date || slot.iso_date || '';
+      const shortDate = fmtShortExpDate(expStr, isoStr);
+      const rawRr = isFiniteNum(smile.raw_rr) ? Number(smile.raw_rr) : (putIv - callIv);
+      const normRr = isFiniteNum(smile.norm_rr) ? Number(smile.norm_rr) : (atmIv > 0 ? rawRr / atmIv : null);
+      const butterfly = isFiniteNum(smile.butterfly) ? Number(smile.butterfly) : (0.5 * (putIv + callIv) - atmIv);
+      const normBf = isFiniteNum(smile.butterfly_norm)
+        ? Number(smile.butterfly_norm)
+        : (atmIv > 0 ? butterfly / atmIv : null);
+
+      pickedRows.push({
+        key: `pick_${slot.key}`,
+        isPicked: true,
+        pickTag,
+        pickKey: slot.key,
+        slotRef: slot,
+        label: `${dteRaw}D`,
+        sub: shortDate ? `${pickTag} ${shortDate}` : pickTag,
+        dte,
+        dteDisplay: dteRaw,
+        expiration: expStr || isoStr,
+        isConstant: false,
+        putIv,
+        atmIv,
+        callIv,
+        rawRr,
+        normRr,
+        butterfly,
+        normBf,
+        putStrike: isFinitePos(smile.put_strike) ? Number(smile.put_strike) : null,
+        atmStrike: isFinitePos(smile.atm_strike) ? Number(smile.atm_strike) : null,
+        callStrike: isFinitePos(smile.call_strike) ? Number(smile.call_strike) : null,
+        put10Iv: (isFinitePos(smile.put10_iv) && smile.put10_liquid !== false) ? Number(smile.put10_iv) : null,
+        call10Iv: (isFinitePos(smile.call10_iv) && smile.call10_liquid !== false) ? Number(smile.call10_iv) : null,
+        rawRr10d: isFiniteNum(smile.raw_rr_10d) ? Number(smile.raw_rr_10d) : null,
+      });
+    });
+
+    const rows = [...baseRows, ...pickedRows].sort((a, b) => (
+      (a.dte - b.dte) || ((a.isPicked ? 1 : 0) - (b.isPicked ? 1 : 0))
+    ));
+
     const isGth = Boolean(
       meta &&
       meta.isGthEnabled &&
@@ -194,11 +273,12 @@
     );
 
     const spreads = [];
-    for (let i = 0; i < rows.length - 1; i++) {
-      const a = rows[i];
-      const b = rows[i + 1];
+    for (let i = 0; i < baseRows.length - 1; i++) {
+      const a = baseRows[i];
+      const b = baseRows[i + 1];
       spreads.push({
         label: `${a.label}–${b.label}`,
+        isPickedSpread: false,
         put: a.putIv - b.putIv,
         atm: a.atmIv - b.atmIv,
         call: a.callIv - b.callIv,
@@ -206,9 +286,25 @@
         bf: a.butterfly - b.butterfly,
       });
     }
+    if (pickedRows.length === 2) {
+      const pA = pickedRows.find((r) => r.pickTag === 'A') || pickedRows[0];
+      const pB = pickedRows.find((r) => r.pickTag === 'B') || pickedRows[1];
+      spreads.push({
+        label: 'Picked A–B',
+        isPickedSpread: true,
+        put: pA.putIv - pB.putIv,
+        atm: pA.atmIv - pB.atmIv,
+        call: pA.callIv - pB.callIv,
+        rr: pA.rawRr - pB.rawRr,
+        bf: pA.butterfly - pB.butterfly,
+      });
+    }
 
     return {
       rows,
+      baseRows,
+      pickedCount: pickedRows.length,
+      pickedTags: pickedRows.map((r) => r.pickTag),
       spreads,
       isGth,
       isHistorical: Boolean(meta && meta.isHistorical),
@@ -462,13 +558,13 @@
 
   function computeSurfaceSig(surface, rot) {
     const rowSig = surface.rows
-      .map((r) => `${r.key}:${r.dte}:${r.putIv.toFixed(2)}:${r.atmIv.toFixed(2)}:${r.callIv.toFixed(2)}:${r.rawRr.toFixed(2)}:${r.butterfly.toFixed(2)}:${r.put10Iv || 0}:${r.call10Iv || 0}`)
+      .map((r) => `${r.key}:${r.pickTag || ''}:${r.dte}:${r.putIv.toFixed(2)}:${r.atmIv.toFixed(2)}:${r.callIv.toFixed(2)}:${r.rawRr.toFixed(2)}:${r.butterfly.toFixed(2)}:${r.put10Iv || 0}:${r.call10Iv || 0}`)
       .join('|');
     const seg = getActiveRotSegment(rot);
     const rotSig = rot
       ? `${rot.available ? 1 : 0}:${rot.sample_count || 0}:${rot.max_abs_delta || 0}:${rot.dominant_metric || ''}:${rot.history_api ? 1 : 0}`
       : '0';
-    return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${state.ghostMode}|${state.customRefTs || 0}|${state.showRotationPanel ? 1 : 0}|${seg}|${surface.isGth ? 1 : 0}|${rowSig}|${rotSig}|h${state.rotHistorySamples.length}|c${state.clientFallbackSamples.length}`;
+    return `${state.xScaleMode}|${state.rrMetric}|${state.show10dWings ? 1 : 0}|${state.ghostMode}|${state.customRefTs || 0}|${state.showRotationPanel ? 1 : 0}|${seg}|${surface.isGth ? 1 : 0}|${surface.pickedTags.join(',')}|${rowSig}|${rotSig}|h${state.rotHistorySamples.length}|c${state.clientFallbackSamples.length}`;
   }
 
   function syncToggleButtons(surface, rot) {
@@ -555,9 +651,10 @@
 
     if (els['eq-ribbon-status-pill']) {
       if (surface && surface.rows.length > 0) {
-        const tenorStr = surface.rows.map((r) => r.label).join(' / ');
+        const baseLabels = (surface.baseRows && surface.baseRows.length ? surface.baseRows : surface.rows).map((r) => r.label).join(' / ');
+        const pickedSuffix = surface.pickedCount > 0 ? ` + ${surface.pickedTags.join('/')}` : '';
         const prefix = surface.isHistorical ? 'HISTORICAL' : (surface.isGth ? 'GTH SURFACE' : 'LIVE SURFACE');
-        els['eq-ribbon-status-pill'].textContent = `${prefix} (${tenorStr})`;
+        els['eq-ribbon-status-pill'].textContent = `${prefix} (${baseLabels}${pickedSuffix})`;
         els['eq-ribbon-status-pill'].className = `text-[10px] font-mono font-bold tracking-wider px-2 py-0.5 rounded border ${
           surface.isGth
             ? 'bg-indigo-950/90 text-indigo-300 border-indigo-700/70'
@@ -604,41 +701,56 @@
       return `${lbl} <span class="${cls} font-semibold">${fmtSigned(val, 2)}</span>`;
     };
 
-    const segs = surface.spreads.map((sp) => (
-      `<span class="inline-flex items-center gap-1.5 whitespace-nowrap">` +
-      `<span class="text-slate-300 font-bold">${sp.label}:</span> ` +
-      `${fmtSpreadMetric('Put', sp.put)} ` +
-      `<span class="text-slate-600">|</span> ${fmtSpreadMetric('ATM', sp.atm)} ` +
-      `<span class="text-slate-600">|</span> ${fmtSpreadMetric('Call', sp.call)} ` +
-      `<span class="text-slate-600">|</span> ${fmtSpreadMetric('RR', sp.rr, 'rr')} ` +
-      `<span class="text-slate-600">|</span> ${fmtSpreadMetric('BF', sp.bf, 'bf')}` +
-      `</span>`
-    ));
+    const segs = surface.spreads.map((sp) => {
+      const lblCls = sp.isPickedSpread ? 'text-cyan-300 font-bold' : 'text-slate-300 font-bold';
+      const wrapCls = sp.isPickedSpread
+        ? 'inline-flex items-center gap-1.5 whitespace-nowrap px-1.5 py-0.5 rounded bg-cyan-950/50 border border-cyan-700/60'
+        : 'inline-flex items-center gap-1.5 whitespace-nowrap';
+      return `<span class="${wrapCls}">` +
+        `<span class="${lblCls}">${sp.label}:</span> ` +
+        `${fmtSpreadMetric('Put', sp.put)} ` +
+        `<span class="text-slate-600">|</span> ${fmtSpreadMetric('ATM', sp.atm)} ` +
+        `<span class="text-slate-600">|</span> ${fmtSpreadMetric('Call', sp.call)} ` +
+        `<span class="text-slate-600">|</span> ${fmtSpreadMetric('RR', sp.rr, 'rr')} ` +
+        `<span class="text-slate-600">|</span> ${fmtSpreadMetric('BF', sp.bf, 'bf')}` +
+        `</span>`;
+    });
 
     bar.innerHTML =
       `<span class="text-slate-500 font-bold uppercase tracking-wider mr-1">Calendar Spreads:</span>` +
       segs.join('<span class="text-slate-700 mx-1">&bull;</span>');
   }
 
-  function inspectTenorFromRibbon(tenorKey) {
-    if (!tenorKey || !window.OvervixProbDist || typeof window.OvervixProbDist.inspectTenor !== 'function') return;
+  function inspectTenorFromRibbon(rowKey) {
+    if (!rowKey || !window.OvervixProbDist) return;
+    const matchedRow = state.lastRenderedRows.find((r) => r.key === rowKey) || null;
+    const isPicked = Boolean(matchedRow && matchedRow.isPicked && matchedRow.slotRef);
+    if (isPicked && typeof window.OvervixProbDist.inspectExpirySlot !== 'function') return;
+    if (!isPicked && typeof window.OvervixProbDist.inspectTenor !== 'function') return;
+
     const now = Date.now();
     if (now - state.lastInspectClickTs < 250) return;
     state.lastInspectClickTs = now;
+
+    const runInspect = () => {
+      if (isPicked) {
+        window.OvervixProbDist.inspectExpirySlot(matchedRow.slotRef);
+      } else {
+        window.OvervixProbDist.inspectTenor(rowKey);
+      }
+    };
 
     const card = els['card-panel-eq-ribbon'];
     if (card && card.classList.contains('chart-card-fullscreen')) {
       const fsBtn = card.querySelector('.btn-chart-fs');
       if (fsBtn) fsBtn.click();
       requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          window.OvervixProbDist.inspectTenor(tenorKey);
-        });
+        requestAnimationFrame(runInspect);
       });
       return;
     }
 
-    window.OvervixProbDist.inspectTenor(tenorKey);
+    runInspect();
   }
 
   function bindPlotClick(el) {
@@ -692,7 +804,7 @@
         const txt = String(tickEl.textContent || '').toUpperCase();
         const m = txt.match(/\b(1D|9D|30D|90D)\b/);
         if (m) {
-          const matchedRow = state.lastRenderedRows.find((r) => r.label.toUpperCase() === m[1]);
+          const matchedRow = state.lastRenderedRows.find((r) => !r.isPicked && r.label.toUpperCase() === m[1]);
           if (matchedRow) {
             inspectTenorFromRibbon(matchedRow.key);
             return;
@@ -768,9 +880,66 @@
     const xVals = rows.map((r, i) => (isCat ? i : Math.sqrt(Math.max(1, r.dte))));
     state.lastRenderedRows = rows;
     state.lastRenderedX = xVals;
-    const xTickText = rows.map((r) => (
-      `<b>${r.label}</b><br><span style="font-size:8.5px;color:#64748b">${r.sub}</span>`
-    ));
+    const xTickText = rows.map((r) => {
+      if (r.isPicked) {
+        const tagClr = r.pickTag === 'B' ? '#fbbf24' : '#22d3ee';
+        return `<b style="color:${tagClr}">${r.label}</b><br><span style="font-size:8.5px;color:${tagClr};font-weight:700">${r.sub}</span>`;
+      }
+      return `<b>${r.label}</b><br><span style="font-size:8.5px;color:#64748b">${r.sub}</span>`;
+    });
+
+    const pickColorFor = (r) => (r.pickTag === 'B' ? '#fbbf24' : '#22d3ee');
+    const mkMarkerStyle = (r, baseClr, baseSize) => (
+      r.isPicked
+        ? { symbol: 'diamond', size: baseSize + 2, color: baseClr, lineClr: pickColorFor(r), lineW: 2 }
+        : { symbol: 'circle', size: baseSize, color: baseClr, lineClr: '#0b0f19', lineW: 1.5 }
+    );
+    const buildMarkerObj = (baseClr, baseSize) => {
+      const styles = rows.map((r) => mkMarkerStyle(r, baseClr, baseSize));
+      return {
+        symbol: styles.map((s) => s.symbol),
+        size: styles.map((s) => s.size),
+        color: styles.map((s) => s.color),
+        line: {
+          color: styles.map((s) => s.lineClr),
+          width: styles.map((s) => s.lineW),
+        },
+      };
+    };
+
+    const pickedShapes = [];
+    const pickedBadgeAnns = [];
+    rows.forEach((r, idx) => {
+      if (!r.isPicked) return;
+      const clr = r.pickTag === 'B' ? 'rgba(251, 191, 36, 0.55)' : 'rgba(34, 211, 238, 0.55)';
+      const txtClr = r.pickTag === 'B' ? '#fbbf24' : '#22d3ee';
+      const xPos = xVals[idx];
+      pickedShapes.push({
+        type: 'line',
+        xref: 'x',
+        x0: xPos,
+        x1: xPos,
+        yref: 'paper',
+        y0: 0,
+        y1: 1,
+        line: { color: clr, width: 1.3, dash: 'dot' },
+      });
+      pickedBadgeAnns.push({
+        xref: 'x',
+        x: xPos,
+        xanchor: 'center',
+        yref: 'paper',
+        y: 0.99,
+        yanchor: 'top',
+        text: `<b>${r.pickTag}</b>`,
+        showarrow: false,
+        bgcolor: 'rgba(11, 15, 25, 0.85)',
+        bordercolor: clr,
+        borderwidth: 1,
+        borderpad: 2,
+        font: { family: 'monospace', size: 9, color: txtClr },
+      });
+    });
 
     const xPad = isCat ? 0.38 : Math.max(0.70, (xVals[xVals.length - 1] - xVals[0]) * 0.11);
     const xRange = [xVals[0] - xPad, xVals[xVals.length - 1] + xPad];
@@ -825,7 +994,7 @@
         : '--';
       return [
         r.key,
-        r.isConstant ? '30D Const' : fmtMaturity(r.expiration, r.dte),
+        r.isConstant ? '30D Const' : (r.isPicked ? `${r.pickTag} · ${fmtMaturity(r.expiration, r.dteDisplay)}` : fmtMaturity(r.expiration, r.dteDisplay)),
         `${r.putIv.toFixed(2)}%`,
         `${r.atmIv.toFixed(2)}%`,
         `${r.callIv.toFixed(2)}%`,
@@ -836,9 +1005,9 @@
           ? `P${fmtStrike(r.putStrike)} / A${fmtStrike(r.atmStrike)} / C${fmtStrike(r.callStrike)}`
           : '--',
         isFiniteNum(r.normBf) ? `${r.normBf.toFixed(3)}x` : '--',
-        `Put ${dP} · ATM ${dA} · Call ${dC}`,
-        dRr,
-        dBf,
+        g ? `Put ${dP} · ATM ${dA} · Call ${dC}` : (r.isPicked ? '-- (Picked expiry)' : `Put ${dP} · ATM ${dA} · Call ${dC}`),
+        g ? dRr : (r.isPicked ? '-- (Picked expiry)' : dRr),
+        g ? dBf : (r.isPicked ? '-- (Picked expiry)' : dBf),
       ];
     });
 
@@ -858,7 +1027,7 @@
         type: 'scatter',
         mode: 'lines+markers+text',
         line: { color: '#22d3ee', width: 2.6, shape: 'spline', smoothing: 0.75 },
-        marker: { color: '#22d3ee', size: 8, line: { color: '#0b0f19', width: 1.5 } },
+        marker: buildMarkerObj('#22d3ee', 8),
         text: callArr.map((v) => `${v.toFixed(1)}%`),
         textposition: 'bottom center',
         textfont: { family: 'monospace', size: 10, color: '#22d3ee' },
@@ -874,7 +1043,7 @@
         line: { color: '#fb7185', width: 2.6, shape: 'spline', smoothing: 0.75 },
         fill: 'tonexty',
         fillcolor: 'rgba(251, 113, 133, 0.14)',
-        marker: { color: '#fb7185', size: 8, line: { color: '#0b0f19', width: 1.5 } },
+        marker: buildMarkerObj('#fb7185', 8),
         text: putArr.map((v) => `${v.toFixed(1)}%`),
         textposition: 'top center',
         textfont: { family: 'monospace', size: 10, color: '#fb7185' },
@@ -888,7 +1057,7 @@
         type: 'scatter',
         mode: 'lines+markers+text',
         line: { color: '#34d399', width: 2.1, dash: 'dash', shape: 'spline', smoothing: 0.75 },
-        marker: { color: '#34d399', size: 7, line: { color: '#0b0f19', width: 1.5 } },
+        marker: buildMarkerObj('#34d399', 7),
         text: atmArr.map((v) => `${v.toFixed(1)}%`),
         textposition: atmPositions,
         textfont: { family: 'monospace', size: 10, color: '#6ee7b7' },
@@ -1072,7 +1241,8 @@
         font: { size: 9.5, color: '#cbd5e1' },
         bgcolor: 'rgba(0,0,0,0)',
       },
-      annotations: ivAnnotations,
+      shapes: pickedShapes,
+      annotations: [...ivAnnotations, ...pickedBadgeAnns],
     };
 
     bindContainerClick(ivEl);
@@ -1080,7 +1250,7 @@
       .then(() => bindPlotClick(ivEl));
 
     if (els['eq-ribbon-iv-meta']) {
-      const dteSummary = rows.map((r) => `${r.label}:${r.dte}d`).join(' · ');
+      const dteSummary = rows.map((r) => `${r.isPicked ? `[${r.pickTag}]${r.label}` : r.label}:${r.isPicked ? r.dteDisplay : r.dte}d`).join(' · ');
       const spotStr = surface.refSpot ? ` · Ref ${surface.refSpot.toFixed(0)}` : '';
       const ghostSuffix = hasGhost
         ? ` · Ghost: ${ghost.label}`
@@ -1138,7 +1308,7 @@
         line: { color: '#fbbf24', width: 2.6, shape: 'spline', smoothing: 0.75 },
         fill: 'tozeroy',
         fillcolor: 'rgba(251, 191, 36, 0.14)',
-        marker: { color: '#fbbf24', size: 8, line: { color: '#0b0f19', width: 1.5 } },
+        marker: buildMarkerObj('#fbbf24', 8),
         text: rrLabels,
         textposition: 'top center',
         textfont: { family: 'monospace', size: 10, color: '#fde68a' },
@@ -1197,7 +1367,8 @@
         tickfont: { family: 'monospace', size: 10 },
       },
       showlegend: false,
-      annotations: rrAnnotations,
+      shapes: pickedShapes,
+      annotations: [...rrAnnotations, ...pickedBadgeAnns],
     };
 
     bindContainerClick(rrEl);
@@ -1261,7 +1432,7 @@
         line: { color: '#d946ef', width: 2.6, shape: 'spline', smoothing: 0.75 },
         fill: 'tozeroy',
         fillcolor: 'rgba(217, 70, 239, 0.15)',
-        marker: { color: '#e879f9', size: 8, line: { color: '#0b0f19', width: 1.5 } },
+        marker: buildMarkerObj('#e879f9', 8),
         text: bfLabels,
         textposition: 'top center',
         textfont: { family: 'monospace', size: 10, color: '#f5d0fe' },
@@ -1320,7 +1491,8 @@
         tickfont: { family: 'monospace', size: 10 },
       },
       showlegend: false,
-      annotations: bfAnnotations,
+      shapes: pickedShapes,
+      annotations: [...bfAnnotations, ...pickedBadgeAnns],
     };
 
     bindContainerClick(bfEl);
@@ -2229,11 +2401,18 @@
     renderAll(true);
   }
 
+  function setExternalExpirySlots(slots) {
+    state.externalExpirySlots = Array.isArray(slots) ? slots.slice() : [];
+    if (!state.initialized) init();
+    renderAll(true);
+  }
+
   window.OvervixEqRibbon = {
     init,
     updateFromDashboard,
     resize,
     scrollAndFlash,
     inspectRotation,
+    setExternalExpirySlots,
   };
 })();
