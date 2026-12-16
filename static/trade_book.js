@@ -139,6 +139,10 @@
     return `+${(hrs / 24).toFixed(1)}d elapsed`;
   }
 
+  function _vc() {
+    return window.OvervixVarClock || null;
+  }
+
   function _legPriceAt(S, leg, dteDays, ivPct) {
     const rType = leg.right === 'P' ? 'put' : 'call';
     if (dteDays <= 0) {
@@ -154,7 +158,7 @@
    * Compute live BSM mark estimate (or latest IBKR mark), remaining DTEs, and 4-way
    * P&L attribution (Spot / Theta / Vega / Basis) for any 1-4 leg trade.
    */
-  function estimateTradeLiveState(trade, spotOverride) {
+  function estimateTradeLiveState(trade, spotOverride, opts = {}) {
     if (!trade) return null;
     const legs = trade.legs || [];
     const qty = Math.max(1, Number(trade.qty || 1));
@@ -162,6 +166,16 @@
     const refSpot = Number((spotOverride && spotOverride > 0) ? spotOverride : (tb.liveSpot > 0 ? tb.liveSpot : entrySpot));
     const entryDebitPts = Number(trade.entry_debit_pts || 0);
     const costBase = Math.max(1.0, Math.abs(entryDebitPts));
+
+    const vc = _vc();
+    const useVarTime = opts.useVarTime !== undefined ? Boolean(opts.useVarTime) : true;
+    const useVar = Boolean(useVarTime && vc);
+
+    const asOfUtcMs = opts.asOfUtc ? Date.parse(opts.asOfUtc) : NaN;
+    const isAsOfMode = Number.isFinite(asOfUtcMs);
+    const evalEtMs = vc ? (isAsOfMode ? vc.utcMsToEtPseudoMs(asOfUtcMs) : vc.nowEtPseudoMs()) : null;
+    const createdUtcMs = trade.created_at_utc ? Date.parse(trade.created_at_utc) : NaN;
+    const entryEtMs = (vc && Number.isFinite(createdUtcMs)) ? vc.utcMsToEtPseudoMs(createdUtcMs) : null;
 
     const snaps = Array.isArray(trade.snapshots) ? trade.snapshots : [];
     const lastSnap = snaps.length ? snaps[snaps.length - 1] : null;
@@ -185,6 +199,8 @@
     let liveSpreadValPts = 0;
     let frontRem = null;
     let backRem = null;
+    let frontRemVar = null;
+    let backRemVar = null;
     let minRem = Infinity;
     let anyExpired = false;
     let srcLabel = hasPostSnap
@@ -194,24 +210,65 @@
         : 'Live BSM Curve Est');
 
     const spotMovePct = entrySpot > 0 ? ((refSpot - entrySpot) / entrySpot) * 100 : 0;
-    const snapAgeMin = hasAnchorSnap && lastSnap.ts_utc ? (Date.now() - Date.parse(lastSnap.ts_utc)) / 60000 : Infinity;
-    const exactSnapMatch = hasAnchorSnap && snapAgeMin <= 5 && Math.abs(refSpot - Number(lastSnap.spot || refSpot)) <= 1.2;
+    const refNowUtcMs = isAsOfMode ? asOfUtcMs : Date.now();
+    const snapAgeMin = hasAnchorSnap && lastSnap.ts_utc ? (refNowUtcMs - Date.parse(lastSnap.ts_utc)) / 60000 : Infinity;
+    const exactSnapMatch = hasAnchorSnap && snapAgeMin >= -1 && snapAgeMin <= 5 && Math.abs(refSpot - Number(lastSnap.spot || refSpot)) <= 1.2;
 
     const legMarks = legs.map((leg) => {
-      const remDte = computeRemainingDte(leg.iso_date, leg.settlement);
+      const sLeg = snapLegById[leg.id];
+      let remDte;
+      if (isAsOfMode && vc && evalEtMs !== null && leg.iso_date) {
+        remDte = vc.computeCalDaysToExpiry(evalEtMs, leg.iso_date, leg.settlement);
+      } else if (isAsOfMode && sLeg && typeof sLeg.dte_rem === 'number' && isFinite(sLeg.dte_rem)) {
+        remDte = Math.max(0, Number(sLeg.dte_rem));
+      } else {
+        remDte = computeRemainingDte(leg.iso_date, leg.settlement);
+      }
+      const remVarRaw = (vc && evalEtMs !== null && leg.iso_date && remDte > 0)
+        ? vc.computeVarDaysToExpiry(evalEtMs, leg.iso_date, leg.settlement)
+        : null;
+      const remVarDays = (remVarRaw !== null && isFinite(remVarRaw)) ? remVarRaw : remDte;
+
       if (remDte <= 0) anyExpired = true;
       minRem = Math.min(minRem, remDte);
-      if (leg.bucket === 'front' && (frontRem === null || remDte < frontRem)) frontRem = remDte;
-      if (leg.bucket === 'back' && (backRem === null || remDte > backRem)) backRem = remDte;
+      if (leg.bucket === 'front' && (frontRem === null || remDte < frontRem)) {
+        frontRem = remDte;
+        frontRemVar = remVarDays;
+      }
+      if (leg.bucket === 'back' && (backRem === null || remDte > backRem)) {
+        backRem = remDte;
+        backRemVar = remVarDays;
+      }
 
-      const sLeg = snapLegById[leg.id];
       const curIv = (hasAnchorSnap && sLeg && typeof sLeg.iv === 'number' && sLeg.iv > 0) ? sLeg.iv : Number(leg.entry_iv || 18);
       const entryDte = Math.max(0, Number(leg.entry_dte || 0));
       const entryIv = Number(leg.entry_iv || curIv);
+      const rType = leg.right === 'P' ? 'put' : 'call';
 
       const p0 = _legPriceAt(entrySpot, leg, entryDte, entryIv);
       const p1 = _legPriceAt(refSpot, leg, entryDte, entryIv);
-      const p2 = _legPriceAt(refSpot, leg, remDte, entryIv);
+
+      let p2;
+      if (remDte <= 0) {
+        p2 = _legPriceAt(refSpot, leg, 0, 0);
+      } else if (useVar && leg.iso_date) {
+        const closeMs = vc.getExpiryCloseEtMs(leg.iso_date, leg.settlement);
+        const legEntryEtMs = entryEtMs !== null ? entryEtMs : (closeMs !== null ? closeMs - entryDte * 86400000 : null);
+        const entryVarDays = legEntryEtMs !== null ? vc.computeVarDaysToExpiry(legEntryEtMs, leg.iso_date, leg.settlement) : null;
+        if (entryVarDays !== null && entryVarDays > 1e-6 && entryDte > 1e-6 && remVarDays > 1e-6) {
+          const entryTCal = Math.max(1e-8, entryDte / 365.0);
+          const entryTVar = Math.max(1e-8, entryVarDays / vc.EFF_DAYS_PER_YEAR);
+          const remTCal = remDte / 365.0;
+          const remTVar = Math.max(1e-8, remVarDays / vc.EFF_DAYS_PER_YEAR);
+          const entryVarIv = vc.calIvToVarIv(entryIv, entryTCal, entryTVar);
+          p2 = vc.bsmVar(refSpot, Number(leg.strike), remTCal, remTVar, RISK_FREE_RATE, DIV_YIELD, Math.max(1.0, entryVarIv) / 100.0, rType).price;
+        } else {
+          p2 = _legPriceAt(refSpot, leg, remDte, entryIv);
+        }
+      } else {
+        p2 = _legPriceAt(refSpot, leg, remDte, entryIv);
+      }
+
       const p3 = _legPriceAt(refSpot, leg, remDte, curIv);
 
       let markPx = p3;
@@ -220,7 +277,21 @@
       } else if (hasAnchorSnap && sLeg && typeof sLeg.mid === 'number' && (sLeg.source === 'ibkr' || sLeg.source === 'ibkr_model')) {
         const snapDte = Math.max(0.001, Number(sLeg.dte_rem || remDte));
         const bsmAtSnap = _legPriceAt(Number(lastSnap.spot || refSpot), leg, snapDte, curIv);
-        markPx = Math.max(0, Number(sLeg.mid) + (p3 - bsmAtSnap));
+        let p3Ext = p3;
+        if (useVar && !isAsOfMode && lastSnap.ts_utc && leg.iso_date && remVarDays > 1e-6) {
+          const snapUtcMs = Date.parse(lastSnap.ts_utc);
+          const snapEtMs = Number.isFinite(snapUtcMs) ? vc.utcMsToEtPseudoMs(snapUtcMs) : null;
+          const snapVarDays = snapEtMs !== null ? vc.computeVarDaysToExpiry(snapEtMs, leg.iso_date, leg.settlement) : null;
+          if (snapVarDays !== null && snapVarDays > 1e-6) {
+            const snapTCal = Math.max(1e-8, snapDte / 365.0);
+            const snapTVar = Math.max(1e-8, snapVarDays / vc.EFF_DAYS_PER_YEAR);
+            const curVarIv = vc.calIvToVarIv(curIv, snapTCal, snapTVar);
+            const remTCal = remDte / 365.0;
+            const remTVar = Math.max(1e-8, remVarDays / vc.EFF_DAYS_PER_YEAR);
+            p3Ext = vc.bsmVar(refSpot, Number(leg.strike), remTCal, remTVar, RISK_FREE_RATE, DIV_YIELD, Math.max(1.0, curVarIv) / 100.0, rType).price;
+          }
+        }
+        markPx = Math.max(0, Number(sLeg.mid) + (p3Ext - bsmAtSnap));
       }
 
       const mult = Number(leg.side || 1) * Math.max(1, Number(leg.ratio || 1));
@@ -229,12 +300,19 @@
       v2 += mult * p2;
       v3 += mult * p3;
       liveSpreadValPts += mult * markPx;
-      return { id: leg.id, remDte, curIv, markPx, expired: remDte <= 0 };
+      return { id: leg.id, remDte, remVarDays, curIv, markPx, expired: remDte <= 0 };
     });
 
     if (!isFinite(minRem)) minRem = 0;
-    if (frontRem === null) frontRem = minRem;
-    if (backRem === null) backRem = legMarks.reduce((mx, m) => Math.max(mx, m.remDte), 0);
+    if (frontRem === null) {
+      frontRem = minRem;
+      frontRemVar = legMarks.length ? legMarks.reduce((mn, m) => Math.min(mn, m.remVarDays), Infinity) : minRem;
+      if (!isFinite(frontRemVar)) frontRemVar = frontRem;
+    }
+    if (backRem === null) {
+      backRem = legMarks.reduce((mx, m) => Math.max(mx, m.remDte), 0);
+      backRemVar = legMarks.reduce((mx, m) => Math.max(mx, m.remVarDays), 0);
+    }
 
     if (exactSnapMatch && !anyExpired) {
       liveSpreadValPts = Number(lastSnap.spread_val_pts);
@@ -258,6 +336,7 @@
 
     return {
       isClosed,
+      clockMode: useVar ? 'var' : 'cal',
       entryDebitPts,
       entryDebitUsd: entryDebitPts * MULTIPLIER * qty,
       liveSpreadValPts: finalValPts,
@@ -267,6 +346,8 @@
       roiPct,
       frontRem,
       backRem,
+      frontRemVar,
+      backRemVar,
       minRem,
       anyExpired,
       hasUrgentExpiry: !isClosed && minRem <= 1.0,

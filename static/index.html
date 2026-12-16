@@ -2075,6 +2075,10 @@
           <div class="flex flex-wrap items-center gap-2">
             <h2 id="sc-modal-title" class="text-base font-bold tracking-tight text-white">SPX Calendar &amp; Diagonal Scenario Calculator</h2>
             <span id="sc-header-expiry-badge" class="px-2 py-0.5 rounded-md text-[11px] sc-mono-num font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30">--</span>
+            <div class="flex items-center space-x-0.5 bg-slate-950/80 p-0.5 rounded-lg border border-slate-800" role="group" aria-label="Calculator Volatility Clock">
+              <button id="sc-btn-clock-var" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-teal-500/20 text-teal-300 border border-teal-500/45 transition cursor-pointer whitespace-nowrap" title="Variance-Time clock (RTH 70% / Overnight 30% / Weekend &amp; Holiday 8% / Half-Day 65%, ~261.1 eff. d/yr). Fixes holiday-density distortion, weekend fake theta, and Theta/Vega cross-talk while keeping Cal BS broker IV inputs.">Var-T</button>
+              <button id="sc-btn-clock-cal" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold text-slate-400 hover:text-white border border-transparent transition cursor-pointer whitespace-nowrap" title="Standard 365-day Black-Scholes calendar clock (matches raw broker calendar DTE scaling).">Cal BS</button>
+            </div>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs sc-mono-num text-slate-400">
             <span>SPX REF: <strong id="sc-header-spot" class="text-slate-100">----.--</strong></span>
@@ -2082,6 +2086,7 @@
             <span>r: 4.5% &middot; q: 1.3% &middot; 100x</span>
             <span class="text-slate-600">&middot;</span>
             <span id="sc-header-summary" class="text-cyan-400">Live Term Structure Seeded</span>
+            <span id="sc-header-vol-spread" class="hidden px-1.5 py-0.25 rounded text-[10px] sc-mono-num bg-teal-950/70 text-teal-300 border border-teal-700/50"></span>
           </div>
         </div>
 
@@ -2237,7 +2242,10 @@
             <div id="sc-trk-elapsed" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
           </div>
           <div class="bg-[#0b0f19]/80 border border-slate-800 rounded-lg p-2 col-span-2 lg:col-span-1">
-            <div class="text-[10px] uppercase tracking-wider text-slate-400">P&amp;L Attribution</div>
+            <div class="flex items-center justify-between">
+              <div class="text-[10px] uppercase tracking-wider text-slate-400">P&amp;L Attribution</div>
+              <span id="sc-trk-attr-clock-badge" class="ml-1 px-1 py-0.2 rounded text-[8px] font-mono font-bold bg-teal-950/80 text-teal-300 border border-teal-700/60">VAR-T</span>
+            </div>
             <div class="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] sc-mono-num mt-0.5">
               <div class="flex justify-between"><span class="text-slate-400">Spot:</span><span id="sc-trk-attr-spot" class="text-slate-200">$0</span></div>
               <div class="flex justify-between"><span class="text-slate-400">Theta:</span><span id="sc-trk-attr-theta" class="text-slate-200">$0</span></div>
@@ -2389,6 +2397,7 @@
                     <input id="sc-short-mid" type="number" step="0.05" value="" placeholder="Auto" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-2 py-1 text-xs sc-mono-num text-amber-300 placeholder-slate-500 focus:border-amber-400 focus:outline-none" />
                   </div>
                 </div>
+                <div id="sc-leg-a-var-meta" class="text-[10px] sc-mono-num text-teal-300/90 flex items-center justify-between gap-2 pt-0.5"></div>
               </div>
 
               <div class="bg-[#0b0f19]/80 border border-amber-500/30 rounded-xl p-2.5 space-y-2">
@@ -2417,6 +2426,7 @@
                     <input id="sc-long-mid" type="number" step="0.05" value="" placeholder="Auto" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-2 py-1 text-xs sc-mono-num text-amber-300 placeholder-slate-500 focus:border-amber-400 focus:outline-none" />
                   </div>
                 </div>
+                <div id="sc-leg-b-var-meta" class="text-[10px] sc-mono-num text-teal-300/90 flex items-center justify-between gap-2 pt-0.5"></div>
               </div>
             </div>
 
@@ -2452,6 +2462,7 @@
                     <input id="sc-dbl-put-lmid" type="number" step="0.05" placeholder="Auto" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-amber-300 placeholder-slate-500 focus:border-amber-400 focus:outline-none" />
                   </div>
                 </div>
+                <div id="sc-dbl-put-var-meta" class="text-[10px] sc-mono-num text-teal-300/90 flex items-center justify-between gap-2 pt-0.5"></div>
               </div>
 
               <div class="bg-[#0b0f19]/80 border border-emerald-500/30 rounded-xl p-2.5 space-y-2">
@@ -2484,6 +2495,7 @@
                     <input id="sc-dbl-call-lmid" type="number" step="0.05" placeholder="Auto" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-amber-300 placeholder-slate-500 focus:border-amber-400 focus:outline-none" />
                   </div>
                 </div>
+                <div id="sc-dbl-call-var-meta" class="text-[10px] sc-mono-num text-teal-300/90 flex items-center justify-between gap-2 pt-0.5"></div>
               </div>
             </div>
 
@@ -2526,12 +2538,9 @@
                   <span class="text-slate-300 font-medium">Evaluation Time</span>
                   <span id="sc-val-eval-time" class="sc-mono-num font-semibold text-white">55%</span>
                 </div>
-                <input id="sc-slider-eval-time" type="range" min="0" max="100" step="5" value="55" class="w-full" />
-                <div class="flex items-center gap-1.5 mt-1.5">
-                  <button data-sc-eval="0" type="button" class="sc-eval-btn flex-1 py-1 px-1.5 rounded text-[10px] sc-mono-num border cursor-pointer transition-all">T+0 (Now)</button>
-                  <button data-sc-eval="55" type="button" class="sc-eval-btn flex-1 py-1 px-1.5 rounded text-[10px] sc-mono-num border cursor-pointer transition-all">Post-Event (55%)</button>
-                  <button data-sc-eval="100" type="button" class="sc-eval-btn flex-1 py-1 px-1.5 rounded text-[10px] sc-mono-num border cursor-pointer transition-all">A Expiry (100%)</button>
-                </div>
+                <input id="sc-slider-eval-time" type="range" min="0" max="100" step="1" value="55" class="w-full" />
+                <div id="sc-eval-milestones" class="grid grid-cols-4 gap-1 mt-1.5"></div>
+                <div id="sc-eval-var-sub" class="text-[10px] sc-mono-num text-slate-400 mt-1 flex items-center justify-between gap-2"></div>
               </div>
 
               <div id="sc-front-iv-wrap" class="transition-opacity">
@@ -2558,14 +2567,15 @@
 
               <div class="bg-[#0b0f19]/80 border border-slate-800 rounded-lg p-2.5 space-y-1.5">
                 <div class="flex items-center justify-between">
-                  <label class="flex items-center gap-2 cursor-pointer select-none">
+                  <label class="flex items-center gap-2 cursor-pointer select-none" title="30D VIX/SPX benchmark beta with T^-0.38 term-structure decay, SVI fixed-strike skew slide, and multiplicative log-vol scaling">
                     <input id="sc-toggle-beta" type="checkbox" checked class="w-3.5 h-3.5 rounded accent-cyan-400 cursor-pointer" />
-                    <span class="text-xs font-medium text-slate-200">Spot-Vol Beta (Skew Dynamics)</span>
+                    <span class="text-xs font-medium text-slate-200">Spot-Vol Beta (30D Bench &middot; Skew)</span>
                   </label>
                   <span id="sc-val-beta" class="text-[11px] sc-mono-num text-cyan-300">+1.80v / -1%</span>
                 </div>
                 <div id="sc-beta-wrap" class="transition-opacity">
                   <input id="sc-slider-beta" type="range" min="0.0" max="3.0" step="0.1" value="1.8" class="w-full" />
+                  <div id="sc-beta-eff-sub" class="text-[10px] sc-mono-num text-slate-400 flex items-center justify-between gap-2 mt-1"></div>
                 </div>
               </div>
             </div>
@@ -2602,12 +2612,15 @@
 
           <!-- Entry Net Greeks Strip -->
           <div class="bg-[#131a2a] border border-slate-800/80 rounded-xl px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs sc-mono-num">
-            <span class="text-[10px] font-sans uppercase tracking-wider font-bold text-slate-400">Entry Net Greeks</span>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[10px] font-sans uppercase tracking-wider font-bold text-slate-400">Entry Net Greeks</span>
+              <span id="sc-greeks-clock-badge" class="px-1.5 py-0.25 rounded text-[9px] font-bold tracking-wider bg-teal-950/80 text-teal-300 border border-teal-700/60">VAR-T</span>
+            </div>
             <div class="flex flex-wrap items-center gap-x-5 gap-y-1">
               <div><span class="text-slate-400">Delta:</span> <span id="sc-metric-delta" class="font-semibold text-white">+0.000</span></div>
               <div><span class="text-slate-400">Gamma:</span> <span id="sc-metric-gamma" class="font-semibold text-rose-400">-0.0000</span></div>
-              <div><span class="text-slate-400">Theta/d:</span> <span id="sc-metric-theta" class="font-semibold text-emerald-400">+$0</span></div>
-              <div><span class="text-slate-400">Vega/+1v:</span> <span id="sc-metric-vega" class="font-semibold text-cyan-400">+$0</span></div>
+              <div><span id="sc-lbl-theta" class="text-slate-400">Theta/vd:</span> <span id="sc-metric-theta" class="font-semibold text-emerald-400">+$0</span></div>
+              <div><span id="sc-lbl-vega" class="text-slate-400">Vega/+1v:</span> <span id="sc-metric-vega" class="font-semibold text-cyan-400">+$0</span></div>
               <div><span class="text-slate-400">Vanna:</span> <span id="sc-metric-vanna" class="font-semibold text-violet-300">+0.0000</span></div>
             </div>
           </div>
@@ -2621,7 +2634,7 @@
               </div>
               <div class="flex flex-wrap items-center gap-3 text-[11px] sc-mono-num">
                 <span class="flex items-center gap-1.5 text-cyan-300"><span class="w-3 h-0.5 bg-cyan-400 rounded-full inline-block"></span> Scenario Eval</span>
-                <span class="flex items-center gap-1.5 text-amber-300/90"><span class="w-3 h-0.5 border-t-2 border-dashed border-amber-400 inline-block"></span> Const. IV</span>
+                <span class="flex items-center gap-1.5 text-amber-300/90"><span class="w-3 h-0.5 border-t-2 border-dashed border-amber-400 inline-block"></span> <span id="sc-legend-const-iv">Const. Var-T IV</span></span>
                 <span class="flex items-center gap-1.5 text-slate-400"><span class="w-3 h-0.5 border-t border-dashed border-slate-500 inline-block"></span> T+0 Now</span>
               </div>
             </div>
@@ -2635,10 +2648,10 @@
                 </div>
                 <div class="space-y-1">
                   <div class="flex justify-between gap-3"><span class="text-cyan-300">Scenario P&amp;L:</span><span id="sc-tt-eval" class="font-bold text-emerald-400">+$0</span></div>
-                  <div class="flex justify-between gap-3 text-[11px]"><span class="text-amber-300/90">Const-IV P&amp;L:</span><span id="sc-tt-base" class="text-slate-200">+$0</span></div>
+                  <div class="flex justify-between gap-3 text-[11px]"><span id="sc-tt-base-lbl" class="text-amber-300/90">Const-IV P&amp;L:</span><span id="sc-tt-base" class="text-slate-200">+$0</span></div>
                   <div class="flex justify-between gap-3 text-[11px]"><span class="text-slate-400">T+0 P&amp;L:</span><span id="sc-tt-now" class="text-slate-300">$0</span></div>
                   <div class="border-t border-slate-800/90 pt-1 mt-1 space-y-0.5 text-[10px]">
-                    <div class="flex justify-between gap-3"><span class="text-slate-400">Eff. Front IV:</span><span id="sc-tt-front-iv" class="text-sky-300">--%</span></div>
+                    <div class="flex justify-between gap-3"><span id="sc-tt-front-lbl" class="text-slate-400">Eff. Front IV:</span><span id="sc-tt-front-iv" class="text-sky-300">--%</span></div>
                     <div class="flex justify-between gap-3"><span id="sc-tt-back-lbl" class="text-slate-400">Eff. Back IV:</span><span id="sc-tt-back-iv" class="text-amber-300">--%</span></div>
                   </div>
                 </div>
@@ -2690,9 +2703,10 @@
   </div>
 
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + PROB DIST + DASHBOARD SCRIPT -->
-  <script src="/static/trade_book.js?v=1.0"></script>
-  <script src="/static/spread_calc.js?v=2.6"></script>
-  <script src="/static/prob_dist.js?v=1.15"></script>
+  <script src="/static/var_clock.js?v=1.0"></script>
+  <script src="/static/trade_book.js?v=1.1"></script>
+  <script src="/static/spread_calc.js?v=2.9"></script>
+  <script src="/static/prob_dist.js?v=1.16"></script>
   <script src="/static/eq_ribbon.js?v=1.7"></script>
   <script src="/static/report_export.js?v=1.2"></script>
   <script src="/static/dashboard.js?v=11.26"></script>

@@ -2428,6 +2428,10 @@
     getUiSnapshot,
     renderTenorForReport,
     restoreUiSnapshot,
+    fitSVI3Point,
+    fitSVI5Point,
+    evalSmileVol,
+    anchorVolsFromParams,
     // Expose pure math helpers for diagnostics/testing if needed
     _fitSVI3Point: fitSVI3Point,
     _runModel: runModel,

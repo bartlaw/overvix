@@ -19,6 +19,13 @@
   const CHART_RANGE_MAX = 15.0;
   const CHART_RANGE_DEFAULT = 3.5;
 
+  const BETA_TERM_ALPHA = 0.38;
+  const BETA_VAR_T30 = 30.0 * (261.06 / 365.0);
+  const BETA_VAR_TMIN = 2.0;
+  const BETA_CAL_T30 = 30.0;
+  const BETA_CAL_TMIN = 2.0 * (365.0 / 261.06);
+  const BETA_LOG_SAT = 1.35;
+
   const sc = {
     initialized: false,
     isOpen: false,
@@ -65,6 +72,9 @@
     twsUnderlying: 'SPX',
     twsXspStrikeOverrides: {},
     // Scenario Controls
+    clockMode: 'var', // 'var' | 'cal'
+    evalTimestampEtMs: null,
+    evalMilestones: [],
     spotMovePct: 0.0,
     evalTimePct: 55,
     defaultFrontCrush: -3.0,
@@ -240,6 +250,464 @@
 
   function _divYieldForBucket(bucket) {
     return _divYieldForExp(_getExpByKey(bucket === 'back' ? sc.backKey : sc.frontKey));
+  }
+
+  function _vc() {
+    return window.OvervixVarClock || null;
+  }
+
+  function _pd() {
+    return window.OvervixProbDist || null;
+  }
+
+  function _collectNormalizedSurfaceSmiles() {
+    const out = [];
+    const seen = new Set();
+    const ingest = (sm, dteHint) => {
+      if (!sm || typeof sm !== 'object') return;
+      const a = Number(sm.atm_iv);
+      const p = Number(sm.put_iv);
+      const c = Number(sm.call_iv);
+      if (!(a > 0 && p > 0 && c > 0)) return;
+      const dte = Math.max(0.25, Number(dteHint || sm.dte_exact || sm.dte || 30));
+      const key = `${dte.toFixed(2)}_${a.toFixed(2)}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        dte,
+        normRr: (p - c) / a,
+        normBf: (0.5 * (p + c) - a) / a,
+      });
+    };
+    Object.entries(sc.skewByKey || {}).forEach(([k, sm]) => {
+      const meta = _getExpByKey(k);
+      ingest(sm, sm && (sm.dte_exact || sm.dte) || (meta && meta.dteFrac));
+    });
+    (sc.surfaceSmiles || []).forEach((entry) => {
+      if (entry && entry.smile) ingest(entry.smile, entry.dte);
+    });
+    out.sort((x, y) => x.dte - y.dte);
+    return out;
+  }
+
+  function _interpSurfaceShape(targetCalDte, sortedSmiles) {
+    if (!sortedSmiles || !sortedSmiles.length) {
+      return { normRr: 0.22, normBf: 0.035, source: 'default' };
+    }
+    const d = Math.max(0.25, Number(targetCalDte || 30));
+    if (d <= sortedSmiles[0].dte || sortedSmiles.length === 1) {
+      return { normRr: sortedSmiles[0].normRr, normBf: sortedSmiles[0].normBf, source: 'surface' };
+    }
+    const last = sortedSmiles[sortedSmiles.length - 1];
+    if (d >= last.dte) {
+      return { normRr: last.normRr, normBf: last.normBf, source: 'surface' };
+    }
+    const lnD = Math.log(d);
+    for (let i = 1; i < sortedSmiles.length; i++) {
+      const s0 = sortedSmiles[i - 1];
+      const s1 = sortedSmiles[i];
+      if (d <= s1.dte) {
+        const l0 = Math.log(Math.max(0.25, s0.dte));
+        const l1 = Math.log(Math.max(0.25, s1.dte));
+        const w = (l1 - l0) > 1e-6 ? Math.max(0, Math.min(1, (lnD - l0) / (l1 - l0))) : 0;
+        return {
+          normRr: s0.normRr + w * (s1.normRr - s0.normRr),
+          normBf: s0.normBf + w * (s1.normBf - s0.normBf),
+          source: 'surface',
+        };
+      }
+    }
+    return { normRr: last.normRr, normBf: last.normBf, source: 'surface' };
+  }
+
+  function _fitBucketSvi(bucket, expObj, dteCal0, remCalDays, tEffYears, atmActiveIvPct, qEff, sortedSmiles) {
+    const pd = _pd();
+    const tRemCalYr = Math.max(1e-6, remCalDays / 365.0);
+    const carryFactor = Math.exp((RISK_FREE_RATE - qEff) * tRemCalYr);
+    const fRef = sc.spot * carryFactor;
+    const sigAtm = Math.max(0.02, atmActiveIvPct / 100.0);
+    const tEff = Math.max(1800.0 / (365.0 * 86400.0), tEffYears);
+    const sm = (expObj && expObj.key) ? sc.skewByKey[expObj.key] : null;
+
+    if (
+      sm &&
+      typeof sm.atm_iv === 'number' && sm.atm_iv > 0 &&
+      typeof sm.put_iv === 'number' && sm.put_iv > 0 &&
+      typeof sm.call_iv === 'number' && sm.call_iv > 0 &&
+      remCalDays >= 0.70 * Math.max(0.1, dteCal0)
+    ) {
+      const scale = sigAtm / (Number(sm.atm_iv) / 100.0);
+      const normRr = (Number(sm.put_iv) - Number(sm.call_iv)) / Number(sm.atm_iv);
+      if (pd && typeof pd.fitSVI3Point === 'function') {
+        const sqrtT = Math.sqrt(tEff);
+        const sigP = Math.max(0.02, (Number(sm.put_iv) / 100.0) * scale);
+        const sigC = Math.max(0.02, (Number(sm.call_iv) / 100.0) * scale);
+        const hasAtmK = typeof sm.atm_strike === 'number' && sm.atm_strike > 0;
+        const kAtm = hasAtmK ? Math.log(sm.atm_strike / fRef) : 0;
+        const kP = (sm.put_strike && sm.put_strike > 0 && (hasAtmK ? sm.put_strike < sm.atm_strike : sm.put_strike < fRef))
+          ? Math.log(sm.put_strike / fRef)
+          : (-0.6745 * sigP * sqrtT + 0.5 * sigP * sigP * tEff);
+        const kC = (sm.call_strike && sm.call_strike > 0 && (hasAtmK ? sm.call_strike > sm.atm_strike : sm.call_strike > fRef))
+          ? Math.log(sm.call_strike / fRef)
+          : (0.6745 * sigC * sqrtT + 0.5 * sigC * sigC * tEff);
+
+        const pts5 = [
+          { label: '25Δ Put', k: kP, sig: sigP, weight: 3.0 },
+          { label: 'ATM', k: kAtm, sig: sigAtm, weight: 8.0 },
+          { label: '25Δ Call', k: kC, sig: sigC, weight: 3.0 },
+        ];
+        const add10 = (lbl, kStr, ivRaw, liqFlag, spreadPct, zEst) => {
+          if (!(typeof ivRaw === 'number' && ivRaw > 0) || liqFlag === false) return;
+          const sig10 = Math.max(0.02, (Number(ivRaw) / 100.0) * scale);
+          const refBase = hasAtmK ? sm.atm_strike : fRef;
+          const okK = kStr && kStr > 0 && (zEst < 0 ? kStr < refBase : kStr > refBase);
+          const kLog = okK ? Math.log(kStr / fRef) : (zEst * sig10 * sqrtT + 0.5 * sig10 * sig10 * tEff);
+          const wt = typeof spreadPct === 'number' ? Math.min(1.6, Math.max(0.30, 0.12 / Math.max(0.05, spreadPct))) : 1.4;
+          pts5.push({ label: lbl, k: kLog, sig: sig10, weight: wt });
+        };
+        add10('10Δ Put', sm.put10_strike, sm.put10_iv, sm.put10_liquid, sm.put10_spread_pct, -1.2816);
+        add10('10Δ Call', sm.call10_strike, sm.call10_iv, sm.call10_liquid, sm.call10_spread_pct, +1.2816);
+
+        let fit = null;
+        if (typeof pd.fitSVI5Point === 'function' && pts5.filter((pt) => pt.weight > 0).length >= 4) {
+          fit = pd.fitSVI5Point(fRef, tEff, pts5);
+        }
+        if (!fit) {
+          fit = pd.fitSVI3Point(fRef, tEff, sigAtm, sigP, sigC, {
+            putStrike: sm.put_strike,
+            atmStrike: sm.atm_strike,
+            callStrike: sm.call_strike,
+          });
+        }
+        if (fit) {
+          return {
+            fit,
+            fRef,
+            carryFactor,
+            tEff,
+            source: fit.model === 'svi_5pt' ? 'SVI-5pt' : 'SVI-3pt',
+            normRr,
+          };
+        }
+      }
+      return { fit: null, fRef, carryFactor, tEff, source: 'RR-Slope', normRr };
+    }
+
+    const shape = _interpSurfaceShape(remCalDays, sortedSmiles);
+    if (pd && typeof pd.fitSVI3Point === 'function') {
+      const sigP = Math.max(0.02, sigAtm * (1.0 + shape.normBf + 0.5 * shape.normRr));
+      const sigC = Math.max(0.02, sigAtm * (1.0 + shape.normBf - 0.5 * shape.normRr));
+      const fit = pd.fitSVI3Point(fRef, tEff, sigAtm, sigP, sigC);
+      if (fit) {
+        return {
+          fit,
+          fRef,
+          carryFactor,
+          tEff,
+          source: 'SVI-3pt',
+          normRr: shape.normRr,
+        };
+      }
+    }
+    return { fit: null, fRef, carryFactor, tEff, source: 'RR-Slope', normRr: shape.normRr };
+  }
+
+  function _buildBetaModelsForLegs(legs, legMetricsById, evalCtx) {
+    const vc = _vc();
+    const pd = _pd();
+    const evalSmile = (pd && typeof pd.evalSmileVol === 'function') ? pd.evalSmileVol : null;
+    const useVar = Boolean(evalCtx && evalCtx.useVarTime && vc);
+    const sortedSmiles = _collectNormalizedSurfaceSmiles();
+    const bucketCache = {};
+    const modelsById = {};
+    const slideWeight = sc.spotVolBeta <= 0.01 ? 0 : Math.min(1.0, sc.spotVolBeta / 0.5);
+
+    for (let i = 0; i < legs.length; i++) {
+      const leg = legs[i];
+      const remCalDays = Math.max(0, leg.dte - evalCtx.elapsedCalDays);
+      if (remCalDays <= 1e-8) {
+        modelsById[leg.id] = { expired: true };
+        continue;
+      }
+
+      const m = (legMetricsById && legMetricsById[leg.id]) ? legMetricsById[leg.id] : _getLegClockMetrics(leg, evalCtx.anchorEtMs || null);
+      const baseActiveIv = useVar ? m.varIvPct : leg.iv;
+      const remVarDays = evalCtx.isAtStart ? m.varDays0 : Math.max(0, m.varDays0 - evalCtx.varBurnedDays);
+      const effRemDays = useVar ? remVarDays : remCalDays;
+      const t30 = useVar ? BETA_VAR_T30 : BETA_CAL_T30;
+      const tMin = useVar ? BETA_VAR_TMIN : BETA_CAL_TMIN;
+      const betaScale = Math.pow(Math.max(effRemDays, tMin) / t30, -BETA_TERM_ALPHA);
+      const betaAtm = sc.spotVolBeta * betaScale;
+
+      const expObj = _getExpByKey(leg.bucket === 'back' ? sc.backKey : sc.frontKey);
+      const qEff = _divYieldForBucket(leg.bucket);
+      const tEffYears = useVar ? (remVarDays / vc.EFF_DAYS_PER_YEAR) : (remCalDays / 365.0);
+
+      let atmActiveIv = baseActiveIv;
+      if (expObj && expObj.atm_iv > 0) {
+        if (useVar && vc) {
+          if (typeof expObj.atm_iv_var === 'number' && expObj.atm_iv_var > 0 && Math.abs(m.dteCal0 - (expObj.dteFrac || m.dteCal0)) < 0.08) {
+            atmActiveIv = Number(expObj.atm_iv_var);
+          } else {
+            atmActiveIv = (m.tVar0 > 1e-8 && m.tCal0 > 1e-8) ? vc.calIvToVarIv(Number(expObj.atm_iv), m.tCal0, m.tVar0) : Number(expObj.atm_iv);
+          }
+        } else {
+          atmActiveIv = Number(expObj.atm_iv);
+        }
+      }
+
+      if (!bucketCache[leg.bucket]) {
+        bucketCache[leg.bucket] = _fitBucketSvi(leg.bucket, expObj, m.dteCal0, remCalDays, tEffYears, atmActiveIv, qEff, sortedSmiles);
+      }
+      const bf = bucketCache[leg.bucket];
+      const sigRefSvi = (bf.fit && evalSmile) ? evalSmile(leg.strike, bf.fRef, bf.tEff, bf.fit) : null;
+      const fallbackSkewSlope = Math.max(0, (bf.normRr * atmActiveIv) / (1.35 * Math.max(0.01, (atmActiveIv / 100.0) * Math.sqrt(bf.tEff))));
+
+      let betaFixedLocal;
+      if (bf.fit && evalSmile && sigRefSvi > 1e-6) {
+        const sigDown = evalSmile(leg.strike, bf.fRef * 0.995, bf.tEff, bf.fit);
+        const sigUp = evalSmile(leg.strike, bf.fRef * 1.005, bf.tEff, bf.fit);
+        const mSkew = ((sigUp - sigDown) / sigRefSvi) * baseActiveIv;
+        betaFixedLocal = betaAtm * (baseActiveIv / Math.max(1.0, atmActiveIv)) - slideWeight * mSkew;
+      } else {
+        betaFixedLocal = betaAtm * (baseActiveIv / Math.max(1.0, atmActiveIv)) - slideWeight * fallbackSkewSlope;
+      }
+
+      modelsById[leg.id] = {
+        expired: false,
+        betaAtm,
+        betaScale,
+        atmActiveIv: Math.max(5.0, atmActiveIv),
+        baseActiveIv: Math.max(1.0, baseActiveIv),
+        slideWeight,
+        sviFit: bf.fit,
+        carryFactor: bf.carryFactor,
+        tEff: bf.tEff,
+        sigRefSvi,
+        fallbackSkewSlope,
+        betaFixedLocal,
+        source: bf.source,
+      };
+    }
+    return modelsById;
+  }
+
+  function _isVarClock() {
+    return sc.clockMode === 'var' && Boolean(_vc());
+  }
+
+  function _getAnchorEtMs() {
+    const vc = _vc();
+    if (!vc) return null;
+    if (sc.activeTrade && sc.activeHistorySnapIdx !== null && Array.isArray(sc.activeTrade.snapshots)) {
+      const rSnap = sc.activeTrade.snapshots[sc.activeHistorySnapIdx];
+      if (rSnap && rSnap.ts_utc) {
+        const parsed = Date.parse(rSnap.ts_utc);
+        if (Number.isFinite(parsed)) return vc.utcMsToEtPseudoMs(parsed);
+      }
+    }
+    const nowEt = vc.nowEtPseudoMs();
+    const fExp = _getExpByKey(sc.frontKey);
+    if (fExp && vc.parseIsoDateParts(fExp.iso_date)) {
+      const closeMs = vc.getExpiryCloseEtMs(fExp.iso_date, fExp.settlement);
+      const liveRem = vc.computeCalDaysToExpiry(nowEt, fExp.iso_date, fExp.settlement);
+      if (closeMs !== null && Math.abs(Number(sc.shortDTE || 0) - liveRem) >= 0.08) {
+        return closeMs - Math.max(0, Number(sc.shortDTE || 0)) * 86400000;
+      }
+    }
+    return nowEt;
+  }
+
+  function _getLegClockMetrics(leg, anchorEtMs) {
+    const vc = _vc();
+    const dteCal0 = Math.max(0, Number(leg.dte || 0));
+    const tCal0 = dteCal0 / 365.0;
+    const expObj = _getExpByKey(leg.bucket === 'back' ? sc.backKey : sc.frontKey);
+    const hasIso = Boolean(vc && expObj && vc.parseIsoDateParts(expObj.iso_date) && anchorEtMs !== null);
+    if (hasIso && dteCal0 > 0) {
+      const rawVarDays0 = vc.computeVarDaysToExpiry(anchorEtMs, expObj.iso_date, expObj.settlement);
+      const rawCalDays0 = vc.computeCalDaysToExpiry(anchorEtMs, expObj.iso_date, expObj.settlement);
+      let varDays0 = (rawVarDays0 !== null && isFinite(rawVarDays0)) ? rawVarDays0 : dteCal0;
+      if (rawCalDays0 > 0.01 && Math.abs(dteCal0 - rawCalDays0) >= 0.08) {
+        varDays0 = varDays0 * (dteCal0 / rawCalDays0);
+      }
+      const tVar0 = varDays0 / vc.EFF_DAYS_PER_YEAR;
+      const varIvPct = (tVar0 > 1e-8 && tCal0 > 1e-8) ? vc.calIvToVarIv(leg.iv, tCal0, tVar0) : leg.iv;
+      return {
+        dteCal0,
+        tCal0,
+        varDays0,
+        tVar0,
+        varIvPct,
+        calIvPct: leg.iv,
+        hasCalendar: true,
+      };
+    }
+    return {
+      dteCal0,
+      tCal0,
+      varDays0: dteCal0,
+      tVar0: tCal0,
+      varIvPct: leg.iv,
+      calIvPct: leg.iv,
+      hasCalendar: false,
+    };
+  }
+
+  function _buildEvalMilestones(anchorEtMs, evalEndEtMs, isSingleFront, baseExp) {
+    const vc = _vc();
+    const spanMs = (anchorEtMs !== null && evalEndEtMs !== null) ? Math.max(0, evalEndEtMs - anchorEtMs) : 0;
+    const endLbl = isSingleFront ? 'Expiry' : 'A Exp';
+    if (!vc || anchorEtMs === null || evalEndEtMs === null || spanMs < 4 * 3600000 || !baseExp || !vc.parseIsoDateParts(baseExp.iso_date)) {
+      return [
+        { etMs: anchorEtMs, pct: 0, label: 'T+0 (Now)', title: 'Current evaluation time' },
+        { etMs: anchorEtMs !== null ? anchorEtMs + 0.55 * spanMs : null, pct: 55, label: 'Mid (55%)', title: '55% elapsed' },
+        { etMs: evalEndEtMs, pct: 100, label: endLbl, title: isSingleFront ? 'At expiry' : 'At front expiry' },
+      ];
+    }
+
+    const loBound = anchorEtMs + 0.06 * spanMs;
+    const hiBound = evalEndEtMs - 0.06 * spanMs;
+    const candidates = [];
+    const sDate = new Date(anchorEtMs);
+    const eDate = new Date(evalEndEtMs);
+    const endDayMs = Date.UTC(eDate.getUTCFullYear(), eDate.getUTCMonth(), eDate.getUTCDate());
+
+    for (let dayMs = Date.UTC(sDate.getUTCFullYear(), sDate.getUTCMonth(), sDate.getUTCDate()); dayMs <= endDayMs; dayMs += 86400000) {
+      const dt = new Date(dayMs);
+      const y = dt.getUTCFullYear();
+      const m = dt.getUTCMonth() + 1;
+      const d = dt.getUTCDate();
+      if (!vc.isNyseTradingDay(y, m, d)) continue;
+
+      const prevDt = new Date(dayMs - 86400000);
+      const postGap = !vc.isNyseTradingDay(prevDt.getUTCFullYear(), prevDt.getUTCMonth() + 1, prevDt.getUTCDate());
+      const openMs = dayMs + 9 * 3600000 + 30 * 60000;
+      const closeHr = vc.isNyseHalfDay(y, m, d) ? 13 : 16;
+      const closeMs = dayMs + closeHr * 3600000;
+
+      if (openMs > loBound && openMs < hiBound) {
+        candidates.push({ ms: openMs, kind: 'open', postGap });
+      }
+      if (closeMs > loBound && closeMs < hiBound) {
+        candidates.push({ ms: closeMs, kind: 'close', postGap: false });
+      }
+    }
+
+    if (!candidates.length) {
+      return [
+        { etMs: anchorEtMs, pct: 0, label: 'T+0 (Now)', title: vc.formatEtTimestamp(anchorEtMs) },
+        { etMs: anchorEtMs + 0.55 * spanMs, pct: 55, label: vc.formatEtTimestamp(anchorEtMs + 0.55 * spanMs, { shortDay: true }), title: vc.formatEtTimestamp(anchorEtMs + 0.55 * spanMs) },
+        { etMs: evalEndEtMs, pct: 100, label: endLbl, title: vc.formatEtTimestamp(evalEndEtMs) },
+      ];
+    }
+
+    const totalVar = vc.computeVarDaysBetween(anchorEtMs, evalEndEtMs);
+    const targetVar = 0.55 * totalVar;
+    let cMid = candidates[0];
+    let bestDiff = Infinity;
+    candidates.forEach((c) => {
+      const vd = totalVar > 1e-6 ? vc.computeVarDaysBetween(anchorEtMs, c.ms) : (c.ms - anchorEtMs) / 86400000;
+      const target = totalVar > 1e-6 ? targetVar : (0.55 * spanMs) / 86400000;
+      const diff = Math.abs(vd - target);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        cMid = c;
+      }
+    });
+
+    const chosen = [cMid];
+    const minSepMs = 0.12 * spanMs;
+    const postGapOpen = candidates.find((c) => c.kind === 'open' && c.postGap && Math.abs(c.ms - cMid.ms) >= minSepMs);
+    if (postGapOpen) {
+      chosen.push(postGapOpen);
+    } else {
+      let bestAlt = null;
+      let bestScore = -1;
+      candidates.forEach((c) => {
+        const sep = Math.abs(c.ms - cMid.ms);
+        if (sep < minSepMs) return;
+        const score = (c.kind === 'close' ? 1.2 : 1.0) * Math.min(sep, spanMs * 0.45);
+        if (score > bestScore) {
+          bestScore = score;
+          bestAlt = c;
+        }
+      });
+      if (bestAlt) chosen.push(bestAlt);
+    }
+
+    chosen.sort((a, b) => a.ms - b.ms);
+    const anchorDayKey = `${sDate.getUTCFullYear()}-${sDate.getUTCMonth()}-${sDate.getUTCDate()}`;
+    const fmtMidLabel = (ms) => {
+      const dt = new Date(ms);
+      const dk = `${dt.getUTCFullYear()}-${dt.getUTCMonth()}-${dt.getUTCDate()}`;
+      if (dk === anchorDayKey) {
+        const hh = String(dt.getUTCHours()).padStart(2, '0');
+        const mm = String(dt.getUTCMinutes()).padStart(2, '0');
+        return `Today ${hh}:${mm}`;
+      }
+      return vc.formatEtTimestamp(ms, { shortDay: true });
+    };
+
+    const list = [
+      { etMs: anchorEtMs, pct: 0, label: 'T+0 (Now)', title: vc.formatEtTimestamp(anchorEtMs) },
+    ];
+    chosen.forEach((c) => {
+      list.push({
+        etMs: c.ms,
+        pct: spanMs > 0 ? Math.round(((c.ms - anchorEtMs) / spanMs) * 100) : 50,
+        label: fmtMidLabel(c.ms),
+        title: vc.formatEtTimestamp(c.ms),
+      });
+    });
+    list.push({
+      etMs: evalEndEtMs,
+      pct: 100,
+      label: endLbl,
+      title: `${isSingleFront ? 'Expiry' : 'Front Expiry'}: ${vc.formatEtTimestamp(evalEndEtMs)}`,
+    });
+    return list;
+  }
+
+  function _resolveEvalContext(hasFrontLegs, isSingleFront, anchorEtMs) {
+    const vc = _vc();
+    const baseExp = _getExpByKey(hasFrontLegs ? sc.frontKey : sc.backKey);
+    const evalBaseDte = hasFrontLegs ? sc.shortDTE : sc.longDTE;
+    const spanMs = Math.max(0, Number(evalBaseDte || 0) * 86400000);
+    const evalEndEtMs = anchorEtMs !== null ? anchorEtMs + spanMs : null;
+
+    let evalEtMs = null;
+    if (anchorEtMs !== null && evalEndEtMs !== null) {
+      if (sc.evalTimestampEtMs !== null && isFinite(sc.evalTimestampEtMs)) {
+        evalEtMs = Math.max(anchorEtMs, Math.min(evalEndEtMs, sc.evalTimestampEtMs));
+        sc.evalTimePct = spanMs > 0 ? Math.round(((evalEtMs - anchorEtMs) / spanMs) * 100) : 0;
+      } else {
+        evalEtMs = anchorEtMs + (sc.evalTimePct / 100) * spanMs;
+      }
+    }
+
+    const elapsedCalDays = (anchorEtMs !== null && evalEtMs !== null)
+      ? Math.max(0, (evalEtMs - anchorEtMs) / 86400000)
+      : (sc.evalTimePct / 100) * evalBaseDte;
+    const varBurnedDays = (vc && anchorEtMs !== null && evalEtMs !== null)
+      ? vc.computeVarDaysBetween(anchorEtMs, evalEtMs)
+      : elapsedCalDays;
+    const isAtStart = sc.evalTimePct <= 0 || (anchorEtMs !== null && evalEtMs !== null && (evalEtMs - anchorEtMs) <= 60000);
+    const isAtEnd = sc.evalTimePct >= 100 || (evalEndEtMs !== null && evalEtMs !== null && (evalEndEtMs - evalEtMs) <= 60000);
+    const milestones = _buildEvalMilestones(anchorEtMs, evalEndEtMs, isSingleFront, baseExp);
+
+    return {
+      useVarTime: _isVarClock(),
+      anchorEtMs,
+      evalEndEtMs,
+      evalEtMs,
+      evalBaseDte,
+      elapsedCalDays,
+      varBurnedDays,
+      isAtStart,
+      isAtEnd,
+      milestones,
+    };
   }
 
   function _strikeStep(expObj) {
@@ -1052,29 +1520,95 @@
     ];
   }
 
-  function evaluateSpreadPnL(evalSpot, elapsedDays, frontIvShiftPts, backIvShiftPts, useSpotVolBeta, entryDebitPts) {
+  function evaluateSpreadPnL(evalSpot, evalCtxOrElapsed, frontIvShiftPts, backIvShiftPts, useSpotVolBeta, entryDebitPts, legMetricsById = null, betaModelsById = null) {
     const legs = getActiveLegs();
+    const vc = _vc();
+    const pd = _pd();
+    const evalSmile = (pd && typeof pd.evalSmileVol === 'function') ? pd.evalSmileVol : null;
+    const ctx = (evalCtxOrElapsed && typeof evalCtxOrElapsed === 'object')
+      ? evalCtxOrElapsed
+      : {
+          elapsedCalDays: Number(evalCtxOrElapsed || 0),
+          varBurnedDays: Number(evalCtxOrElapsed || 0),
+          isAtStart: Number(evalCtxOrElapsed || 0) <= 0,
+          isAtEnd: false,
+          useVarTime: false,
+        };
+    const useVar = Boolean(ctx.useVarTime && vc);
     const spotMovePct = ((evalSpot - sc.spot) / sc.spot) * 100;
-    const betaAdj = useSpotVolBeta ? (-spotMovePct * sc.spotVolBeta) : 0;
+    const applyBeta = Boolean(useSpotVolBeta && sc.spotVolBeta > 0.01 && Math.abs(spotMovePct) >= 1e-9);
+    const effBetaModels = (applyBeta && !betaModelsById) ? _buildBetaModelsForLegs(legs, legMetricsById, ctx) : betaModelsById;
 
     let spreadValPts = 0;
     let frontIvSum = 0;
+    let frontCalIvSum = 0;
     let frontCount = 0;
     let backIvSum = 0;
+    let backCalIvSum = 0;
     let backCount = 0;
 
     for (let i = 0; i < legs.length; i++) {
       const leg = legs[i];
       const mult = leg.side * Math.max(1, Number(leg.ratio || 1));
-      const remDTE = Math.max(0, leg.dte - elapsedDays);
+      const remCalDays = Math.max(0, leg.dte - ctx.elapsedCalDays);
       const shift = leg.bucket === 'front' ? frontIvShiftPts : backIvShiftPts;
-      const effIVPct = Math.max(1.0, leg.iv + shift + betaAdj);
       const qEff = _divYieldForBucket(leg.bucket);
-      const res = bsm(evalSpot, leg.strike, remDTE / 365.0, RISK_FREE_RATE, qEff, effIVPct / 100.0, leg.type);
+
+      let res;
+      let effDispIvPct;
+      let effCalIvPct;
+      if (remCalDays <= 1e-8) {
+        effDispIvPct = 0;
+        effCalIvPct = 0;
+        res = bsm(evalSpot, leg.strike, 0, RISK_FREE_RATE, qEff, 0.2, leg.type);
+      } else {
+        const m = useVar
+          ? ((legMetricsById && legMetricsById[leg.id]) ? legMetricsById[leg.id] : _getLegClockMetrics(leg, ctx.anchorEtMs || null))
+          : null;
+        const baseActiveIv = useVar ? m.varIvPct : leg.iv;
+        let scaledActiveIv = baseActiveIv;
+        if (applyBeta) {
+          const bm = effBetaModels && effBetaModels[leg.id];
+          if (bm && !bm.expired) {
+            const rawArg = (-bm.betaAtm * spotMovePct) / bm.atmActiveIv;
+            const mFloat = Math.exp(BETA_LOG_SAT * Math.tanh(rawArg / BETA_LOG_SAT));
+            let mSlide = 1.0;
+            if (bm.sviFit && bm.sigRefSvi > 1e-6 && evalSmile) {
+              const sigNew = evalSmile(leg.strike, evalSpot * bm.carryFactor, bm.tEff, bm.sviFit);
+              const rawRatio = Math.max(0.25, Math.min(3.0, sigNew / bm.sigRefSvi));
+              mSlide = Math.pow(rawRatio, bm.slideWeight);
+            } else {
+              const slideArg = (bm.fallbackSkewSlope * bm.slideWeight * spotMovePct) / Math.max(5.0, baseActiveIv);
+              mSlide = Math.exp(0.85 * Math.tanh(slideArg / 0.85));
+            }
+            scaledActiveIv = baseActiveIv * mFloat * mSlide;
+          }
+        }
+        effDispIvPct = Math.max(1.0, scaledActiveIv + shift);
+
+        if (useVar) {
+          const remVarDays = ctx.isAtStart ? m.varDays0 : Math.max(0, m.varDays0 - ctx.varBurnedDays);
+          const tCal = remCalDays / 365.0;
+          const tVar = remVarDays / vc.EFF_DAYS_PER_YEAR;
+          res = vc.bsmVar(evalSpot, leg.strike, tCal, tVar, RISK_FREE_RATE, qEff, effDispIvPct / 100.0, leg.type);
+          effCalIvPct = vc.varIvToCalIv(effDispIvPct, tCal, tVar);
+        } else {
+          effCalIvPct = effDispIvPct;
+          res = bsm(evalSpot, leg.strike, remCalDays / 365.0, RISK_FREE_RATE, qEff, effCalIvPct / 100.0, leg.type);
+        }
+      }
+
       spreadValPts += mult * res.price;
       const absRatio = Math.max(1, Number(leg.ratio || 1));
-      if (leg.bucket === 'front') { frontIvSum += effIVPct * absRatio; frontCount += absRatio; }
-      else { backIvSum += effIVPct * absRatio; backCount += absRatio; }
+      if (leg.bucket === 'front') {
+        frontIvSum += effDispIvPct * absRatio;
+        frontCalIvSum += effCalIvPct * absRatio;
+        frontCount += absRatio;
+      } else {
+        backIvSum += effDispIvPct * absRatio;
+        backCalIvSum += effCalIvPct * absRatio;
+        backCount += absRatio;
+      }
     }
 
     const pnlPts = spreadValPts - entryDebitPts;
@@ -1085,6 +1619,8 @@
       pnlDollar,
       effFrontIVPct: frontCount > 0 ? frontIvSum / frontCount : 0,
       effBackIVPct: backCount > 0 ? backIvSum / backCount : 0,
+      effFrontCalIVPct: frontCount > 0 ? frontCalIvSum / frontCount : 0,
+      effBackCalIVPct: backCount > 0 ? backCalIvSum / backCount : 0,
     };
   }
 
@@ -1284,6 +1820,7 @@
               <input data-sc-cleg-field="override" data-sc-cleg-idx="${idx}" type="number" step="0.05" value="${(leg.override !== null && leg.override !== undefined && !isNaN(leg.override)) ? Number(leg.override) : ''}" placeholder="Auto" class="w-full bg-[#131a2a] border border-slate-700 rounded-md px-1.5 py-1 text-xs sc-mono-num text-amber-300 placeholder-slate-500 focus:border-amber-400 focus:outline-none" />
             </div>
           </div>
+          <div data-sc-cleg-var-meta="${idx}" class="text-[10px] sc-mono-num text-teal-300/90 flex items-center justify-between gap-2 pt-0.5"></div>
         </div>`;
     }).join('');
 
@@ -1375,8 +1912,12 @@
 
   function recalculateAll() {
     if (!sc.expirations.length && sc.spot <= 0) return;
+    const vc = _vc();
+    const useVar = _isVarClock();
+    const anchorEtMs = _getAnchorEtMs();
     const legs = getActiveLegs();
     const bsmById = {};
+    const legMetricsById = {};
     const entryPriceById = {};
 
     let netDebitPts = 0;
@@ -1390,7 +1931,11 @@
     legs.forEach((leg, idx) => {
       const mult = leg.side * Math.max(1, Number(leg.ratio || 1));
       const qEff = _divYieldForBucket(leg.bucket);
-      const res = bsm(sc.spot, leg.strike, leg.dte / 365.0, RISK_FREE_RATE, qEff, leg.iv / 100.0, leg.type);
+      const m = _getLegClockMetrics(leg, anchorEtMs);
+      legMetricsById[leg.id] = m;
+      const res = (useVar && vc)
+        ? vc.bsmVar(sc.spot, leg.strike, m.tCal0, m.tVar0, RISK_FREE_RATE, qEff, m.varIvPct / 100.0, leg.type)
+        : bsm(sc.spot, leg.strike, m.tCal0, RISK_FREE_RATE, qEff, leg.iv / 100.0, leg.type);
       bsmById[leg.id] = res;
       const entryPx = (leg.override !== null && !isNaN(leg.override)) ? leg.override : res.price;
       entryPriceById[leg.id] = entryPx;
@@ -1408,8 +1953,42 @@
             ? `K ${leg.strike} (${dPts}Δ) · Theo: $${res.price.toFixed(2)}`
             : `${dPts}Δ · Theo: $${res.price.toFixed(2)}`;
         }
+        const vmEl = document.querySelector(`[data-sc-cleg-var-meta="${idx}"]`);
+        if (vmEl) {
+          if (useVar) {
+            vmEl.className = 'text-[10px] sc-mono-num text-teal-300/90 flex items-center justify-between gap-2 pt-0.5';
+            vmEl.innerHTML = `<span>Var-T: <strong>${m.varIvPct.toFixed(1)}%</strong> &middot; ${m.varDays0.toFixed(2)}vd</span><span class="text-slate-500">Cal: ${Number(leg.iv).toFixed(1)}% &middot; ${m.dteCal0.toFixed(2)}d</span>`;
+          } else {
+            vmEl.className = 'text-[10px] sc-mono-num text-slate-400 flex items-center justify-between gap-2 pt-0.5';
+            vmEl.innerHTML = `<span>Cal BS: ${Number(leg.iv).toFixed(1)}% &middot; ${m.dteCal0.toFixed(2)}d</span><span class="text-slate-500">Var-T: ${m.varIvPct.toFixed(1)}% &middot; ${m.varDays0.toFixed(2)}vd</span>`;
+          }
+        }
       }
     });
+
+    // Update Clock Toggle Pill & Greek labels
+    const btnClkVar = document.getElementById('sc-btn-clock-var');
+    const btnClkCal = document.getElementById('sc-btn-clock-cal');
+    const clkBase = 'px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer whitespace-nowrap';
+    if (btnClkVar) {
+      btnClkVar.className = useVar
+        ? `${clkBase} bg-teal-500/20 text-teal-300 border border-teal-500/45`
+        : `${clkBase} text-slate-400 hover:text-white border border-transparent`;
+    }
+    if (btnClkCal) {
+      btnClkCal.className = !useVar
+        ? `${clkBase} bg-sky-500/20 text-sky-300 border border-sky-500/45`
+        : `${clkBase} text-slate-400 hover:text-white border border-transparent`;
+    }
+    const greeksBadge = document.getElementById('sc-greeks-clock-badge');
+    if (greeksBadge) {
+      greeksBadge.textContent = useVar ? 'VAR-T' : 'CAL BS';
+      greeksBadge.className = useVar
+        ? 'px-1.5 py-0.25 rounded text-[9px] font-bold tracking-wider bg-teal-950/80 text-teal-300 border border-teal-700/60'
+        : 'px-1.5 py-0.25 rounded text-[9px] font-bold tracking-wider bg-slate-800 text-sky-300 border border-slate-700';
+    }
+    _setText('sc-lbl-theta', useVar ? 'Theta/vd:' : 'Theta/d:');
+    _setText('sc-lbl-vega', 'Vega/+1v:');
 
     const netDebitDollar = netDebitPts * MULTIPLIER * sc.qty;
     const isTracking = !!(sc.activeTrade && sc.lockedEntryDebitPts !== null && isFinite(sc.lockedEntryDebitPts));
@@ -1442,17 +2021,80 @@
     _setText('sc-dbl-call-title', `${frontLbl} / ${backLbl}`);
     _setText('sc-scenario-title', catTag && !isSingleFront ? `Post-${catTag.trim()} Scenario Engine` : 'Scenario Engine');
 
+    const volSpreadEl = document.getElementById('sc-header-vol-spread');
+    if (volSpreadEl) {
+      if (sc.mode === 'single' && !isSingleExpiry && legMetricsById.shortA && legMetricsById.longB) {
+        const mA = legMetricsById.shortA;
+        const mB = legMetricsById.longB;
+        const varSpd = mA.varIvPct - mB.varIvPct;
+        const calSpd = Number(sc.shortIV) - Number(sc.longIV);
+        const fmtS = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}v`;
+        if (useVar) {
+          volSpreadEl.textContent = `A−B: ${fmtS(varSpd)} Var-T (Cal ${fmtS(calSpd)})`;
+          volSpreadEl.className = 'px-1.5 py-0.25 rounded text-[10px] sc-mono-num bg-teal-950/70 text-teal-300 border border-teal-700/50';
+        } else {
+          volSpreadEl.textContent = `A−B: ${fmtS(calSpd)} Cal BS (Var-T ${fmtS(varSpd)})`;
+          volSpreadEl.className = 'px-1.5 py-0.25 rounded text-[10px] sc-mono-num bg-slate-800/80 text-sky-300 border border-slate-700/70';
+        }
+      } else {
+        volSpreadEl.className = 'hidden';
+      }
+    }
+
+    const avgBucketVarIv = (arr, fallback) => {
+      if (!arr.length) return fallback;
+      let sum = 0; let w = 0;
+      arr.forEach((l) => {
+        const r = Math.max(1, Number(l.ratio || 1));
+        const m = legMetricsById[l.id];
+        sum += (m ? m.varIvPct : l.iv) * r;
+        w += r;
+      });
+      return w > 0 ? sum / w : fallback;
+    };
+    const avgBucketVarDays = (arr, fallback) => {
+      if (!arr.length) return fallback;
+      let sum = 0; let w = 0;
+      arr.forEach((l) => {
+        const r = Math.max(1, Number(l.ratio || 1));
+        const m = legMetricsById[l.id];
+        sum += (m ? m.varDays0 : l.dte) * r;
+        w += r;
+      });
+      return w > 0 ? sum / w : fallback;
+    };
+    const frontVarDaysDisp = avgBucketVarDays(frontLegs, sc.shortDTE);
+    const backVarDaysDisp = avgBucketVarDays(backLegs, sc.longDTE);
+
     const frontLblSpan = document.querySelector('#sc-front-iv-lbl > span:first-child');
     if (frontLblSpan) {
       frontLblSpan.textContent = isSingleFront
-        ? `Expiry ${Math.round(sc.shortDTE)}D IV Shift (Δ IV)`
+        ? `Expiry ${useVar ? `${frontVarDaysDisp.toFixed(1)}vd` : `${Math.round(sc.shortDTE)}D`} IV Shift (Δ IV)`
         : 'Front IV Crush (Δ IV)';
     }
     const backLblSpan = document.querySelector('#sc-back-iv-lbl > span:first-child');
     if (backLblSpan) {
-      backLblSpan.textContent = `Back ${Math.round(sc.longDTE)}DTE IV Shift (Δ IV)`;
+      backLblSpan.textContent = useVar
+        ? `Back ${backVarDaysDisp.toFixed(1)}vd IV Shift (Δ IV)`
+        : `Back ${Math.round(sc.longDTE)}DTE IV Shift (Δ IV)`;
     }
-    _setText('sc-tt-back-lbl', sc.mode === 'double' ? `Avg Back ${Math.round(sc.longDTE)}D IV:` : `Eff. Back ${Math.round(sc.longDTE)}D IV:`);
+    _setText('sc-tt-front-lbl', useVar ? 'Eff. Front Var-T:' : 'Eff. Front IV:');
+    const backShortTag = useVar ? `${backVarDaysDisp.toFixed(1)}vd` : `${Math.round(sc.longDTE)}D`;
+    _setText('sc-tt-back-lbl', sc.mode === 'double' ? `Avg Back ${backShortTag} ${useVar ? 'Var-T' : 'IV'}:` : `Eff. Back ${backShortTag} ${useVar ? 'Var-T' : 'IV'}:`);
+    _setText('sc-legend-const-iv', useVar ? 'Const. Var-T IV' : 'Const. Cal IV');
+    _setText('sc-tt-base-lbl', useVar ? 'Const-Var-T P&L:' : 'Const-Cal-IV P&L:');
+
+    const renderVarStrip = (elId, m, calIv) => {
+      const el = document.getElementById(elId);
+      if (!el || !m) return;
+      if (useVar) {
+        el.className = 'text-[10px] sc-mono-num text-teal-300/90 flex items-center justify-between gap-2 pt-0.5';
+        el.innerHTML = `<span>Var-T IV: <strong>${m.varIvPct.toFixed(1)}%</strong> &middot; ${m.varDays0.toFixed(2)}vd</span><span class="text-slate-500">Cal: ${Number(calIv).toFixed(1)}% &middot; ${m.dteCal0.toFixed(2)}d</span>`;
+      } else {
+        el.className = 'text-[10px] sc-mono-num text-slate-400 flex items-center justify-between gap-2 pt-0.5';
+        el.innerHTML = `<span>Cal BS: ${Number(calIv).toFixed(1)}% &middot; ${m.dteCal0.toFixed(2)}d</span><span class="text-slate-500">Var-T: ${m.varIvPct.toFixed(1)}% &middot; ${m.varDays0.toFixed(2)}vd</span>`;
+      }
+    };
 
     if (sc.mode === 'double') {
       _setText('sc-header-summary', `Double Cal (${sc.dblPutStrike}P + ${sc.dblCallStrike}C)`);
@@ -1462,6 +2104,24 @@
       const dC = Math.round(Math.abs(bsmById.callShort.delta) * 100);
       _setText('sc-dbl-put-theo', isDeltaMode ? `K ${sc.dblPutStrike} (${dP}Δ) · Debit: $${putDeb.toFixed(2)}` : `${dP}Δ · Debit: $${putDeb.toFixed(2)}`);
       _setText('sc-dbl-call-theo', isDeltaMode ? `K ${sc.dblCallStrike} (${dC}Δ) · Debit: $${callDeb.toFixed(2)}` : `${dC}Δ · Debit: $${callDeb.toFixed(2)}`);
+      const mpS = legMetricsById.putShort;
+      const mpL = legMetricsById.putLong;
+      const mcS = legMetricsById.callShort;
+      const mcL = legMetricsById.callLong;
+      const putMeta = document.getElementById('sc-dbl-put-var-meta');
+      if (putMeta && mpS && mpL) {
+        putMeta.className = `text-[10px] sc-mono-num ${useVar ? 'text-teal-300/90' : 'text-slate-400'} flex items-center justify-between gap-2 pt-0.5`;
+        putMeta.innerHTML = useVar
+          ? `<span>Var-T: ${mpS.varIvPct.toFixed(1)}% / ${mpL.varIvPct.toFixed(1)}%</span><span class="text-slate-500">${mpS.varDays0.toFixed(2)}vd / ${mpL.varDays0.toFixed(1)}vd</span>`
+          : `<span>Cal: ${sc.dblPutShortIV.toFixed(1)}% / ${sc.dblPutLongIV.toFixed(1)}%</span><span class="text-slate-500">Var-T: ${mpS.varIvPct.toFixed(1)}% / ${mpL.varIvPct.toFixed(1)}%</span>`;
+      }
+      const callMeta = document.getElementById('sc-dbl-call-var-meta');
+      if (callMeta && mcS && mcL) {
+        callMeta.className = `text-[10px] sc-mono-num ${useVar ? 'text-teal-300/90' : 'text-slate-400'} flex items-center justify-between gap-2 pt-0.5`;
+        callMeta.innerHTML = useVar
+          ? `<span>Var-T: ${mcS.varIvPct.toFixed(1)}% / ${mcL.varIvPct.toFixed(1)}%</span><span class="text-slate-500">${mcS.varDays0.toFixed(2)}vd / ${mcL.varDays0.toFixed(1)}vd</span>`
+          : `<span>Cal: ${sc.dblCallShortIV.toFixed(1)}% / ${sc.dblCallLongIV.toFixed(1)}%</span><span class="text-slate-500">Var-T: ${mcS.varIvPct.toFixed(1)}% / ${mcL.varIvPct.toFixed(1)}%</span>`;
+      }
     } else if (sc.mode === 'custom') {
       const legTags = legs.map((l) => `${l.side < 0 ? '-' : '+'}${l.ratio > 1 ? l.ratio + 'x' : ''}${l.strike}${l.type === 'put' ? 'P' : 'C'}`);
       const stratTag = (sc.playbookMeta && sc.playbookMeta.strategyLabel) ? `${sc.playbookMeta.strategyLabel}: ` : 'Multi: ';
@@ -1474,13 +2134,20 @@
       _setText('sc-header-summary', `${sc.type.toUpperCase()} ${kind} (${sc.shortStrike}${sfx} / ${sc.longStrike}${sfx})`);
       _setText('sc-leg-a-theo', isDeltaMode ? `K ${sc.shortStrike} (${dA}Δ) · Theo: $${bsmById.shortA.price.toFixed(2)}` : `${dA}Δ · Theo: $${bsmById.shortA.price.toFixed(2)}`);
       _setText('sc-leg-b-theo', isDeltaMode ? `K ${sc.longStrike} (${dB}Δ) · Theo: $${bsmById.longB.price.toFixed(2)}` : `${dB}Δ · Theo: $${bsmById.longB.price.toFixed(2)}`);
+      renderVarStrip('sc-leg-a-var-meta', legMetricsById.shortA, sc.shortIV);
+      renderVarStrip('sc-leg-b-var-meta', legMetricsById.longB, sc.longIV);
     }
 
     // Build payoff curves
     const rangePct = clampChartRange(sc.chartRangePct);
     sc.chartRangePct = rangePct;
-    const evalBaseDte = hasFrontLegs ? sc.shortDTE : sc.longDTE;
-    const elapsedDays = (sc.evalTimePct / 100) * evalBaseDte;
+    const evalCtx = _resolveEvalContext(hasFrontLegs, isSingleFront, anchorEtMs);
+    sc.evalMilestones = evalCtx.milestones;
+    const evalBaseDte = evalCtx.evalBaseDte;
+    const elapsedDays = evalCtx.elapsedCalDays;
+    const nowCtx = { ...evalCtx, elapsedCalDays: 0, varBurnedDays: 0, isAtStart: true, isAtEnd: false };
+    const betaModelsById = _buildBetaModelsForLegs(legs, legMetricsById, evalCtx);
+
     const steps = 160;
     const minPct = -rangePct;
     const maxPct = rangePct;
@@ -1491,6 +2158,8 @@
     const nowCurve = [];
     const effFrontIVs = [];
     const effBackIVs = [];
+    const effFrontCalIVs = [];
+    const effBackCalIVs = [];
 
     for (let i = 0; i <= steps; i++) {
       const pct = minPct + (i / steps) * (maxPct - minPct);
@@ -1498,14 +2167,16 @@
       spots.push(s);
       pcts.push(pct);
 
-      const ev = evaluateSpreadPnL(s, elapsedDays, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts);
-      const bs = evaluateSpreadPnL(s, elapsedDays, 0, 0, false, entryBaselinePts);
-      const nw = evaluateSpreadPnL(s, 0, 0, 0, false, entryBaselinePts);
+      const ev = evaluateSpreadPnL(s, evalCtx, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts, legMetricsById, betaModelsById);
+      const bs = evaluateSpreadPnL(s, evalCtx, 0, 0, false, entryBaselinePts, legMetricsById, betaModelsById);
+      const nw = evaluateSpreadPnL(s, nowCtx, 0, 0, false, entryBaselinePts, legMetricsById, betaModelsById);
       evalCurve.push(ev.pnlDollar);
       baseCurve.push(bs.pnlDollar);
       nowCurve.push(nw.pnlDollar);
       effFrontIVs.push(ev.effFrontIVPct);
       effBackIVs.push(ev.effBackIVPct);
+      effFrontCalIVs.push(ev.effFrontCalIVPct);
+      effBackCalIVs.push(ev.effBackCalIVPct);
     }
 
     // Compute KPI Max Profit & Breakevens over a wide evaluation domain so zoom never clips KPIs
@@ -1530,7 +2201,7 @@
       for (let i = 0; i <= kpiSteps; i++) {
         const pct = -kpiRangePct + (i / kpiSteps) * (2 * kpiRangePct);
         const s = sc.spot * (1 + pct / 100);
-        const ev = evaluateSpreadPnL(s, elapsedDays, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts);
+        const ev = evaluateSpreadPnL(s, evalCtx, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts, legMetricsById, betaModelsById);
         kpiSpots.push(s);
         kpiEvalCurve.push(ev.pnlDollar);
         if (ev.pnlDollar > maxProfitDollar) {
@@ -1567,7 +2238,7 @@
     }
 
     const scenarioSpot = sc.spot * (1 + sc.spotMovePct / 100);
-    const scenRes = evaluateSpreadPnL(scenarioSpot, elapsedDays, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts);
+    const scenRes = evaluateSpreadPnL(scenarioSpot, evalCtx, sc.frontIvShift, sc.ivShift, sc.spotVolBetaEnabled, entryBaselinePts, legMetricsById, betaModelsById);
 
     const costBase = Math.max(1, Math.abs(entryBaselineDollar));
     const displayCostDollar = isTracking ? entryBaselineDollar : netDebitDollar;
@@ -1590,12 +2261,15 @@
       scenEl.textContent = fmtDollar(scenRes.pnlDollar);
       scenEl.className = `text-lg font-bold sc-mono-num mt-0.5 ${scenRes.pnlDollar >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
     }
-    const frontTag = (sc.evalTimePct >= 100 && hasFrontLegs)
+    const frontClockUnit = useVar ? `${frontVarDaysDisp.toFixed(1)}vd` : `${Math.round(evalBaseDte)}D`;
+    const backClockUnit = useVar ? `${backVarDaysDisp.toFixed(1)}vd` : `${Math.round(sc.longDTE)}D`;
+    const frontTag = (evalCtx.isAtEnd && hasFrontLegs)
       ? 'A Exp'
-      : `${Math.round(evalBaseDte)}D ${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v`;
+      : `${frontClockUnit} ${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v`;
+    const clkTag = useVar ? 'Var-T' : 'Cal';
     const subTxt = isSingleFront
-      ? `${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% · ${frontTag} (${scenRoi >= 0 ? '+' : ''}${scenRoi.toFixed(0)}%)`
-      : `${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% · ${frontTag} / ${Math.round(sc.longDTE)}D ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (${scenRoi >= 0 ? '+' : ''}${scenRoi.toFixed(0)}%)`;
+      ? `${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% · ${frontTag} (${scenRoi >= 0 ? '+' : ''}${scenRoi.toFixed(0)}%) · ${clkTag}`
+      : `${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% · ${frontTag} / ${backClockUnit} ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (${scenRoi >= 0 ? '+' : ''}${scenRoi.toFixed(0)}%)`;
     _setText('sc-metric-scen-sub', subTxt);
     _setText('sc-metric-lower-be', lowerBE);
     _setText('sc-metric-upper-be', upperBE);
@@ -1642,33 +2316,121 @@
         ? 'sc-range-btn px-1.5 py-0.5 rounded text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-400/50 transition-all cursor-pointer'
         : 'sc-range-btn px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#0b0f19] text-slate-400 hover:text-white border border-slate-700/80 hover:border-slate-500 transition-all cursor-pointer';
     });
-    if (sc.evalTimePct === 0) _setText('sc-val-eval-time', 'T+0 (Now)');
-    else if (sc.evalTimePct === 100) _setText('sc-val-eval-time', isSingleFront ? 'At Expiry (100%)' : 'At Front Expiry (100%)');
-    else _setText('sc-val-eval-time', `${sc.evalTimePct}% (${Math.max(0, evalBaseDte - elapsedDays).toFixed(2)}d left)`);
 
-    const isShortExpired = sc.evalTimePct >= 100;
+    const isReplayMode = Boolean(isTracking && sc.activeHistorySnapIdx !== null);
+    const evalSliderEl = document.getElementById('sc-slider-eval-time');
+    if (evalSliderEl && document.activeElement !== evalSliderEl) {
+      evalSliderEl.value = sc.evalTimePct;
+    }
+    const remFrontCal = Math.max(0, evalBaseDte - elapsedDays);
+    const remFrontVar = evalCtx.isAtStart ? frontVarDaysDisp : Math.max(0, frontVarDaysDisp - evalCtx.varBurnedDays);
+    const remBackCal = Math.max(0, sc.longDTE - elapsedDays);
+    const remBackVar = evalCtx.isAtStart ? backVarDaysDisp : Math.max(0, backVarDaysDisp - evalCtx.varBurnedDays);
+
+    if (evalCtx.isAtStart) {
+      const nowTag = isReplayMode ? 'T+0 (Replay)' : 'T+0 (Now)';
+      const tsNow = (vc && evalCtx.evalEtMs !== null) ? ` · ${vc.formatEtTimestamp(evalCtx.evalEtMs, { compact: true })}` : '';
+      _setText('sc-val-eval-time', `${nowTag}${tsNow}`);
+    } else if (evalCtx.isAtEnd) {
+      const expTs = (vc && evalCtx.evalEtMs !== null) ? vc.formatEtTimestamp(evalCtx.evalEtMs) : 'At Expiry';
+      _setText('sc-val-eval-time', `${expTs} (${isSingleFront ? 'Exp' : 'A Exp'})`);
+    } else if (vc && evalCtx.evalEtMs !== null) {
+      const sess = vc.classifyEtTimestamp(evalCtx.evalEtMs);
+      const sessLbl = sess === 'WKND' ? ' · Wknd' : (sess === 'HOL' ? ' · Hol' : (sess === 'O/N' ? ' · O/N' : ''));
+      const remTxt = useVar ? `${remFrontVar.toFixed(2)}vd left` : `${remFrontCal.toFixed(2)}d left`;
+      _setText('sc-val-eval-time', `${vc.formatEtTimestamp(evalCtx.evalEtMs)}${sessLbl} · ${remTxt}`);
+    } else {
+      _setText('sc-val-eval-time', `${sc.evalTimePct}% (${remFrontCal.toFixed(2)}d left)`);
+    }
+
+    const milContainer = document.getElementById('sc-eval-milestones');
+    if (milContainer) {
+      const mList = evalCtx.milestones || [];
+      milContainer.className = `grid ${mList.length === 3 ? 'grid-cols-3' : 'grid-cols-4'} gap-1 mt-1.5`;
+      milContainer.innerHTML = mList.map((m, idx) => {
+        const isAct = (m.etMs !== null && evalCtx.evalEtMs !== null)
+          ? Math.abs(m.etMs - evalCtx.evalEtMs) <= 120000
+          : (m.pct === sc.evalTimePct);
+        const cls = isAct
+          ? 'sc-eval-btn py-1 px-1 rounded text-[10px] sc-mono-num border border-amber-400/60 bg-amber-500/20 text-amber-300 font-semibold cursor-pointer transition-all truncate'
+          : 'sc-eval-btn py-1 px-1 rounded text-[10px] sc-mono-num border border-slate-700/80 bg-[#0b0f19] text-slate-300 hover:border-cyan-400/60 cursor-pointer transition-all truncate';
+        return `<button data-sc-milestone-idx="${idx}" type="button" class="${cls}" title="${_escHtml(m.title || m.label)}">${_escHtml(m.label)}</button>`;
+      }).join('');
+    }
+
+    const evalSubEl = document.getElementById('sc-eval-var-sub');
+    if (evalSubEl) {
+      if (useVar) {
+        const pctRemA = frontVarDaysDisp > 1e-6 ? Math.round((remFrontVar / frontVarDaysDisp) * 100) : 0;
+        const pctRemB = backVarDaysDisp > 1e-6 ? Math.round((remBackVar / backVarDaysDisp) * 100) : 0;
+        const remBPart = isSingleFront ? '' : ` · B: ${remBackVar.toFixed(1)}vd (${pctRemB}%)`;
+        evalSubEl.innerHTML = `<span class="text-teal-300/90">Var-T Burned: ${evalCtx.varBurnedDays.toFixed(2)}vd</span><span class="text-slate-400">Rem A: ${remFrontVar.toFixed(2)}vd (${pctRemA}%)${remBPart}</span>`;
+      } else {
+        const pctRemA = evalBaseDte > 1e-6 ? Math.round((remFrontCal / evalBaseDte) * 100) : 0;
+        const pctRemB = sc.longDTE > 1e-6 ? Math.round((remBackCal / sc.longDTE) * 100) : 0;
+        const remBPart = isSingleFront ? '' : ` · B: ${remBackCal.toFixed(1)}d (${pctRemB}%)`;
+        evalSubEl.innerHTML = `<span class="text-slate-400">Elapsed: ${elapsedDays.toFixed(2)}d</span><span class="text-slate-400">Rem A: ${remFrontCal.toFixed(2)}d (${pctRemA}%)${remBPart}</span>`;
+      }
+    }
+
+    const isShortExpired = evalCtx.isAtEnd;
     const avgBucketIv = (arr, fallback) => {
       if (!arr.length) return fallback;
       let sum = 0; let w = 0;
       arr.forEach((l) => { const r = Math.max(1, Number(l.ratio || 1)); sum += l.iv * r; w += r; });
       return w > 0 ? sum / w : fallback;
     };
-    const baseFrontIV = sc.mode === 'double'
+    const baseFrontCalIV = sc.mode === 'double'
       ? (sc.dblPutShortIV + sc.dblCallShortIV) / 2
       : (sc.mode === 'custom' ? avgBucketIv(frontLegs, sc.shortIV) : sc.shortIV);
-    const baseBackIV = sc.mode === 'double'
+    const baseBackCalIV = sc.mode === 'double'
       ? (sc.dblPutLongIV + sc.dblCallLongIV) / 2
       : (sc.mode === 'custom' ? avgBucketIv(backLegs, sc.longIV) : sc.longIV);
-    _setText('sc-val-front-iv', isShortExpired ? 'Settled' : `${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v (→ ${Math.max(1, baseFrontIV + sc.frontIvShift).toFixed(1)}%)`);
+    const baseFrontActiveIV = useVar ? avgBucketVarIv(frontLegs, baseFrontCalIV) : baseFrontCalIV;
+    const baseBackActiveIV = useVar ? avgBucketVarIv(backLegs, baseBackCalIV) : baseBackCalIV;
+
+    _setText('sc-val-front-iv', isShortExpired ? 'Settled' : `${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v (→ ${Math.max(1, baseFrontActiveIV + sc.frontIvShift).toFixed(1)}%${useVar ? ' Var-T' : ''})`);
     const frontWrap = document.getElementById('sc-front-iv-wrap');
     if (frontWrap) frontWrap.style.opacity = isShortExpired ? '0.45' : '1';
     document.getElementById('sc-front-expired-badge')?.classList.toggle('hidden', !isShortExpired);
 
-    _setText('sc-val-back-iv', isSingleFront ? 'N/A' : `${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (→ ${Math.max(1, baseBackIV + sc.ivShift).toFixed(1)}%)`);
+    _setText('sc-val-back-iv', isSingleFront ? 'N/A' : `${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v (→ ${Math.max(1, baseBackActiveIV + sc.ivShift).toFixed(1)}%${useVar ? ' Var-T' : ''})`);
     const backWrap = document.getElementById('sc-back-iv-wrap');
     if (backWrap) backWrap.style.opacity = isSingleFront ? '0.4' : '1';
     document.getElementById('sc-back-unused-badge')?.classList.toggle('hidden', !isSingleFront);
     _setText('sc-val-beta', `+${sc.spotVolBeta.toFixed(2)}v / -1%`);
+    const avgBucketFixedBeta = (arr) => {
+      let sum = 0; let w = 0;
+      let anyActive = false;
+      arr.forEach((l) => {
+        const bm = betaModelsById[l.id];
+        if (bm && !bm.expired) {
+          const r = Math.max(1, Number(l.ratio || 1));
+          sum += bm.betaFixedLocal * r;
+          w += r;
+          anyActive = true;
+        }
+      });
+      return anyActive && w > 0 ? sum / w : null;
+    };
+    const effBetaA = avgBucketFixedBeta(frontLegs);
+    const effBetaB = avgBucketFixedBeta(backLegs);
+    const firstActiveBm = Object.values(betaModelsById).find((bm) => bm && !bm.expired);
+    const betaSrc = firstActiveBm ? firstActiveBm.source : 'SVI';
+    const fmtBeta = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}v`;
+    const betaEffEl = document.getElementById('sc-beta-eff-sub');
+    let betaEffSummary = '';
+    if (!sc.spotVolBetaEnabled || sc.spotVolBeta <= 0.01) {
+      if (betaEffEl) betaEffEl.innerHTML = '<span class="text-slate-500">Off (Sticky-Strike Flat IV)</span><span></span>';
+    } else {
+      const parts = [];
+      if (hasFrontLegs) parts.push(effBetaA !== null ? `A ${fmtBeta(effBetaA)}` : 'A Exp');
+      if (hasBackLegs) parts.push(effBetaB !== null ? `B ${fmtBeta(effBetaB)}` : 'B Exp');
+      betaEffSummary = parts.join(' · ');
+      if (betaEffEl) {
+        betaEffEl.innerHTML = `<span class="text-cyan-300/90">Fixed-K &beta;: ${_escHtml(betaEffSummary)}</span><span class="text-slate-500">${_escHtml(betaSrc)} &middot; T^-${BETA_TERM_ALPHA}</span>`;
+      }
+    }
 
     const hmMode = sc.heatmapMode || 'back';
     const hmTitles = {
@@ -1678,16 +2440,22 @@
     };
     _setText('sc-heatmap-title', hmTitles[hmMode] || hmTitles.back);
 
-    const betaNote = sc.spotVolBetaEnabled ? `Spot-Vol Beta: ON (+${sc.spotVolBeta.toFixed(1)}v/-1%)` : 'Spot-Vol Beta: OFF';
+    const betaNote = sc.spotVolBetaEnabled
+      ? `30D β: +${sc.spotVolBeta.toFixed(1)}v (${betaEffSummary ? 'Fixed-K ' + betaEffSummary : 'T^-' + BETA_TERM_ALPHA})`
+      : 'Spot-Vol Beta: OFF';
     const expWarn = (isShortExpired && hmMode !== 'back') ? ' · Front expired at 100% eval (lower Eval Time for Front IV sensitivity)' : '';
+    const clockNote = useVar ? 'Var-T Clock' : 'Cal BS Clock';
+    const evalShortTag = (vc && evalCtx.evalEtMs !== null) ? vc.formatEtTimestamp(evalCtx.evalEtMs, { compact: true }) : `${sc.evalTimePct}%`;
     let hmNote = '';
     if (hmMode === 'front') {
-      hmNote = isSingleFront ? `Single Expiry (${Math.round(evalBaseDte)}D) · ${betaNote}${expWarn}` : `Back ΔIV: ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v · ${betaNote}${expWarn}`;
+      hmNote = isSingleFront
+        ? `${clockNote} (${evalShortTag}) · ${betaNote}${expWarn}`
+        : `${clockNote} (${evalShortTag}) · Back ΔIV: ${sc.ivShift >= 0 ? '+' : ''}${sc.ivShift.toFixed(1)}v · ${betaNote}${expWarn}`;
     } else if (hmMode === 'front_back') {
-      hmNote = `Spot: ${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% (${scenarioSpot.toFixed(0)}) · Eval: ${sc.evalTimePct}% · ${betaNote}${expWarn}`;
+      hmNote = `${clockNote} · Spot: ${sc.spotMovePct >= 0 ? '+' : ''}${sc.spotMovePct.toFixed(1)}% (${scenarioSpot.toFixed(0)}) · Eval: ${evalShortTag} · ${betaNote}${expWarn}`;
     } else {
       const frontNote = isShortExpired ? 'Front: Expired' : `Front ΔIV: ${sc.frontIvShift >= 0 ? '+' : ''}${sc.frontIvShift.toFixed(1)}v`;
-      hmNote = `${frontNote} · ${betaNote}`;
+      hmNote = `${clockNote} (${evalShortTag}) · ${frontNote} · ${betaNote}`;
     }
     _setText('sc-heatmap-note', hmNote);
 
@@ -1698,14 +2466,7 @@
         : 'sc-hm-mode-btn px-2 py-0.5 rounded-md text-[10px] font-medium text-slate-400 hover:text-white border border-transparent transition-all cursor-pointer';
     });
 
-    document.querySelectorAll('.sc-eval-btn').forEach((btn) => {
-      const isAct = parseInt(btn.dataset.scEval, 10) === sc.evalTimePct;
-      btn.className = isAct
-        ? 'sc-eval-btn flex-1 py-1 px-1.5 rounded text-[10px] sc-mono-num border border-amber-400/60 bg-amber-500/20 text-amber-300 font-semibold cursor-pointer transition-all'
-        : 'sc-eval-btn flex-1 py-1 px-1.5 rounded text-[10px] sc-mono-num border border-slate-700/80 bg-[#0b0f19] text-slate-300 hover:border-cyan-400/60 cursor-pointer transition-all';
-    });
-
-    const liveNowRes = evaluateSpreadPnL(sc.spot, 0, 0, 0, false, entryBaselinePts);
+    const liveNowRes = evaluateSpreadPnL(sc.spot, nowCtx, 0, 0, false, entryBaselinePts, legMetricsById);
     let replayLabel = '';
     if (isTracking && sc.activeHistorySnapIdx !== null && Array.isArray(sc.activeTrade.snapshots)) {
       const rSnap = sc.activeTrade.snapshots[sc.activeHistorySnapIdx];
@@ -1722,6 +2483,9 @@
       nowCurve,
       effFrontIVs,
       effBackIVs,
+      effFrontCalIVs,
+      effBackCalIVs,
+      useVarTime: useVar,
       isShortExpired,
       scenarioSpot,
       scenarioPnL: scenRes.pnlDollar,
@@ -1733,7 +2497,7 @@
       kpiCrossings: crossings,
     };
     renderPayoffChart();
-    renderHeatmap(elapsedDays, entryBaselinePts);
+    renderHeatmap(evalCtx, entryBaselinePts, legMetricsById, baseFrontActiveIV, betaModelsById);
     syncPlaybookBanner();
     if (isTracking) _refreshTrackerBanner();
   }
@@ -2036,8 +2800,18 @@
     }
     _setText('sc-tt-base', fmtDollar(chartData.baseCurve[idx]));
     _setText('sc-tt-now', fmtDollar(chartData.nowCurve[idx]));
-    _setText('sc-tt-front-iv', chartData.isShortExpired ? 'Expired' : `${chartData.effFrontIVs[idx].toFixed(1)}%`);
-    _setText('sc-tt-back-iv', `${chartData.effBackIVs[idx].toFixed(1)}%`);
+    if (chartData.isShortExpired) {
+      _setText('sc-tt-front-iv', 'Expired');
+    } else if (chartData.useVarTime && chartData.effFrontCalIVs) {
+      _setText('sc-tt-front-iv', `${chartData.effFrontIVs[idx].toFixed(1)}% (Cal ${chartData.effFrontCalIVs[idx].toFixed(1)}%)`);
+    } else {
+      _setText('sc-tt-front-iv', `${chartData.effFrontIVs[idx].toFixed(1)}%`);
+    }
+    if (chartData.useVarTime && chartData.effBackCalIVs && chartData.effBackCalIVs[idx] > 0) {
+      _setText('sc-tt-back-iv', `${chartData.effBackIVs[idx].toFixed(1)}% (Cal ${chartData.effBackCalIVs[idx].toFixed(1)}%)`);
+    } else {
+      _setText('sc-tt-back-iv', `${chartData.effBackIVs[idx].toFixed(1)}%`);
+    }
 
     const tt = document.getElementById('sc-chart-tooltip');
     if (tt) {
@@ -2054,11 +2828,13 @@
     renderPayoffChart();
   }
 
-  function renderHeatmap(elapsedDays, entryDebitPts) {
+  function renderHeatmap(evalCtx, entryDebitPts, legMetricsById = null, baseFrontActiveIV = null, betaModelsById = null) {
     const table = document.getElementById('sc-heatmap-table');
     if (!table) return;
     const hmMode = sc.heatmapMode || 'back';
-    const baseFrontIV = sc.mode === 'double' ? (sc.dblPutShortIV + sc.dblCallShortIV) / 2 : sc.shortIV;
+    const baseFrontIV = (typeof baseFrontActiveIV === 'number' && isFinite(baseFrontActiveIV))
+      ? baseFrontActiveIV
+      : (sc.mode === 'double' ? (sc.dblPutShortIV + sc.dblCallShortIV) / 2 : sc.shortIV);
     const scenarioSpot = sc.spot * (1 + sc.spotMovePct / 100);
 
     let cornerLbl = 'Spot \\ &Delta;Back IV';
@@ -2072,13 +2848,13 @@
       return `<span>${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</span> <span class="text-[10px] text-slate-500">(${s.toFixed(0)})</span>`;
     };
     let fmtColLbl = (ivSh) => `${ivSh > 0 ? '+' : ''}${ivSh.toFixed(1)}v`;
-    let evalCell = (pct, bSh) => evaluateSpreadPnL(sc.spot * (1 + pct / 100), elapsedDays, sc.frontIvShift, bSh, sc.spotVolBetaEnabled, entryDebitPts).pnlDollar;
+    let evalCell = (pct, bSh) => evaluateSpreadPnL(sc.spot * (1 + pct / 100), evalCtx, sc.frontIvShift, bSh, sc.spotVolBetaEnabled, entryDebitPts, legMetricsById, betaModelsById).pnlDollar;
 
     if (hmMode === 'front') {
       cornerLbl = 'Spot \\ &Delta;Front IV';
       cols = HM_FRONT_IV_SHIFTS;
       isActiveCol = (fSh) => Math.abs(sc.frontIvShift - fSh) < 0.35;
-      evalCell = (pct, fSh) => evaluateSpreadPnL(sc.spot * (1 + pct / 100), elapsedDays, fSh, sc.ivShift, sc.spotVolBetaEnabled, entryDebitPts).pnlDollar;
+      evalCell = (pct, fSh) => evaluateSpreadPnL(sc.spot * (1 + pct / 100), evalCtx, fSh, sc.ivShift, sc.spotVolBetaEnabled, entryDebitPts, legMetricsById, betaModelsById).pnlDollar;
     } else if (hmMode === 'front_back') {
       cornerLbl = '&Delta;Front \\ &Delta;Back IV';
       rows = HM_FRONT_IV_SHIFTS;
@@ -2088,7 +2864,7 @@
         const effF = Math.max(1, baseFrontIV + fSh);
         return `<span>${fSh > 0 ? '+' : ''}${fSh.toFixed(1)}v</span> <span class="text-[10px] text-slate-500">(${effF.toFixed(1)}%)</span>`;
       };
-      evalCell = (fSh, bSh) => evaluateSpreadPnL(scenarioSpot, elapsedDays, fSh, bSh, sc.spotVolBetaEnabled, entryDebitPts).pnlDollar;
+      evalCell = (fSh, bSh) => evaluateSpreadPnL(scenarioSpot, evalCtx, fSh, bSh, sc.spotVolBetaEnabled, entryDebitPts, legMetricsById, betaModelsById).pnlDollar;
     }
 
     const grid = [];
@@ -2161,14 +2937,22 @@
     Object.values(sc.savedExpByKey || {}).forEach((e) => {
       if (e && e.key && !seen.has(e.key)) { seen.add(e.key); combined.push(e); }
     });
+    const useVar = _isVarClock();
+    const prevF = sc.frontKey;
+    const prevB = sc.backKey;
     const optsHtml = combined.map((e) => {
       const cat = e.catalyst ? ` · ${e.catalyst}` : '';
       const fiv = e.fiv_var ? ` FIV ${Number(e.fiv_var).toFixed(1)}%` : '';
-      const dteTxt = e.isSavedFallback ? `${e.dte_days.toFixed(1)}D Saved` : `${e.dte_days}D${cat} · ATM ${Number(e.atm_iv || 0).toFixed(1)}%${fiv}`;
+      const atmDisp = useVar
+        ? `ATM ${Number(e.atm_iv_var || e.atm_iv || 0).toFixed(1)}%v`
+        : `ATM ${Number(e.atm_iv || 0).toFixed(1)}%`;
+      const dteTxt = e.isSavedFallback ? `${e.dte_days.toFixed(1)}D Saved` : `${e.dte_days}D${cat} · ${atmDisp}${fiv}`;
       return `<option value="${_escHtml(e.key)}">${_escHtml(e.iso_date)} (${_escHtml(dteTxt)})</option>`;
     }).join('');
     selF.innerHTML = optsHtml;
     selB.innerHTML = optsHtml;
+    if (prevF) selF.value = prevF;
+    if (prevB) selB.value = prevB;
   }
 
   function _tb() {
@@ -2187,8 +2971,8 @@
     return _tb() ? _tb().formatElapsed(createdAtUtc) : '--';
   }
 
-  function _estimateTradeLiveState(trade) {
-    return _tb() ? _tb().estimateTradeLiveState(trade, sc.spot) : null;
+  function _estimateTradeLiveState(trade, opts = {}) {
+    return _tb() ? _tb().estimateTradeLiveState(trade, sc.spot, opts) : null;
   }
 
   function _buildSparklineSvg(snapshots, width = 148, height = 28) {
@@ -2215,7 +2999,11 @@
     const estTrade = isReplay
       ? { ...trade, status: (replaySnap.source === 'close' ? 'closed' : 'open'), snapshots: snapsChron.slice(0, sc.activeHistorySnapIdx + 1) }
       : trade;
-    const est = _estimateTradeLiveState(estTrade);
+    const useVar = _isVarClock();
+    const est = _estimateTradeLiveState(estTrade, {
+      useVarTime: useVar,
+      asOfUtc: isReplay && replaySnap ? replaySnap.ts_utc : null,
+    });
     if (!est) return;
     sc.liveMarkState = est;
 
@@ -2267,8 +3055,23 @@
       pnlEl.className = `text-sm font-bold sc-mono-num mt-0.5 ${pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
     }
     _setText('sc-trk-roi', `${pnlPts >= 0 ? '+' : ''}${pnlPts.toFixed(2)} pts · ${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(1)}% ROI`);
-    _setText('sc-trk-dte', `${fRem <= 0 ? '0D (Exp)' : fRem.toFixed(2) + 'D'} / ${bRem.toFixed(2)}D`);
-    _setText('sc-trk-elapsed', est.elapsedLabel);
+    if (useVar && est.frontRemVar != null && est.backRemVar != null) {
+      const fv = est.frontRemVar;
+      const bv = est.backRemVar;
+      _setText('sc-trk-dte', `${fv <= 0 ? '0vd (Exp)' : fv.toFixed(2) + 'vd'} / ${bv.toFixed(2)}vd`);
+      _setText('sc-trk-elapsed', `${est.elapsedLabel} · Cal ${fRem.toFixed(1)}d/${bRem.toFixed(1)}d`);
+    } else {
+      _setText('sc-trk-dte', `${fRem <= 0 ? '0D (Exp)' : fRem.toFixed(2) + 'D'} / ${bRem.toFixed(2)}D`);
+      _setText('sc-trk-elapsed', est.elapsedLabel);
+    }
+
+    const attrBadge = document.getElementById('sc-trk-attr-clock-badge');
+    if (attrBadge) {
+      attrBadge.textContent = useVar ? 'VAR-T' : 'CAL BS';
+      attrBadge.className = useVar
+        ? 'ml-1 px-1 py-0.2 rounded text-[8px] font-mono font-bold bg-teal-950/80 text-teal-300 border border-teal-700/60'
+        : 'ml-1 px-1 py-0.2 rounded text-[8px] font-mono font-bold bg-slate-800 text-sky-300 border border-slate-700';
+    }
 
     const setAttr = (id, v) => {
       const el = document.getElementById(id);
@@ -2433,6 +3236,7 @@
 
     sc.spotMovePct = 0.0;
     sc.evalTimePct = 0;
+    sc.evalTimestampEtMs = null;
     sc.frontIvShift = 0.0;
     sc.ivShift = 0.0;
 
@@ -2591,6 +3395,7 @@
     sc.defaultFrontCrush = _estimateDefaultFrontCrush(fExp, bExp);
     sc.spotMovePct = 0.0;
     sc.evalTimePct = sc.shortDTE <= 0 ? 0 : 55;
+    sc.evalTimestampEtMs = null;
     sc.frontIvShift = 0.0;
     sc.ivShift = 0.0;
 
@@ -3446,6 +4251,7 @@
           base_iv_var: Number(p.base_iv_var || p.atm_iv_var || p.atm_iv || 18),
           fiv_var: p.fiv_var != null ? Number(p.fiv_var) : null,
           atm_strike: Number(p.atm_strike || 7200),
+          t_var: (typeof p.t_var === 'number' && p.t_var > 0) ? Number(p.t_var) : null,
           forward_price: fwdPx,
           implied_q: impliedQ,
           mid: typeof p.mid === 'number' ? Number(p.mid) : null,
@@ -3531,6 +4337,7 @@
     sc.ivShift = -1.0;
     sc.spotMovePct = 0.0;
     sc.evalTimePct = 55;
+    sc.evalTimestampEtMs = null;
     document.getElementById('sc-fetch-status')?.classList.add('hidden');
     document.getElementById('sc-save-drawer')?.classList.add('hidden');
     document.getElementById('sc-tws-drawer')?.classList.add('hidden');
@@ -3684,6 +4491,7 @@
     sc.ivShift = typeof spec.ivShift === 'number' ? spec.ivShift : -1.0;
     sc.spotMovePct = typeof spec.spotMove === 'number' ? spec.spotMove : 0.0;
     sc.evalTimePct = typeof spec.evalTimePct === 'number' ? spec.evalTimePct : 55;
+    sc.evalTimestampEtMs = null;
     sc.heatmapMode = spec.heatmapMode || 'back';
     if (!isDeltaPlay) _syncTargetDeltasFromCurrentStrikes();
 
@@ -3799,6 +4607,7 @@
     sc.ivShift = typeof spec.ivShift === 'number' ? spec.ivShift : -1.0;
     sc.spotMovePct = typeof spec.spotMove === 'number' ? spec.spotMove : 0.0;
     sc.evalTimePct = typeof spec.evalTimePct === 'number' ? spec.evalTimePct : 55;
+    sc.evalTimestampEtMs = null;
     sc.heatmapMode = spec.heatmapMode || 'back';
 
     ensureStrikesVisibleRange();
@@ -3873,6 +4682,7 @@
       sc.backKey = document.getElementById('sc-select-back-exp')?.value || sc.backKey;
       const fExp = _getExpByKey(sc.frontKey);
       const bExp = _getExpByKey(sc.backKey);
+      sc.evalTimestampEtMs = null;
       sc.defaultFrontCrush = _estimateDefaultFrontCrush(fExp, bExp);
       sc.frontIvShift = sc.defaultFrontCrush;
       if (sc.strikeInputMode === 'delta') {
@@ -4005,17 +4815,34 @@
       });
     });
 
-    document.querySelectorAll('.sc-eval-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        sc.evalTimePct = parseInt(btn.dataset.scEval, 10);
-        syncInputsFromState();
-        recalculateAll();
-      });
+    const setClockMode = (nextMode) => {
+      const normalized = nextMode === 'cal' ? 'cal' : 'var';
+      if (sc.clockMode === normalized) return;
+      sc.clockMode = normalized;
+      _populateExpiryDropdowns();
+      if (sc.mode === 'custom') renderCustomLegsUI();
+      syncInputsFromState();
+      recalculateAll();
+    };
+    document.getElementById('sc-btn-clock-var')?.addEventListener('click', () => setClockMode('var'));
+    document.getElementById('sc-btn-clock-cal')?.addEventListener('click', () => setClockMode('cal'));
+
+    document.getElementById('sc-eval-milestones')?.addEventListener('click', (e) => {
+      const btn = e.target && typeof e.target.closest === 'function' ? e.target.closest('button[data-sc-milestone-idx]') : null;
+      if (!btn) return;
+      const idx = parseInt(btn.dataset.scMilestoneIdx, 10);
+      const m = Array.isArray(sc.evalMilestones) ? sc.evalMilestones[idx] : null;
+      if (!m) return;
+      sc.evalTimestampEtMs = m.etMs !== null ? m.etMs : null;
+      sc.evalTimePct = m.pct;
+      syncInputsFromState();
+      recalculateAll();
     });
 
     document.getElementById('sc-btn-reset')?.addEventListener('click', () => {
       sc.spotMovePct = 0.0;
       sc.evalTimePct = 55;
+      sc.evalTimestampEtMs = null;
       sc.frontIvShift = sc.defaultFrontCrush;
       sc.ivShift = -1.0;
       sc.spotVolBetaEnabled = true;
@@ -4070,6 +4897,9 @@
             _reapplyAllTargetDeltas({ updateDom: true });
             if (sc.mode === 'custom') renderCustomLegsUI();
           }
+          if (key === 'shortDTE' || key === 'longDTE') {
+            sc.evalTimestampEtMs = null;
+          }
           if (key !== 'spot' && key !== 'qty') sc.activePreset = '';
           recalculateAll();
         }
@@ -4098,6 +4928,24 @@
     });
     document.getElementById('sc-slider-eval-time')?.addEventListener('input', (e) => {
       sc.evalTimePct = parseInt(e.target.value, 10);
+      const anchorEtMs = _getAnchorEtMs();
+      const hasFrontLegs = getActiveLegs().some((l) => l.bucket === 'front');
+      const evalBaseDte = hasFrontLegs ? sc.shortDTE : sc.longDTE;
+      const spanMs = Math.max(0, Number(evalBaseDte || 0) * 86400000);
+      if (anchorEtMs !== null && spanMs > 0) {
+        if (sc.evalTimePct <= 0) {
+          sc.evalTimestampEtMs = anchorEtMs;
+        } else if (sc.evalTimePct >= 100) {
+          sc.evalTimestampEtMs = anchorEtMs + spanMs;
+        } else {
+          const rawMs = anchorEtMs + (sc.evalTimePct / 100) * spanMs;
+          const snapStepMs = spanMs >= 12 * 3600000 ? 15 * 60000 : 5 * 60000;
+          const snapped = Math.round(rawMs / snapStepMs) * snapStepMs;
+          sc.evalTimestampEtMs = Math.max(anchorEtMs, Math.min(anchorEtMs + spanMs, snapped));
+        }
+      } else {
+        sc.evalTimestampEtMs = null;
+      }
       recalculateAll();
     });
     document.getElementById('sc-slider-front-iv')?.addEventListener('input', (e) => {
@@ -4181,7 +5029,12 @@
     });
     document.getElementById('sc-btn-trk-confirm-close')?.addEventListener('click', confirmCloseTrade);
     document.getElementById('sc-btn-trk-history')?.addEventListener('click', () => {
-      document.getElementById('sc-trk-history-box')?.classList.toggle('hidden');
+      const box = document.getElementById('sc-trk-history-box');
+      if (!box) return;
+      const isNowHidden = box.classList.toggle('hidden');
+      if (isNowHidden && sc.activeHistorySnapIdx !== null) {
+        exitHistoryReplay();
+      }
     });
     document.getElementById('sc-btn-trk-hist-prev')?.addEventListener('click', () => stepHistorySnapshot(-1));
     document.getElementById('sc-btn-trk-hist-next')?.addEventListener('click', () => stepHistorySnapshot(1));
