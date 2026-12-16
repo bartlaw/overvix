@@ -5,11 +5,11 @@
   const MULTIPLIER = 100;
 
   const SCEN_PRESETS = {
-    pin:        { spotMove: 0.0,  backIvShift: -1.0, multFront: 1.0 },
-    cool:       { spotMove: 1.2,  backIvShift: -2.0, multFront: 1.1 },
-    hot:        { spotMove: -1.2, backIvShift: 2.0,  multFront: 0.5 },
-    goldilocks: { spotMove: 2.2,  backIvShift: -3.0, multFront: 1.2 },
-    shock:      { spotMove: -2.5, backIvShift: 5.5,  multFront: -0.25 },
+    pin:        { spotMove: 0.0,  beta: { multFront: 1.0, addFront: 0.0,  backIvShift: -0.5 }, noBeta: { multFront: 1.0, addFront: 0.0,  backIvShift: -0.5 } },
+    cool:       { spotMove: 1.2,  beta: { multFront: 0.5, addFront: 0.0,  backIvShift: 0.0  }, noBeta: { multFront: 1.0, addFront: -1.5, backIvShift: -1.5 } },
+    hot:        { spotMove: -1.2, beta: { multFront: 0.0, addFront: 0.0,  backIvShift: 0.0  }, noBeta: { multFront: 0.0, addFront: 2.5,  backIvShift: 1.5  } },
+    goldilocks: { spotMove: 2.2,  beta: { multFront: 0.5, addFront: 0.0,  backIvShift: -0.5 }, noBeta: { multFront: 1.0, addFront: -2.5, backIvShift: -2.5 } },
+    shock:      { spotMove: -2.5, beta: { multFront: 0.0, addFront: 3.0,  backIvShift: 1.5  }, noBeta: { multFront: 0.0, addFront: 8.0,  backIvShift: 4.5  } },
   };
 
   const HM_SPOT_MOVES = [-2.5, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.5];
@@ -244,6 +244,8 @@
     return `+${(hrs / 24).toFixed(1)}d elapsed`;
   }
 
+  const svi5FitCache = new Map();
+
   function _expKey(p) {
     return `${p.exp}_${(p.trading_class || 'SPXW').toUpperCase()}`;
   }
@@ -330,102 +332,143 @@
     return { normRr: last.normRr, normBf: last.normBf, source: 'surface' };
   }
 
-  function _fitBucketSvi(bucket, expObj, dteCal0, remCalDays, tEffYears, atmActiveIvPct, qEff, sortedSmiles) {
+  function _evalBucketSmileVol(K, F, bf) {
     const pd = _pd();
+    const evalSmile = (pd && typeof pd.evalSmileVol === 'function') ? pd.evalSmileVol : null;
+    if (!evalSmile || !bf || !(K > 0) || !(F > 0)) return null;
+    const v3 = bf.fitSmooth3 ? evalSmile(K, F, bf.tEff, bf.fitSmooth3) : null;
+    let v5 = null;
+    if (bf.fitLive5 && bf.wLive > 1e-6 && bf.v5Atm0 > 1e-6) {
+      const kScaled = Math.log(K / F) * bf.kScale5;
+      const kStrike = bf.f0Live5 * Math.exp(kScaled);
+      const rawV5 = evalSmile(kStrike, bf.f0Live5, bf.t0Live5, bf.fitLive5);
+      if (rawV5 > 1e-6) {
+        v5 = bf.sigAtm * (rawV5 / bf.v5Atm0);
+      }
+    }
+    if (v5 !== null && v3 !== null) {
+      return Math.pow(v5, bf.wLive) * Math.pow(v3, 1.0 - bf.wLive);
+    }
+    return v5 !== null ? v5 : v3;
+  }
+
+  function _fitBucketSvi(bucket, expObj, dteCal0, remCalDays, tEffYears, atmActiveIvPct, qEff, sortedSmiles, t0EffYears = null) {
+    const pd = _pd();
+    const evalSmile = (pd && typeof pd.evalSmileVol === 'function') ? pd.evalSmileVol : null;
     const tRemCalYr = Math.max(1e-6, remCalDays / 365.0);
     const carryFactor = Math.exp((RISK_FREE_RATE - qEff) * tRemCalYr);
     const fRef = sc.spot * carryFactor;
     const sigAtm = Math.max(0.02, atmActiveIvPct / 100.0);
     const tEff = Math.max(1800.0 / (365.0 * 86400.0), tEffYears);
     const sm = (expObj && expObj.key) ? sc.skewByKey[expObj.key] : null;
+    const surfShape = _interpSurfaceShape(remCalDays, sortedSmiles);
 
-    if (
+    const hasLive3 = Boolean(
       sm &&
       typeof sm.atm_iv === 'number' && sm.atm_iv > 0 &&
       typeof sm.put_iv === 'number' && sm.put_iv > 0 &&
-      typeof sm.call_iv === 'number' && sm.call_iv > 0 &&
-      remCalDays >= 0.70 * Math.max(0.1, dteCal0)
-    ) {
-      const scale = sigAtm / (Number(sm.atm_iv) / 100.0);
-      const normRr = (Number(sm.put_iv) - Number(sm.call_iv)) / Number(sm.atm_iv);
-      if (pd && typeof pd.fitSVI3Point === 'function') {
-        const sqrtT = Math.sqrt(tEff);
-        const sigP = Math.max(0.02, (Number(sm.put_iv) / 100.0) * scale);
-        const sigC = Math.max(0.02, (Number(sm.call_iv) / 100.0) * scale);
-        const hasAtmK = typeof sm.atm_strike === 'number' && sm.atm_strike > 0;
-        const kAtm = hasAtmK ? Math.log(sm.atm_strike / fRef) : 0;
-        const kP = (sm.put_strike && sm.put_strike > 0 && (hasAtmK ? sm.put_strike < sm.atm_strike : sm.put_strike < fRef))
-          ? Math.log(sm.put_strike / fRef)
-          : (-0.6745 * sigP * sqrtT + 0.5 * sigP * sigP * tEff);
-        const kC = (sm.call_strike && sm.call_strike > 0 && (hasAtmK ? sm.call_strike > sm.atm_strike : sm.call_strike > fRef))
-          ? Math.log(sm.call_strike / fRef)
-          : (0.6745 * sigC * sqrtT + 0.5 * sigC * sigC * tEff);
+      typeof sm.call_iv === 'number' && sm.call_iv > 0
+    );
+    const remFrac = remCalDays / Math.max(0.1, dteCal0);
+    const rawU = Math.max(0, Math.min(1, (remFrac - 0.45) / 0.35));
+    const wLive = hasLive3 ? (rawU * rawU * (3.0 - 2.0 * rawU)) : 0.0;
 
+    const liveNormRr = hasLive3 ? ((Number(sm.put_iv) - Number(sm.call_iv)) / Number(sm.atm_iv)) : surfShape.normRr;
+    const liveNormBf = hasLive3 ? ((0.5 * (Number(sm.put_iv) + Number(sm.call_iv)) - Number(sm.atm_iv)) / Number(sm.atm_iv)) : surfShape.normBf;
+    const effNormRr = wLive * liveNormRr + (1.0 - wLive) * surfShape.normRr;
+    const effNormBf = wLive * liveNormBf + (1.0 - wLive) * surfShape.normBf;
+
+    let fitSmooth3 = null;
+    if (pd && typeof pd.fitDampedPoly3Point === 'function') {
+      const sqrtT = Math.sqrt(tEff);
+      const sigP = Math.max(0.02, sigAtm * (1.0 + effNormBf + 0.5 * effNormRr));
+      const sigC = Math.max(0.02, sigAtm * (1.0 + effNormBf - 0.5 * effNormRr));
+      const kP = -0.6745 * sigP * sqrtT + 0.5 * sigP * sigP * tEff;
+      const kC = +0.6745 * sigC * sqrtT + 0.5 * sigC * sigC * tEff;
+      fitSmooth3 = pd.fitDampedPoly3Point(fRef, tEff, sigAtm, sigP, sigC, kP, kC);
+    }
+
+    let fitLive5 = null;
+    let t0Live5 = tEff;
+    let f0Live5 = fRef;
+    let v5Atm0 = sigAtm;
+    if (hasLive3 && wLive > 1e-6 && pd && typeof pd.fitSVI5Point === 'function' && evalSmile) {
+      t0Live5 = Math.max(tEff, t0EffYears || tEff);
+      const tCal0Yr = Math.max(1e-6, dteCal0 / 365.0);
+      f0Live5 = sc.spot * Math.exp((RISK_FREE_RATE - qEff) * tCal0Yr);
+      const cacheKey = `${expObj.key}|${sm.atm_iv}|${sm.put_iv}|${sm.call_iv}|${sm.put10_iv || ''}|${sm.call10_iv || ''}|${sc.spot.toFixed(1)}|${t0Live5.toFixed(4)}|${qEff.toFixed(4)}`;
+      let cached = svi5FitCache.get(cacheKey);
+      if (cached === undefined) {
+        const sigAtm0 = Math.max(0.02, Number(sm.atm_iv) / 100.0);
+        const sqrtT0 = Math.sqrt(t0Live5);
+        const sigP0 = Math.max(0.02, Number(sm.put_iv) / 100.0);
+        const sigC0 = Math.max(0.02, Number(sm.call_iv) / 100.0);
+        const hasAtmK = typeof sm.atm_strike === 'number' && sm.atm_strike > 0;
+        const kAtm = hasAtmK ? Math.log(sm.atm_strike / f0Live5) : 0;
+        const kP = (sm.put_strike && sm.put_strike > 0 && (hasAtmK ? sm.put_strike < sm.atm_strike : sm.put_strike < f0Live5))
+          ? Math.log(sm.put_strike / f0Live5)
+          : (-0.6745 * sigP0 * sqrtT0 + 0.5 * sigP0 * sigP0 * t0Live5);
+        const kC = (sm.call_strike && sm.call_strike > 0 && (hasAtmK ? sm.call_strike > sm.atm_strike : sm.call_strike > f0Live5))
+          ? Math.log(sm.call_strike / f0Live5)
+          : (0.6745 * sigC0 * sqrtT0 + 0.5 * sigC0 * sigC0 * t0Live5);
         const pts5 = [
-          { label: '25Δ Put', k: kP, sig: sigP, weight: 3.0 },
-          { label: 'ATM', k: kAtm, sig: sigAtm, weight: 8.0 },
-          { label: '25Δ Call', k: kC, sig: sigC, weight: 3.0 },
+          { label: '25Δ Put', k: kP, sig: sigP0, weight: 3.0 },
+          { label: 'ATM', k: kAtm, sig: sigAtm0, weight: 8.0 },
+          { label: '25Δ Call', k: kC, sig: sigC0, weight: 3.0 },
         ];
         const add10 = (lbl, kStr, ivRaw, liqFlag, spreadPct, zEst) => {
           if (!(typeof ivRaw === 'number' && ivRaw > 0) || liqFlag === false) return;
-          const sig10 = Math.max(0.02, (Number(ivRaw) / 100.0) * scale);
-          const refBase = hasAtmK ? sm.atm_strike : fRef;
+          const sig10 = Math.max(0.02, Number(ivRaw) / 100.0);
+          const refBase = hasAtmK ? sm.atm_strike : f0Live5;
           const okK = kStr && kStr > 0 && (zEst < 0 ? kStr < refBase : kStr > refBase);
-          const kLog = okK ? Math.log(kStr / fRef) : (zEst * sig10 * sqrtT + 0.5 * sig10 * sig10 * tEff);
+          const kLog = okK ? Math.log(kStr / f0Live5) : (zEst * sig10 * sqrtT0 + 0.5 * sig10 * sig10 * t0Live5);
           const wt = typeof spreadPct === 'number' ? Math.min(1.6, Math.max(0.30, 0.12 / Math.max(0.05, spreadPct))) : 1.4;
           pts5.push({ label: lbl, k: kLog, sig: sig10, weight: wt });
         };
         add10('10Δ Put', sm.put10_strike, sm.put10_iv, sm.put10_liquid, sm.put10_spread_pct, -1.2816);
         add10('10Δ Call', sm.call10_strike, sm.call10_iv, sm.call10_liquid, sm.call10_spread_pct, +1.2816);
 
-        let fit = null;
-        if (typeof pd.fitSVI5Point === 'function' && pts5.filter((pt) => pt.weight > 0).length >= 4) {
-          fit = pd.fitSVI5Point(fRef, tEff, pts5);
+        let solved = pts5.filter((pt) => pt.weight > 0).length >= 4 ? pd.fitSVI5Point(f0Live5, t0Live5, pts5) : null;
+        if (solved && solved.model !== 'svi_5pt') solved = null;
+        const vAtm = solved ? evalSmile(f0Live5, f0Live5, t0Live5, solved) : null;
+        cached = (solved && vAtm > 1e-6) ? { fit: solved, vAtm } : null;
+        if (svi5FitCache.size >= 64) {
+          const oldestKey = svi5FitCache.keys().next().value;
+          svi5FitCache.delete(oldestKey);
         }
-        if (!fit) {
-          fit = pd.fitSVI3Point(fRef, tEff, sigAtm, sigP, sigC, {
-            putStrike: sm.put_strike,
-            atmStrike: sm.atm_strike,
-            callStrike: sm.call_strike,
-          });
-        }
-        if (fit) {
-          return {
-            fit,
-            fRef,
-            carryFactor,
-            tEff,
-            source: fit.model === 'svi_5pt' ? 'SVI-5pt' : 'SVI-3pt',
-            normRr,
-          };
-        }
+        svi5FitCache.set(cacheKey, cached);
       }
-      return { fit: null, fRef, carryFactor, tEff, source: 'RR-Slope', normRr };
+      if (cached) {
+        fitLive5 = cached.fit;
+        v5Atm0 = cached.vAtm;
+      }
     }
 
-    const shape = _interpSurfaceShape(remCalDays, sortedSmiles);
-    if (pd && typeof pd.fitSVI3Point === 'function') {
-      const sigP = Math.max(0.02, sigAtm * (1.0 + shape.normBf + 0.5 * shape.normRr));
-      const sigC = Math.max(0.02, sigAtm * (1.0 + shape.normBf - 0.5 * shape.normRr));
-      const fit = pd.fitSVI3Point(fRef, tEff, sigAtm, sigP, sigC);
-      if (fit) {
-        return {
-          fit,
-          fRef,
-          carryFactor,
-          tEff,
-          source: 'SVI-3pt',
-          normRr: shape.normRr,
-        };
-      }
-    }
-    return { fit: null, fRef, carryFactor, tEff, source: 'RR-Slope', normRr: shape.normRr };
+    const kScale5 = (fitLive5 && tEff > 1e-8) ? Math.sqrt(t0Live5 / tEff) : 1.0;
+    const source = fitSmooth3
+      ? ((fitLive5 && wLive >= 0.5) ? 'SVI-5pt' : 'Smile-3pt')
+      : 'RR-Slope';
+
+    return {
+      fit: fitSmooth3,
+      fitSmooth3,
+      fitLive5,
+      t0Live5,
+      f0Live5,
+      v5Atm0,
+      kScale5,
+      wLive,
+      sigAtm,
+      fRef,
+      carryFactor,
+      tEff,
+      source,
+      normRr: effNormRr,
+    };
   }
 
   function _buildBetaModelsForLegs(legs, legMetricsById, evalCtx) {
     const vc = _vc();
-    const pd = _pd();
-    const evalSmile = (pd && typeof pd.evalSmileVol === 'function') ? pd.evalSmileVol : null;
     const useVar = Boolean(evalCtx && evalCtx.useVarTime && vc);
     const sortedSmiles = _collectNormalizedSurfaceSmiles();
     const bucketCache = {};
@@ -446,12 +489,14 @@
       const effRemDays = useVar ? remVarDays : remCalDays;
       const t30 = useVar ? BETA_VAR_T30 : BETA_CAL_T30;
       const tMin = useVar ? BETA_VAR_TMIN : BETA_CAL_TMIN;
-      const betaScale = Math.pow(Math.max(effRemDays, tMin) / t30, -BETA_TERM_ALPHA);
+      const effSmileDays = Math.max(effRemDays, tMin);
+      const betaScale = Math.pow(effSmileDays / t30, -BETA_TERM_ALPHA);
       const betaAtm = sc.spotVolBeta * betaScale;
 
       const expObj = _getExpByKey(leg.bucket === 'back' ? sc.backKey : sc.frontKey);
       const qEff = _divYieldForBucket(leg.bucket);
-      const tEffYears = useVar ? (remVarDays / vc.EFF_DAYS_PER_YEAR) : (remCalDays / 365.0);
+      const tEffYears = useVar ? (effSmileDays / vc.EFF_DAYS_PER_YEAR) : (effSmileDays / 365.0);
+      const t0EffYears = useVar ? (Math.max(m.varDays0, tMin) / vc.EFF_DAYS_PER_YEAR) : (Math.max(m.dteCal0, tMin) / 365.0);
 
       let atmActiveIv = baseActiveIv;
       if (expObj && expObj.atm_iv > 0) {
@@ -467,18 +512,22 @@
       }
 
       if (!bucketCache[leg.bucket]) {
-        bucketCache[leg.bucket] = _fitBucketSvi(leg.bucket, expObj, m.dteCal0, remCalDays, tEffYears, atmActiveIv, qEff, sortedSmiles);
+        bucketCache[leg.bucket] = _fitBucketSvi(leg.bucket, expObj, m.dteCal0, remCalDays, tEffYears, atmActiveIv, qEff, sortedSmiles, t0EffYears);
       }
       const bf = bucketCache[leg.bucket];
-      const sigRefSvi = (bf.fit && evalSmile) ? evalSmile(leg.strike, bf.fRef, bf.tEff, bf.fit) : null;
+      const sigRefSvi = _evalBucketSmileVol(leg.strike, bf.fRef, bf);
       const fallbackSkewSlope = Math.max(0, (bf.normRr * atmActiveIv) / (1.35 * Math.max(0.5, atmActiveIv * Math.sqrt(bf.tEff))));
 
       let betaFixedLocal;
-      if (bf.fit && evalSmile && sigRefSvi > 1e-6) {
-        const sigDown = evalSmile(leg.strike, bf.fRef * 0.995, bf.tEff, bf.fit);
-        const sigUp = evalSmile(leg.strike, bf.fRef * 1.005, bf.tEff, bf.fit);
-        const mSkew = ((sigUp - sigDown) / sigRefSvi) * baseActiveIv;
-        betaFixedLocal = betaAtm * (baseActiveIv / Math.max(1.0, atmActiveIv)) - slideWeight * mSkew;
+      if (sigRefSvi !== null && sigRefSvi > 1e-6) {
+        const sigDown = _evalBucketSmileVol(leg.strike, bf.fRef * 0.995, bf);
+        const sigUp = _evalBucketSmileVol(leg.strike, bf.fRef * 1.005, bf);
+        if (sigDown !== null && sigUp !== null) {
+          const mSkew = ((sigUp - sigDown) / sigRefSvi) * baseActiveIv;
+          betaFixedLocal = betaAtm * (baseActiveIv / Math.max(1.0, atmActiveIv)) - slideWeight * mSkew;
+        } else {
+          betaFixedLocal = betaAtm * (baseActiveIv / Math.max(1.0, atmActiveIv)) - slideWeight * fallbackSkewSlope;
+        }
       } else {
         betaFixedLocal = betaAtm * (baseActiveIv / Math.max(1.0, atmActiveIv)) - slideWeight * fallbackSkewSlope;
       }
@@ -490,6 +539,7 @@
         atmActiveIv: Math.max(5.0, atmActiveIv),
         baseActiveIv: Math.max(1.0, baseActiveIv),
         slideWeight,
+        bucketFit: bf,
         sviFit: bf.fit,
         carryFactor: bf.carryFactor,
         tEff: bf.tEff,
@@ -1583,7 +1633,13 @@
             const rawArg = (-bm.betaAtm * spotMovePct) / bm.atmActiveIv;
             const mFloat = Math.exp(BETA_LOG_SAT * Math.tanh(rawArg / BETA_LOG_SAT));
             let mSlide = 1.0;
-            if (bm.sviFit && bm.sigRefSvi > 1e-6 && evalSmile) {
+            if (bm.bucketFit && bm.sigRefSvi > 1e-6) {
+              const sigNew = _evalBucketSmileVol(leg.strike, evalSpot * bm.carryFactor, bm.bucketFit);
+              if (sigNew !== null) {
+                const rawRatio = Math.max(0.25, Math.min(3.0, sigNew / bm.sigRefSvi));
+                mSlide = Math.pow(rawRatio, bm.slideWeight);
+              }
+            } else if (bm.sviFit && bm.sigRefSvi > 1e-6 && evalSmile) {
               const sigNew = evalSmile(leg.strike, evalSpot * bm.carryFactor, bm.tEff, bm.sviFit);
               const rawRatio = Math.max(0.25, Math.min(3.0, sigNew / bm.sigRefSvi));
               mSlide = Math.pow(rawRatio, bm.slideWeight);
@@ -2029,7 +2085,7 @@
     _setText('sc-leg-b-title', backExp ? `${backExp.iso_date} (${backExp.dte_days}D ${backExp.trading_class}${backExp.catalyst ? ' · ' + backExp.catalyst : ''})` : `${Math.round(sc.longDTE)}D`);
     _setText('sc-dbl-put-title', `${frontLbl} / ${backLbl}`);
     _setText('sc-dbl-call-title', `${frontLbl} / ${backLbl}`);
-    _setText('sc-scenario-title', catTag && !isSingleFront ? `Post-${catTag.trim()} Scenario Engine` : 'Scenario Engine');
+    _setText('sc-scenario-title', 'Scenario Engine');
 
     const volSpreadEl = document.getElementById('sc-header-vol-spread');
     if (volSpreadEl) {
@@ -2078,15 +2134,11 @@
 
     const frontLblSpan = document.querySelector('#sc-front-iv-lbl > span:first-child');
     if (frontLblSpan) {
-      frontLblSpan.textContent = isSingleFront
-        ? `Expiry ${useVar ? `${frontVarDaysDisp.toFixed(1)}vd` : `${Math.round(sc.shortDTE)}D`} IV Shift (Δ IV)`
-        : 'Front IV Crush (Δ IV)';
+      frontLblSpan.textContent = isSingleFront ? 'Expiry Δ IV' : 'Front Δ IV';
     }
     const backLblSpan = document.querySelector('#sc-back-iv-lbl > span:first-child');
     if (backLblSpan) {
-      backLblSpan.textContent = useVar
-        ? `Back ${backVarDaysDisp.toFixed(1)}vd IV Shift (Δ IV)`
-        : `Back ${Math.round(sc.longDTE)}DTE IV Shift (Δ IV)`;
+      backLblSpan.textContent = 'Back Δ IV';
     }
     _setText('sc-tt-front-lbl', useVar ? 'Eff. Front Var-T:' : 'Eff. Front IV:');
     const backShortTag = useVar ? `${backVarDaysDisp.toFixed(1)}vd` : `${Math.round(sc.longDTE)}D`;
@@ -3172,17 +3224,25 @@
       const effRemDays = useVar ? vk : ck;
       const t30 = useVar ? BETA_VAR_T30 : BETA_CAL_T30;
       const tMin = useVar ? BETA_VAR_TMIN : BETA_CAL_TMIN;
-      const betaScale = Math.pow(Math.max(effRemDays, tMin) / t30, -BETA_TERM_ALPHA);
+      const effSmileDays = Math.max(effRemDays, tMin);
+      const betaScale = Math.pow(effSmileDays / t30, -BETA_TERM_ALPHA);
       const betaAtm = beta30 * betaScale;
       const slideWeight = beta30 <= 0.01 ? 0 : Math.min(1.0, beta30 / 0.5);
 
-      const tEff = Math.max(1800.0 / (365.0 * 86400.0), useVar ? tVarK : tCalK);
+      const tEff = useVar ? (effSmileDays / vc.EFF_DAYS_PER_YEAR) : (effSmileDays / 365.0);
       const shape = _interpSurfaceShape(ck, sortedSmiles);
       const carryFactor = Math.exp((RISK_FREE_RATE - qEff) * tCalK);
       const fRef = spot0 * carryFactor;
       const sigAtm = Math.max(0.02, baseActiveIv / 100.0);
       let fit = null;
-      if (pd && typeof pd.fitSVI3Point === 'function') {
+      if (pd && typeof pd.fitDampedPoly3Point === 'function') {
+        const sqrtT = Math.sqrt(tEff);
+        const sigP = Math.max(0.02, sigAtm * (1.0 + shape.normBf + 0.5 * shape.normRr));
+        const sigC = Math.max(0.02, sigAtm * (1.0 + shape.normBf - 0.5 * shape.normRr));
+        const kP = -0.6745 * sigP * sqrtT + 0.5 * sigP * sigP * tEff;
+        const kC = +0.6745 * sigC * sqrtT + 0.5 * sigC * sigC * tEff;
+        fit = pd.fitDampedPoly3Point(fRef, tEff, sigAtm, sigP, sigC, kP, kC);
+      } else if (pd && typeof pd.fitSVI3Point === 'function') {
         const sigP = Math.max(0.02, sigAtm * (1.0 + shape.normBf + 0.5 * shape.normRr));
         const sigC = Math.max(0.02, sigAtm * (1.0 + shape.normBf - 0.5 * shape.normRr));
         fit = pd.fitSVI3Point(fRef, tEff, sigAtm, sigP, sigC);
@@ -6364,9 +6424,11 @@
       btn.addEventListener('click', () => {
         const c = SCEN_PRESETS[btn.dataset.scScen];
         if (!c) return;
+        const betaActive = Boolean(sc.spotVolBetaEnabled && sc.spotVolBeta > 0.01);
+        const spec = betaActive ? c.beta : c.noBeta;
         sc.spotMovePct = c.spotMove;
-        sc.frontIvShift = +(Math.max(-20, Math.min(15, sc.defaultFrontCrush * c.multFront)).toFixed(1));
-        sc.ivShift = c.backIvShift;
+        sc.frontIvShift = +(Math.max(-20, Math.min(15, sc.defaultFrontCrush * spec.multFront + spec.addFront)).toFixed(1));
+        sc.ivShift = spec.backIvShift;
         syncInputsFromState();
         recalculateAll();
       });

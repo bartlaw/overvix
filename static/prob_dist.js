@@ -2429,6 +2429,7 @@
     renderTenorForReport,
     restoreUiSnapshot,
     fitSVI3Point,
+    fitDampedPoly3Point,
     fitSVI5Point,
     evalSmileVol,
     anchorVolsFromParams,
