@@ -705,6 +705,18 @@
     }
   }
 
+  async function deleteSnapshot(tradeId, snapIdx, tsUtc = '') {
+    const qs = tsUtc ? `?ts_utc=${encodeURIComponent(tsUtc)}` : '';
+    const url = `/api/spread-trades/${encodeURIComponent(tradeId)}/snapshots/${encodeURIComponent(snapIdx)}${qs}`;
+    const resp = await fetch(url, { method: 'DELETE' });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.status !== 'ok') {
+      throw new Error(data.detail || `HTTP ${resp.status}`);
+    }
+    syncTrades(data.trades || []);
+    return data;
+  }
+
   function setLiveSpot(spot) {
     const num = Number(spot);
     if (!isFinite(num) || num <= 0) return;
@@ -782,6 +794,7 @@
     fetchTrades,
     syncTrades,
     getTrades: () => tb.trades,
+    getVisibleTrades: () => (tb.trades || []).filter((t) => (tb.filter === 'all' ? true : t.status === tb.filter)),
     getTradeById: (id) => (tb.trades || []).find((t) => t.id === id) || null,
     getLiveSpot: () => tb.liveSpot,
     setLiveSpot,
@@ -790,6 +803,7 @@
     closePopover,
     refreshMark,
     deleteTrade,
+    deleteSnapshot,
     bsm,
     fmtDollar,
     fmtCostDollar,

@@ -9015,6 +9015,47 @@ async def run_scheduled_trade_marks(slot_key: str) -> Dict[str, int]:
         state.is_auto_marking_trades = False
 
 
+@app.delete("/api/spread-trades/{trade_id}/snapshots/{snap_idx}")
+async def delete_spread_trade_snapshot(trade_id: str, snap_idx: int, ts_utc: Optional[str] = None):
+    try:
+        trades = _load_saved_trades()
+        trade = next((t for t in trades if t.get("id") == trade_id), None)
+        if not trade:
+            return JSONResponse(status_code=404, content={"status": "error", "detail": f"Trade '{trade_id}' not found."})
+
+        snaps = trade.get("snapshots")
+        if not isinstance(snaps, list) or not snaps:
+            return JSONResponse(status_code=404, content={"status": "error", "detail": "Trade has no check-in snapshots to delete."})
+
+        target_idx = None
+        ts_clean = str(ts_utc).strip() if ts_utc is not None else ""
+        if 0 <= snap_idx < len(snaps):
+            if not ts_clean or str(snaps[snap_idx].get("ts_utc") or "") == ts_clean:
+                target_idx = snap_idx
+        if target_idx is None and ts_clean:
+            for idx_s, s_obj in enumerate(snaps):
+                if isinstance(s_obj, dict) and str(s_obj.get("ts_utc") or "") == ts_clean:
+                    target_idx = idx_s
+                    break
+
+        if target_idx is None:
+            return JSONResponse(status_code=404, content={"status": "error", "detail": f"Snapshot index {snap_idx} not found."})
+
+        snaps.pop(target_idx)
+        _recompute_trade_pnls(trade)
+        _save_saved_trades(trades)
+        sorted_trades = _sort_saved_trades(trades)
+        return _sanitize_json_floats({
+            "status": "ok",
+            "trade": trade,
+            "deleted_idx": target_idx,
+            "trades": sorted_trades,
+            "open_count": _count_open_trades(sorted_trades),
+        })
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
+
+
 @app.delete("/api/spread-trades/{trade_id}")
 async def delete_spread_trade(trade_id: str):
     try:

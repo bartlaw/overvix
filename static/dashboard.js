@@ -13061,6 +13061,7 @@ function renderOptTermStructureChart() {
         const isWeeklyBar = (fwdBarRegime === 'weekly');
         const isMultiDayGap = (dtCalDays != null && dtCalDays > 1.5) || (dtTrdDays != null && dtTrdDays > 1.5);
         const isShortWeek = isWeeklyBar && (dtTrdDays != null && dtTrdDays < 4.5);
+        const isShortDay = !isWeeklyBar && (dtVarDays != null && dtVarDays < 0.85);
         const halfBarMs = (isWeeklyBar && (dtTrdDays == null || dtTrdDays > 1.5)) ? HALF_WEEKLY_BAR_MS : HALF_DAILY_BAR_MS;
         const prevBreakDays = _countPrevRangebreakDays(p.iso_date);
 
@@ -13083,7 +13084,7 @@ function renderOptTermStructureChart() {
             fwdBaseLineColors.push('rgba(56, 189, 248, 0.42)');
             fwdBasePatternShapes.push('');
           }
-        } else if (isMultiDayGap) {
+        } else if (isMultiDayGap || isShortDay) {
           fwdBaseFillColors.push('rgba(71, 85, 105, 0.16)');
           fwdBaseLineColors.push('rgba(100, 116, 139, 0.35)');
           fwdBasePatternShapes.push('/');

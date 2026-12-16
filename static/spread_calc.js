@@ -4564,6 +4564,7 @@
           <td class="py-1 px-2 font-semibold ${pCol}">${fmtDollar(pVal)}</td>
           <td class="py-1 px-2 ${pCol}">${Number(s.roi_pct || 0) >= 0 ? '+' : ''}${Number(s.roi_pct || 0).toFixed(1)}%</td>
           <td class="py-1 px-2 text-slate-300">${_escHtml(ivStr)}</td>
+          <td class="py-1 px-1.5 text-right"><button type="button" data-del-snap-idx="${origIdx}" data-del-snap-ts="${_escHtml(s.ts_utc || '')}" class="px-1.5 py-0.5 rounded text-[10px] leading-none text-slate-500 hover:text-rose-300 hover:bg-rose-950/60 border border-transparent hover:border-rose-700/50 cursor-pointer transition disabled:opacity-40" title="Delete this check-in row">&times;</button></td>
         </tr>`;
       }).join('');
     }
@@ -4732,6 +4733,52 @@
     loadTradeIntoTracker(sc.activeTrade);
   }
 
+  async function deleteHistorySnapshot(snapIdx, tsUtc, btnEl) {
+    if (!sc.activeTradeId || !_tb() || typeof _tb().deleteSnapshot !== 'function') return;
+    const statusEl = document.getElementById('sc-trk-action-status');
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const prevReplayIdx = sc.activeHistorySnapIdx;
+      const wasReplayedRow = prevReplayIdx !== null && prevReplayIdx === snapIdx;
+      const data = await _tb().deleteSnapshot(sc.activeTradeId, snapIdx, tsUtc);
+      const updatedTrade = data.trade || _tb().getTradeById(sc.activeTradeId);
+      const deletedIdx = typeof data.deleted_idx === 'number' ? data.deleted_idx : snapIdx;
+
+      if (wasReplayedRow) {
+        if (typeof sc.liveSpotBeforeReplay === 'number' && isFinite(sc.liveSpotBeforeReplay) && sc.liveSpotBeforeReplay > 0) {
+          sc.spot = sc.liveSpotBeforeReplay;
+        }
+        sc.activeHistorySnapIdx = null;
+        sc.liveSpotBeforeReplay = null;
+        if (updatedTrade) {
+          loadTradeIntoTracker(updatedTrade);
+        } else {
+          recalculateAll();
+        }
+      } else {
+        if (prevReplayIdx !== null && prevReplayIdx > deletedIdx) {
+          sc.activeHistorySnapIdx = prevReplayIdx - 1;
+        }
+        if (updatedTrade) {
+          sc.activeTrade = updatedTrade;
+        }
+        recalculateAll();
+      }
+      if (statusEl) {
+        statusEl.textContent = 'Check-in deleted';
+        statusEl.className = 'text-[10px] sc-mono-num text-slate-400';
+        statusEl.classList.remove('hidden');
+      }
+    } catch (err) {
+      if (btnEl) btnEl.disabled = false;
+      if (statusEl) {
+        statusEl.textContent = err.message || 'Delete failed';
+        statusEl.className = 'text-[10px] sc-mono-num text-rose-300';
+        statusEl.classList.remove('hidden');
+      }
+    }
+  }
+
   function stepHistorySnapshot(delta) {
     const snaps = Array.isArray(sc.activeTrade?.snapshots) ? sc.activeTrade.snapshots : [];
     if (!snaps.length) return;
@@ -4742,6 +4789,24 @@
       target = Math.max(0, Math.min(snaps.length - 1, sc.activeHistorySnapIdx + delta));
     }
     loadHistorySnapshotIntoCalc(target);
+  }
+
+  function stepActiveTrade(delta) {
+    if (!sc.isOpen || sc.returnToPopover !== 'trade_book' || !sc.activeTradeId || !_tb()) return;
+    let list = (typeof _tb().getVisibleTrades === 'function' ? _tb().getVisibleTrades() : _tb().getTrades()) || [];
+    if (!list.some((t) => t && t.id === sc.activeTradeId)) {
+      list = _tb().getTrades() || [];
+    }
+    if (list.length < 2) return;
+    const curIdx = list.findIndex((t) => t && t.id === sc.activeTradeId);
+    const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
+    const nextTrade = list[nextIdx];
+    if (!nextTrade || nextTrade.id === sc.activeTradeId) return;
+    if (sc.activeHistorySnapIdx !== null && typeof sc.liveSpotBeforeReplay === 'number' && isFinite(sc.liveSpotBeforeReplay) && sc.liveSpotBeforeReplay > 0) {
+      sc.spot = sc.liveSpotBeforeReplay;
+    }
+    loadTradeIntoTracker(nextTrade);
+    _scrollActiveHistoryRowIntoView(null);
   }
 
   function loadTradeIntoTracker(tradeOrId) {
@@ -6130,14 +6195,29 @@
       }
       const histBox = document.getElementById('sc-trk-history-box');
       const isHistOpen = Boolean(sc.activeTrade && histBox && !histBox.classList.contains('hidden'));
-      const isField = Boolean(e.target && /^(INPUT|TEXTAREA|SELECT)$/i.test(e.target.tagName));
-      if (isHistOpen && !isField) {
-        if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          stepHistorySnapshot(1);
-        } else if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          stepHistorySnapshot(-1);
+      const isField = Boolean(e.target && (/^(INPUT|TEXTAREA|SELECT)$/i.test(e.target.tagName) || e.target.isContentEditable));
+      const hasMod = Boolean(e.altKey || e.ctrlKey || e.metaKey);
+      if (!isField && !hasMod) {
+        if (sc.returnToPopover === 'trade_book' && sc.activeTrade) {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            stepActiveTrade(-1);
+            return;
+          }
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            stepActiveTrade(1);
+            return;
+          }
+        }
+        if (isHistOpen) {
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            stepHistorySnapshot(1);
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            stepHistorySnapshot(-1);
+          }
         }
       }
     });
@@ -6618,6 +6698,16 @@
     document.getElementById('sc-btn-trk-hist-next')?.addEventListener('click', () => stepHistorySnapshot(1));
     document.getElementById('sc-btn-trk-hist-live')?.addEventListener('click', exitHistoryReplay);
     document.getElementById('sc-trk-history-tbody')?.addEventListener('click', (e) => {
+      const delBtn = e.target && typeof e.target.closest === 'function' ? e.target.closest('button[data-del-snap-idx]') : null;
+      if (delBtn) {
+        e.stopPropagation();
+        const delIdx = Number(delBtn.getAttribute('data-del-snap-idx'));
+        const delTs = delBtn.getAttribute('data-del-snap-ts') || '';
+        if (Number.isInteger(delIdx)) {
+          deleteHistorySnapshot(delIdx, delTs, delBtn);
+        }
+        return;
+      }
       const tr = e.target && typeof e.target.closest === 'function' ? e.target.closest('tr[data-snap-idx]') : null;
       if (!tr) return;
       const idx = Number(tr.getAttribute('data-snap-idx'));
