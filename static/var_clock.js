@@ -366,6 +366,39 @@
     return { price: Math.max(0, price), delta, gamma, theta, vega, vanna };
   }
 
+  function impliedVolVar(targetPrice, S, K, T_cal, T_var, r, q, type, fallbackPct = null) {
+    if (!(S > 0) || !(K > 0) || !(T_cal > 1e-8) || !(T_var > 1e-8) || typeof targetPrice !== 'number' || !isFinite(targetPrice) || targetPrice <= 0) {
+      return fallbackPct;
+    }
+    let lo = 1e-4;
+    let hi = 5.0;
+    const pxLo = bsmVar(S, K, T_cal, T_var, r, q, lo, type).price;
+    if (targetPrice <= pxLo + 1e-6) return lo * 100.0;
+    const pxHi = bsmVar(S, K, T_cal, T_var, r, q, hi, type).price;
+    if (targetPrice >= pxHi - 1e-6) return hi * 100.0;
+
+    let vol = (typeof fallbackPct === 'number' && isFinite(fallbackPct) && fallbackPct > 0.05 && fallbackPct < 450)
+      ? (fallbackPct / 100.0)
+      : 0.25;
+    if (vol <= lo || vol >= hi) vol = 0.5 * (lo + hi);
+
+    for (let iter = 0; iter < 40; iter++) {
+      const res = bsmVar(S, K, T_cal, T_var, r, q, vol, type);
+      const diff = res.price - targetPrice;
+      if (Math.abs(diff) < 1e-6) break;
+      if (diff > 0) hi = Math.min(hi, vol);
+      else lo = Math.max(lo, vol);
+      const vegaUnit = res.vega * 100.0;
+      if (vegaUnit > 1e-7) {
+        const next = vol - diff / vegaUnit;
+        vol = (next > lo && next < hi) ? next : 0.5 * (lo + hi);
+      } else {
+        vol = 0.5 * (lo + hi);
+      }
+    }
+    return vol * 100.0;
+  }
+
   window.OvervixVarClock = {
     W_RTH,
     W_ON,
@@ -392,5 +425,6 @@
     normCDF,
     bsm,
     bsmVar,
+    impliedVolVar,
   };
 })();

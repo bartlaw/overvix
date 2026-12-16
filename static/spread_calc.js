@@ -3141,6 +3141,30 @@
     return pureIbkr.length >= 2 ? pureIbkr : fallbackAll;
   }
 
+  function _getAttrSnaps(trade) {
+    if (!trade || !Array.isArray(trade.snapshots) || !Array.isArray(trade.legs) || !trade.legs.length) return [];
+    const tradeLegIds = trade.legs.map((l) => l.id);
+    const allowedSources = new Set(['entry', 'ibkr', 'ibkr_model', 'close']);
+    const hasCompleteLegs = (s) => {
+      if (!s || !allowedSources.has(s.source) || !s.ts_utc || !(Number(s.spot) > 0) || typeof s.spread_val_pts !== 'number' || !isFinite(s.spread_val_pts)) return false;
+      if (!Number.isFinite(Date.parse(s.ts_utc))) return false;
+      const byId = {};
+      (Array.isArray(s.legs) ? s.legs : []).forEach((sl) => { if (sl && sl.id) byId[sl.id] = sl; });
+      return tradeLegIds.every((id) => {
+        const sl = byId[id];
+        if (!sl || sl.source === 'ibkr_stale') return false;
+        const hasMid = typeof sl.mid === 'number' && isFinite(sl.mid) && sl.mid >= 0;
+        const hasIv = typeof sl.iv === 'number' && isFinite(sl.iv) && sl.iv > 0;
+        return hasMid || hasIv;
+      });
+    };
+    const res = [];
+    trade.snapshots.forEach((s, origIdx) => {
+      if (hasCompleteLegs(s)) res.push({ ...s, origIdx });
+    });
+    return res;
+  }
+
   function _legClockBounds(leg, t0EtMs, tKEtMs, iv0Cal, vc) {
     const closeMs = (vc && leg.iso_date) ? vc.getExpiryCloseEtMs(leg.iso_date, leg.settlement) : null;
     let c0;
@@ -3171,11 +3195,26 @@
     const optType = leg.right === 'P' ? 'put' : 'call';
     const qEff = DIV_YIELD;
     if (tCal <= 1e-8) {
+      if (leg.settled_price != null && isFinite(Number(leg.settled_price))) {
+        return Number(leg.settled_price);
+      }
       return bsm(spot, leg.strike, 0, RISK_FREE_RATE, qEff, 0.2, optType).price;
     }
     return (useVar && vc)
-      ? vc.bsmVar(spot, leg.strike, tCal, tVar, RISK_FREE_RATE, qEff, ivPct / 100.0, optType).price
-      : bsm(spot, leg.strike, tCal, RISK_FREE_RATE, qEff, ivPct / 100.0, optType).price;
+      ? vc.bsmVar(spot, leg.strike, tCal, tVar, RISK_FREE_RATE, qEff, Math.max(0.01, ivPct) / 100.0, optType).price
+      : bsm(spot, leg.strike, tCal, RISK_FREE_RATE, qEff, Math.max(0.01, ivPct) / 100.0, optType).price;
+  }
+
+  function _resolveLegAttrIv(leg, sLeg, spot, tCal, tVar, fallbackCalIv, useVar, vc) {
+    const fallbackActive = (useVar && vc && tVar > 1e-8)
+      ? vc.calIvToVarIv(fallbackCalIv, tCal, tVar)
+      : fallbackCalIv;
+    if (sLeg && typeof sLeg.mid === 'number' && isFinite(sLeg.mid) && sLeg.mid > 0 && vc && typeof vc.impliedVolVar === 'function' && tCal > 1e-8) {
+      const optType = leg.right === 'P' ? 'put' : 'call';
+      const tVarEff = (useVar && tVar > 1e-8) ? tVar : tCal;
+      return vc.impliedVolVar(Number(sLeg.mid), spot, Number(leg.strike), tCal, tVarEff, RISK_FREE_RATE, DIV_YIELD, optType, fallbackActive);
+    }
+    return fallbackActive;
   }
 
   function _predictLegAtTarget(leg, spot0, t0EtMs, iv0Cal, spotK, tKEtMs, opts = {}) {
@@ -3771,7 +3810,7 @@
 
   function _evaluateTradeAttribution(trade) {
     const vc = _vc();
-    const snaps = _getCleanIbkrSnaps(trade);
+    const snaps = _getAttrSnaps(trade);
     if (!trade || snaps.length < 2) {
       return { valid: false, rows: [], count: 0 };
     }
@@ -3785,7 +3824,22 @@
 
     const sFirst = snaps[0];
     const spotFirst = Number(sFirst.spot || 0);
-    const anchorSlipUsd = (Number(sFirst.spread_val_pts) - entryDebitPts) * MULTIPLIER * qty;
+    let sFirstMarkPts = 0;
+    let hasAllFirstMids = legs.length > 0;
+    const firstMap = {};
+    (Array.isArray(sFirst.legs) ? sFirst.legs : []).forEach((sl) => { if (sl && sl.id) firstMap[sl.id] = sl; });
+    for (let i = 0; i < legs.length; i++) {
+      const leg = legs[i];
+      const lFirst = firstMap[leg.id];
+      if (!lFirst || typeof lFirst.mid !== 'number' || !isFinite(lFirst.mid)) {
+        hasAllFirstMids = false;
+        break;
+      }
+      const mult = Number(leg.side || 1) * Math.max(1, Number(leg.ratio || 1));
+      sFirstMarkPts += mult * Number(lFirst.mid);
+    }
+    if (!hasAllFirstMids) sFirstMarkPts = Number(sFirst.spread_val_pts);
+    const anchorSlipUsd = (sFirstMarkPts - entryDebitPts) * MULTIPLIER * qty;
 
     let cumSpot = 0;
     let cumTime = 0;
@@ -3830,33 +3884,39 @@
         if (!l0 || !lk) continue;
         const ratio = Math.max(1, Number(leg.ratio || 1));
         const multUsd = Number(leg.side || 1) * ratio * MULTIPLIER * qty;
-        const iv0Cal = Number(l0.iv);
-        const ivKCal = Number(lk.iv);
+        const iv0Cal = Number(l0.iv || leg.entry_iv || 18);
+        const ivKCal = Number(lk.iv || iv0Cal);
 
         const bounds = _legClockBounds(leg, t0EtMs, tKEtMs, iv0Cal, vc);
-        const iv0Active = useVar ? bounds.iv0Var : iv0Cal;
-        const ivKActive = (useVar && vc && bounds.tVarK > 1e-8)
-          ? vc.calIvToVarIv(ivKCal, bounds.tCalK, bounds.tVarK)
-          : ivKCal;
+        const iv0Active = _resolveLegAttrIv(leg, l0, spot0, bounds.tCal0, bounds.tVar0, iv0Cal, useVar, vc);
+        const ivKActive = _resolveLegAttrIv(leg, lk, spotK, bounds.tCalK, bounds.tVarK, ivKCal, useVar, vc);
+        const iv0CalMark = (useVar && vc && bounds.tVar0 > 1e-8)
+          ? vc.varIvToCalIv(iv0Active, bounds.tCal0, bounds.tVar0)
+          : iv0Active;
 
-        const predRes = _predictLegAtTarget(leg, spot0, t0EtMs, iv0Cal, spotK, tKEtMs, {
+        const predRes = _predictLegAtTarget(leg, spot0, t0EtMs, iv0CalMark, spotK, tKEtMs, {
           useVar,
           useBeta,
           beta30,
           sortedSmiles,
         });
+        const ivBeta = predRes.predActiveDispIv;
 
         const p0 = _priceLegAtClock(leg, spot0, bounds.tCal0, bounds.tVar0, iv0Active, useVar, vc);
-        const pSpot = _priceLegAtClock(leg, spotK, bounds.tCal0, bounds.tVar0, iv0Active, useVar, vc);
-        const pTime = _priceLegAtClock(leg, spotK, bounds.tCalK, bounds.tVarK, iv0Active, useVar, vc);
-        const pBeta = _priceLegAtClock(leg, spotK, bounds.tCalK, bounds.tVarK, predRes.predActiveDispIv, useVar, vc);
-        const pAct = _priceLegAtClock(leg, spotK, bounds.tCalK, bounds.tVarK, ivKActive, useVar, vc);
+        const pSpotF = _priceLegAtClock(leg, spotK, bounds.tCal0, bounds.tVar0, iv0Active, useVar, vc);
+        const pTimeF = _priceLegAtClock(leg, spotK, bounds.tCalK, bounds.tVarK, iv0Active, useVar, vc);
+        const pBetaF = _priceLegAtClock(leg, spotK, bounds.tCalK, bounds.tVarK, ivBeta, useVar, vc);
+        const p1 = _priceLegAtClock(leg, spotK, bounds.tCalK, bounds.tVarK, ivKActive, useVar, vc);
 
-        dSpot += multUsd * (pSpot - p0);
-        dTime += multUsd * (pTime - pSpot);
-        dBetaVol += multUsd * (pBeta - pTime);
-        dCrush += multUsd * (pAct - pBeta);
-        const dVolUsd = multUsd * (pAct - pTime);
+        const pBetaR = _priceLegAtClock(leg, spot0, bounds.tCal0, bounds.tVar0, ivBeta, useVar, vc);
+        const pVolR = _priceLegAtClock(leg, spot0, bounds.tCal0, bounds.tVar0, ivKActive, useVar, vc);
+        const pTimeR = _priceLegAtClock(leg, spot0, bounds.tCalK, bounds.tVarK, ivKActive, useVar, vc);
+
+        dSpot += multUsd * 0.5 * ((pSpotF - p0) + (p1 - pTimeR));
+        dTime += multUsd * 0.5 * ((pTimeF - pSpotF) + (pTimeR - pVolR));
+        dBetaVol += multUsd * 0.5 * ((pBetaF - pTimeF) + (pBetaR - p0));
+        dCrush += multUsd * 0.5 * ((p1 - pBetaF) + (pVolR - pBetaR));
+        const dVolUsd = multUsd * 0.5 * ((p1 - pTimeF) + (pVolR - p0));
 
         if (leg.bucket === 'back') {
           dBackIv += dVolUsd;
@@ -4359,7 +4419,7 @@
     if (!data || !data.valid) {
       if (badgeEl) badgeEl.textContent = '--';
       _setText('sc-attr-kpi-spot', '--');
-      _setText('sc-attr-kpi-spot-sub', 'Need >=2 IBKR check-ins');
+      _setText('sc-attr-kpi-spot-sub', 'Need >=2 check-ins');
       _setText('sc-attr-kpi-time', '--');
       _setText('sc-attr-kpi-time-sub', '--');
       _setText('sc-attr-kpi-vol-lbl', isBetaVol ? 'Beta Vol & Pure Crush' : 'ΔVol (Front / Back)');
@@ -4369,7 +4429,7 @@
       _setText('sc-attr-kpi-pnl', '--');
       _setText('sc-attr-kpi-pnl-sub', '--');
       if (thead) thead.innerHTML = '';
-      if (tbody) tbody.innerHTML = '<tr><td class="py-3 text-center text-slate-500">Record at least 2 live IBKR marks to attribute trade P&amp;L.</td></tr>';
+      if (tbody) tbody.innerHTML = '<tr><td class="py-3 text-center text-slate-500">Record at least 1 live IBKR mark after entry to attribute trade P&amp;L.</td></tr>';
       return;
     }
 
@@ -4562,16 +4622,30 @@
         : 'ml-1 px-1 py-0.2 rounded text-[8px] font-mono font-bold bg-slate-800 text-sky-300 border border-slate-700';
     }
 
+    const chainedAttr = (_tb() && typeof _tb().computeTradeChainedAttribution === 'function')
+      ? _tb().computeTradeChainedAttribution(estTrade, dispSpot, est, {
+          useVarTime: useVar,
+          asOfUtc: isReplay && replaySnap ? replaySnap.ts_utc : null,
+        })
+      : null;
+    const attrSpot = (chainedAttr && chainedAttr.isChained) ? chainedAttr.spotUsd : est.attributionUsd.spot;
+    const attrTime = (chainedAttr && chainedAttr.isChained) ? chainedAttr.timeUsd : est.attributionUsd.theta;
+    const attrVol = (chainedAttr && chainedAttr.isChained) ? chainedAttr.volUsd : est.attributionUsd.vega;
+    const attrResid = (chainedAttr && chainedAttr.isChained)
+      ? (pnlUsd - (attrSpot + attrTime + attrVol))
+      : est.attributionUsd.basis;
+
     const setAttr = (id, v) => {
       const el = document.getElementById(id);
       if (!el) return;
       el.textContent = fmtDollar(v);
-      el.className = v >= 0 ? 'text-emerald-300' : 'text-rose-300';
+      if (Math.abs(v) < 0.5) el.className = 'text-slate-400';
+      else el.className = v >= 0 ? 'text-emerald-300' : 'text-rose-300';
     };
-    setAttr('sc-trk-attr-spot', est.attributionUsd.spot);
-    setAttr('sc-trk-attr-theta', est.attributionUsd.theta);
-    setAttr('sc-trk-attr-vega', est.attributionUsd.vega);
-    setAttr('sc-trk-attr-basis', est.attributionUsd.basis);
+    setAttr('sc-trk-attr-spot', attrSpot);
+    setAttr('sc-trk-attr-theta', attrTime);
+    setAttr('sc-trk-attr-vega', attrVol);
+    setAttr('sc-trk-attr-basis', attrResid);
 
     const btnClose = document.getElementById('sc-btn-trk-close');
     if (btnClose) btnClose.textContent = (trade.status === 'closed') ? 'Reopen Trade' : 'Close Trade';

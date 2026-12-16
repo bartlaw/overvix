@@ -7997,10 +7997,11 @@ function renderVixFuturesCurveChart(vf, spotVix) {
       const spType = isInv ? 'Backwardation' : (isFlat ? 'Flat' : 'Contango');
       const spStr = (spVal !== null) ? `${spVal >= 0 ? '+' : ''}${spVal.toFixed(2)} pts` : '—';
       const pctStr = (typeof c.contango_pct === 'number') ? `${c.contango_pct >= 0 ? '+' : ''}${c.contango_pct.toFixed(2)}%` : '—';
-      return `<b>${c.tenor} &bull; ${c.month_name || ''} (${c.symbol || c.localSymbol})</b><br>` +
+      const dteStr = (typeof c.dte === 'number' && Number.isFinite(c.dte)) ? `${c.dte}d` : '--';
+      return `<b>${c.tenor} • ${c.month_name || ''} (${c.symbol || c.localSymbol})</b><br>` +
              `Price: <b>${c.price.toFixed(2)}</b><br>` +
-             `DTE: <b>${c.dte || '--'}d</b><br>` +
-             `Roll: <b>${pctStr}</b> (${spStr} &bull; ${spType})` +
+             `DTE: <b>${dteStr}</b><br>` +
+             `Roll: <b>${pctStr}</b> (${spStr} • ${spType})` +
              `<extra></extra>`;
     })
   });

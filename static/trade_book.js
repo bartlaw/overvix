@@ -178,7 +178,11 @@
     const entryEtMs = (vc && Number.isFinite(createdUtcMs)) ? vc.utcMsToEtPseudoMs(createdUtcMs) : null;
 
     const snaps = Array.isArray(trade.snapshots) ? trade.snapshots : [];
-    const lastSnap = snaps.length ? snaps[snaps.length - 1] : null;
+    const cleanSnaps = snaps.filter((s) => {
+      if (!s || s.source === 'ibkr_stale') return false;
+      return !(Array.isArray(s.legs) && s.legs.some((sl) => sl && sl.source === 'ibkr_stale'));
+    });
+    const lastSnap = cleanSnaps.length ? cleanSnaps[cleanSnaps.length - 1] : (snaps.length ? snaps[snaps.length - 1] : null);
     const hasPostSnap = !!(lastSnap && lastSnap.source && lastSnap.source !== 'entry');
     const hasIbkrLegAnchor = !!(
       lastSnap &&
@@ -276,21 +280,19 @@
       let markPx = p3;
       if (remDte <= 0) {
         markPx = _legPriceAt(refSpot, leg, 0, 0);
-      } else if (hasAnchorSnap && sLeg && typeof sLeg.mid === 'number' && (sLeg.source === 'ibkr' || sLeg.source === 'ibkr_model')) {
+      } else if (hasAnchorSnap && sLeg && typeof sLeg.mid === 'number' && (sLeg.source === 'ibkr' || sLeg.source === 'ibkr_model' || lastSnap.source === 'entry')) {
         const snapDte = Math.max(0.001, Number(sLeg.dte_rem || remDte));
-        const bsmAtSnap = _legPriceAt(Number(lastSnap.spot || refSpot), leg, snapDte, curIv);
+        let bsmAtSnap = _legPriceAt(Number(lastSnap.spot || refSpot), leg, snapDte, curIv);
         let p3Ext = p3;
-        if (useVar && !isAsOfMode && lastSnap.ts_utc && leg.iso_date && remVarDays > 1e-6) {
+        if (!isAsOfMode && lastSnap.ts_utc && vc && evalEtMs !== null) {
           const snapUtcMs = Date.parse(lastSnap.ts_utc);
           const snapEtMs = Number.isFinite(snapUtcMs) ? vc.utcMsToEtPseudoMs(snapUtcMs) : null;
-          const snapVarDays = snapEtMs !== null ? vc.computeVarDaysToExpiry(snapEtMs, leg.iso_date, leg.settlement) : null;
-          if (snapVarDays !== null && snapVarDays > 1e-6) {
-            const snapTCal = Math.max(1e-8, snapDte / 365.0);
-            const snapTVar = Math.max(1e-8, snapVarDays / vc.EFF_DAYS_PER_YEAR);
-            const curVarIv = vc.calIvToVarIv(curIv, snapTCal, snapTVar);
-            const remTCal = remDte / 365.0;
-            const remTVar = Math.max(1e-8, remVarDays / vc.EFF_DAYS_PER_YEAR);
-            p3Ext = vc.bsmVar(refSpot, Number(leg.strike), remTCal, remTVar, RISK_FREE_RATE, DIV_YIELD, Math.max(1.0, curVarIv) / 100.0, rType).price;
+          if (snapEtMs !== null) {
+            const snapSpot = Number(lastSnap.spot || refSpot);
+            const b = _legClockBoundsTb(leg, snapEtMs, Math.max(snapEtMs, evalEtMs), curIv, vc);
+            const ivSnap = _resolveLegAttrIv(leg, sLeg, snapSpot, b.tCal0, b.tVar0, curIv, useVar, vc);
+            bsmAtSnap = _priceLegVarOrCal(leg, snapSpot, b.tCal0, b.tVar0, ivSnap, useVar, vc);
+            p3Ext = _priceLegVarOrCal(leg, refSpot, b.tCalK, b.tVarK, ivSnap, useVar, vc);
           }
         }
         markPx = Math.max(0, Number(sLeg.mid) + (p3Ext - bsmAtSnap));
@@ -354,6 +356,7 @@
       backRemVar,
       minRem,
       anyExpired,
+      exactSnapMatch,
       hasUrgentExpiry: !isClosed && minRem <= 1.0,
       elapsedLabel: formatElapsed(trade.created_at_utc),
       srcLabel: isClosed ? `Closed @ ${trade.closed_at_et || '--'}` : srcLabel,
@@ -372,24 +375,24 @@
 
   const chainedAttrCache = new Map();
 
-  function _getCleanIbkrSnapsForAttr(trade) {
+  function _getAttrSnaps(trade) {
     if (!trade || !Array.isArray(trade.snapshots) || !Array.isArray(trade.legs) || !trade.legs.length) return [];
     const tradeLegIds = trade.legs.map((l) => l.id);
+    const allowedSources = new Set(['entry', 'ibkr', 'ibkr_model', 'close']);
     const hasCompleteLegs = (s) => {
-      if (!s || !s.ts_utc || !(Number(s.spot) > 0) || typeof s.spread_val_pts !== 'number' || !isFinite(s.spread_val_pts)) return false;
+      if (!s || !allowedSources.has(s.source) || !s.ts_utc || !(Number(s.spot) > 0) || typeof s.spread_val_pts !== 'number' || !isFinite(s.spread_val_pts)) return false;
       if (!Number.isFinite(Date.parse(s.ts_utc))) return false;
       const byId = {};
       (Array.isArray(s.legs) ? s.legs : []).forEach((sl) => { if (sl && sl.id) byId[sl.id] = sl; });
-      return tradeLegIds.every((id) => byId[id] && byId[id].source !== 'ibkr_stale' && typeof byId[id].iv === 'number' && isFinite(byId[id].iv) && byId[id].iv > 0);
+      return tradeLegIds.every((id) => {
+        const sl = byId[id];
+        if (!sl || sl.source === 'ibkr_stale') return false;
+        const hasMid = typeof sl.mid === 'number' && isFinite(sl.mid) && sl.mid >= 0;
+        const hasIv = typeof sl.iv === 'number' && isFinite(sl.iv) && sl.iv > 0;
+        return hasMid || hasIv;
+      });
     };
-    const pureIbkr = [];
-    const fallbackAll = [];
-    trade.snapshots.forEach((s) => {
-      if (!hasCompleteLegs(s)) return;
-      if (s.source === 'ibkr') pureIbkr.push(s);
-      if (s.source === 'ibkr' || s.source === 'ibkr_model' || s.source === 'entry') fallbackAll.push(s);
-    });
-    return pureIbkr.length >= 2 ? pureIbkr : fallbackAll;
+    return trade.snapshots.filter(hasCompleteLegs);
   }
 
   function _legClockBoundsTb(leg, t0EtMs, tKEtMs, iv0Cal, vc) {
@@ -421,22 +424,40 @@
   function _priceLegVarOrCal(leg, spot, tCal, tVar, ivPct, useVar, vc) {
     const rType = leg.right === 'P' ? 'put' : 'call';
     if (tCal <= 1e-8) {
+      if (leg.settled_price != null && isFinite(Number(leg.settled_price))) {
+        return Number(leg.settled_price);
+      }
       return bsm(spot, Number(leg.strike), 0, RISK_FREE_RATE, DIV_YIELD, 0.2, rType).price;
     }
     return (useVar && vc)
-      ? vc.bsmVar(spot, Number(leg.strike), tCal, tVar, RISK_FREE_RATE, DIV_YIELD, Math.max(1.0, ivPct) / 100.0, rType).price
-      : bsm(spot, Number(leg.strike), tCal, RISK_FREE_RATE, DIV_YIELD, Math.max(1.0, ivPct) / 100.0, rType).price;
+      ? vc.bsmVar(spot, Number(leg.strike), tCal, tVar, RISK_FREE_RATE, DIV_YIELD, Math.max(0.01, ivPct) / 100.0, rType).price
+      : bsm(spot, Number(leg.strike), tCal, RISK_FREE_RATE, DIV_YIELD, Math.max(0.01, ivPct) / 100.0, rType).price;
   }
 
-  function computeTradeChainedAttribution(trade, spotOverride, estOverride = null) {
-    const est = estOverride || estimateTradeLiveState(trade, spotOverride);
+  function _resolveLegAttrIv(leg, sLeg, spot, tCal, tVar, fallbackCalIv, useVar, vc) {
+    const fallbackActive = (useVar && vc && tVar > 1e-8)
+      ? vc.calIvToVarIv(fallbackCalIv, tCal, tVar)
+      : fallbackCalIv;
+    if (sLeg && typeof sLeg.mid === 'number' && isFinite(sLeg.mid) && sLeg.mid > 0 && vc && typeof vc.impliedVolVar === 'function' && tCal > 1e-8) {
+      const rType = leg.right === 'P' ? 'put' : 'call';
+      const tVarEff = (useVar && tVar > 1e-8) ? tVar : tCal;
+      return vc.impliedVolVar(Number(sLeg.mid), spot, Number(leg.strike), tCal, tVarEff, RISK_FREE_RATE, DIV_YIELD, rType, fallbackActive);
+    }
+    return fallbackActive;
+  }
+
+  function computeTradeChainedAttribution(trade, spotOverride, estOverride = null, opts = {}) {
+    const est = estOverride || estimateTradeLiveState(trade, spotOverride, opts);
     if (!trade || !est) return null;
     const vc = _vc();
-    const useVar = Boolean(vc);
+    const useVarTime = opts.useVarTime !== undefined ? Boolean(opts.useVarTime) : true;
+    const useVar = Boolean(useVarTime && vc);
+    const asOfUtcMs = opts.asOfUtc ? Date.parse(opts.asOfUtc) : NaN;
+    const isAsOfMode = Number.isFinite(asOfUtcMs);
     const qty = Math.max(1, Number(trade.qty || 1));
     const entryDebitPts = Number(trade.entry_debit_pts || 0);
     const legs = Array.isArray(trade.legs) ? trade.legs : [];
-    const snaps = _getCleanIbkrSnapsForAttr(trade);
+    const snaps = _getAttrSnaps(trade);
 
     let spotUsd = 0;
     let timeUsd = 0;
@@ -448,7 +469,7 @@
     if (snaps.length >= 2 && legs.length > 0) {
       const sFirst = snaps[0];
       const sLast = snaps[snaps.length - 1];
-      const cacheKey = `${trade.id}|${snaps.length}|${sFirst.ts_utc}|${sLast.ts_utc}|${entryDebitPts}|${qty}|${useVar ? 'var' : 'cal'}`;
+      const cacheKey = `v2|${trade.id}|${snaps.length}|${sFirst.ts_utc}|${sLast.ts_utc}|${entryDebitPts}|${qty}|${useVar ? 'var' : 'cal'}`;
       let base = chainedAttrCache.get(cacheKey);
       if (!base) {
         let cSpot = 0;
@@ -473,29 +494,49 @@
             const l1 = map1[leg.id];
             if (!l0 || !l1) continue;
             const multUsd = Number(leg.side || 1) * Math.max(1, Number(leg.ratio || 1)) * MULTIPLIER * qty;
-            const iv0Cal = Number(l0.iv);
-            const iv1Cal = Number(l1.iv);
+            const iv0Cal = Number(l0.iv || leg.entry_iv || 18);
+            const iv1Cal = Number(l1.iv || iv0Cal);
             const b = _legClockBoundsTb(leg, t0EtMs, t1EtMs, iv0Cal, vc);
-            const iv0Act = useVar ? b.iv0Var : iv0Cal;
-            const iv1Act = (useVar && vc && b.tVarK > 1e-8) ? vc.calIvToVarIv(iv1Cal, b.tCalK, b.tVarK) : iv1Cal;
+            const iv0Act = _resolveLegAttrIv(leg, l0, sp0, b.tCal0, b.tVar0, iv0Cal, useVar, vc);
+            const iv1Act = _resolveLegAttrIv(leg, l1, sp1, b.tCalK, b.tVarK, iv1Cal, useVar, vc);
 
             const p0 = _priceLegVarOrCal(leg, sp0, b.tCal0, b.tVar0, iv0Act, useVar, vc);
-            const pSpot = _priceLegVarOrCal(leg, sp1, b.tCal0, b.tVar0, iv0Act, useVar, vc);
-            const pTime = _priceLegVarOrCal(leg, sp1, b.tCalK, b.tVarK, iv0Act, useVar, vc);
-            const pAct = _priceLegVarOrCal(leg, sp1, b.tCalK, b.tVarK, iv1Act, useVar, vc);
+            const pSpotF = _priceLegVarOrCal(leg, sp1, b.tCal0, b.tVar0, iv0Act, useVar, vc);
+            const pTimeF = _priceLegVarOrCal(leg, sp1, b.tCalK, b.tVarK, iv0Act, useVar, vc);
+            const p1 = _priceLegVarOrCal(leg, sp1, b.tCalK, b.tVarK, iv1Act, useVar, vc);
 
-            cSpot += multUsd * (pSpot - p0);
-            cTime += multUsd * (pTime - pSpot);
-            if (leg.bucket === 'back') cBack += multUsd * (pAct - pTime);
-            else cFront += multUsd * (pAct - pTime);
+            const pVolR = _priceLegVarOrCal(leg, sp0, b.tCal0, b.tVar0, iv1Act, useVar, vc);
+            const pTimeR = _priceLegVarOrCal(leg, sp0, b.tCalK, b.tVarK, iv1Act, useVar, vc);
+
+            cSpot += multUsd * 0.5 * ((pSpotF - p0) + (p1 - pTimeR));
+            cTime += multUsd * 0.5 * ((pTimeF - pSpotF) + (pTimeR - pVolR));
+            const dVolUsd = multUsd * 0.5 * ((p1 - pTimeF) + (pVolR - p0));
+            if (leg.bucket === 'back') cBack += dVolUsd;
+            else cFront += dVolUsd;
           }
         }
+        let sFirstMarkPts = 0;
+        let hasAllFirstMids = true;
+        const firstMap = {};
+        (Array.isArray(sFirst.legs) ? sFirst.legs : []).forEach((sl) => { if (sl && sl.id) firstMap[sl.id] = sl; });
+        for (let i = 0; i < legs.length; i++) {
+          const leg = legs[i];
+          const lFirst = firstMap[leg.id];
+          if (!lFirst || typeof lFirst.mid !== 'number' || !isFinite(lFirst.mid)) {
+            hasAllFirstMids = false;
+            break;
+          }
+          const mult = Number(leg.side || 1) * Math.max(1, Number(leg.ratio || 1));
+          sFirstMarkPts += mult * Number(lFirst.mid);
+        }
+        if (!hasAllFirstMids) sFirstMarkPts = Number(sFirst.spread_val_pts);
+
         base = {
           spotUsd: cSpot,
           timeUsd: cTime,
           frontVolUsd: cFront,
           backVolUsd: cBack,
-          slipUsd: (Number(sFirst.spread_val_pts) - entryDebitPts) * MULTIPLIER * qty,
+          slipUsd: (sFirstMarkPts - entryDebitPts) * MULTIPLIER * qty,
           steps: snaps.length - 1,
         };
         if (chainedAttrCache.size >= 128) {
@@ -511,7 +552,7 @@
       slipUsd = base.slipUsd;
       steps = base.steps;
 
-      if (!est.isClosed) {
+      if (!est.isClosed && !isAsOfMode && !(est.exactSnapMatch && !est.anyExpired)) {
         const liveSp = Number((spotOverride && spotOverride > 0) ? spotOverride : (tb.liveSpot > 0 ? tb.liveSpot : sLast.spot));
         const spLast = Number(sLast.spot);
         const tLastEtMs = vc ? vc.utcMsToEtPseudoMs(Date.parse(sLast.ts_utc)) : Date.parse(sLast.ts_utc);
@@ -524,9 +565,9 @@
           const ll = lastMap[leg.id];
           if (!ll) continue;
           const multUsd = Number(leg.side || 1) * Math.max(1, Number(leg.ratio || 1)) * MULTIPLIER * qty;
-          const ivLastCal = Number(ll.iv);
+          const ivLastCal = Number(ll.iv || leg.entry_iv || 18);
           const b = _legClockBoundsTb(leg, tLastEtMs, Math.max(tLastEtMs, nowEtMs), ivLastCal, vc);
-          const ivLastAct = useVar ? b.iv0Var : ivLastCal;
+          const ivLastAct = _resolveLegAttrIv(leg, ll, spLast, b.tCal0, b.tVar0, ivLastCal, useVar, vc);
           const p0 = _priceLegVarOrCal(leg, spLast, b.tCal0, b.tVar0, ivLastAct, useVar, vc);
           const pSpot = _priceLegVarOrCal(leg, liveSp, b.tCal0, b.tVar0, ivLastAct, useVar, vc);
           const pTime = _priceLegVarOrCal(leg, liveSp, b.tCalK, b.tVarK, ivLastAct, useVar, vc);
@@ -720,7 +761,8 @@
         const scopeLbl = tb.filter === 'all' ? 'All Trades' : (tb.filter === 'closed' ? 'Closed Realized' : 'Open Portfolio');
         const spotSub = tb.liveSpot > 0 ? `SPX ${tb.liveSpot.toFixed(1)}` : 'Live SPX --';
         const timeSub = tot.steps > 0 ? `${tot.steps} chained step${tot.steps === 1 ? '' : 's'}` : 'BSM Var-T est';
-        const slipNote = Math.abs(tot.slipUsd) >= 1 ? ` · Slip ${fmtDollar(tot.slipUsd)}` : '';
+        const slipBadge = Math.abs(tot.slipUsd) >= 1 ? `<span>&middot; Slip ${fmtDollar(tot.slipUsd)}</span>` : '';
+        const card4Title = `Exact mark-inverted Var-T attribution | Resid ${fmtDollar(tot.residUsd)}${Math.abs(tot.slipUsd) >= 1 ? ' | Entry Slip ' + fmtDollar(tot.slipUsd) : ''}`;
 
         sumEl.innerHTML = `<div class="flex flex-wrap items-center justify-between gap-2">
             <span class="flex items-center gap-1.5 text-slate-400">
@@ -735,7 +777,7 @@
           </div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
             <div class="bg-[#0b0f19]/90 border border-slate-800 rounded-lg px-2 py-1.5">
-              <div class="text-[8px] uppercase tracking-wider text-slate-400">&Delta;Spot (&Delta;/&Gamma;)</div>
+              <div class="text-[8px] uppercase tracking-wider text-slate-400">&Delta;Spot</div>
               <div class="text-xs font-bold ${valCol(tot.spotUsd, true)} mt-0.5">${fmtDollar(tot.spotUsd)}</div>
               <div class="text-[9px] text-slate-500 truncate">${spotSub}</div>
             </div>
@@ -749,10 +791,10 @@
               <div class="text-xs font-bold ${valCol(tot.volUsd, true)} mt-0.5">${fmtDollar(tot.volUsd)}</div>
               <div class="text-[9px] text-slate-400 truncate">A ${fmtDollar(tot.frontVolUsd)} &middot; B ${fmtDollar(tot.backVolUsd)}</div>
             </div>
-            <div class="bg-[#0b0f19]/90 border border-slate-800 rounded-lg px-2 py-1.5">
+            <div class="bg-[#0b0f19]/90 border border-slate-800 rounded-lg px-2 py-1.5" title="${escHtml(card4Title)}">
               <div class="text-[8px] uppercase tracking-wider text-slate-400">Net P&amp;L &amp; Resid</div>
               <div class="text-xs font-bold ${pCls} mt-0.5">${fmtDollar(tot.pnlUsd)}</div>
-              <div class="text-[9px] text-slate-400 truncate">Resid ${fmtDollar(tot.residUsd)}${slipNote}</div>
+              <div class="text-[9px] text-slate-400 flex flex-wrap items-center gap-x-1 leading-tight mt-0.5"><span>Resid ${fmtDollar(tot.residUsd)}</span>${slipBadge}</div>
             </div>
           </div>`;
         sumEl.classList.remove('hidden');
