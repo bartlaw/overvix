@@ -1265,8 +1265,10 @@ def _extract_opt_quote_and_iv(
     ask = ask if (ask is not None and ask > 0) else None
 
     mid = None
+    has_two_sided = False
     if bid is not None and ask is not None and ask >= bid:
         mid = round((bid + ask) / 2.0, 2)
+        has_two_sided = mid > 0
     else:
         mp = None
         try:
@@ -1293,18 +1295,28 @@ def _extract_opt_quote_and_iv(
     right_u = str(right or "C").upper()
 
     mg = getattr(ticker, "modelGreeks", None)
+    mg_und = _valid_num(getattr(mg, "undPrice", None)) if mg is not None else None
+    mg_stale = bool(has_two_sided and spot and spot > 0 and mg_und is not None and mg_und > 100.0 and abs(mg_und - float(spot)) > 2.5)
+    mg_fallback_iv = None
+    mg_fallback_del = None
     if mg is not None:
         m_iv = _valid_num(getattr(mg, "impliedVol", None))
         if m_iv is not None and 0.005 <= m_iv <= 3.0:
-            iv_pct = round(m_iv * 100.0, 2)
-            iv_src = fallback_iv_source
+            mg_fallback_iv = round(m_iv * 100.0, 2)
+            if not mg_stale:
+                iv_pct = mg_fallback_iv
+                iv_src = fallback_iv_source
         m_del = _valid_num(getattr(mg, "delta", None))
         if m_del is not None and -1.0 <= m_del <= 1.0:
-            delta_val = round(m_del, 3)
+            mg_fallback_del = round(m_del, 3)
+            if not mg_stale:
+                delta_val = mg_fallback_del
 
-    if iv_pct is None:
+    if iv_pct is None and not mg_stale:
         lg = getattr(ticker, "lastGreeks", None)
-        if lg is not None:
+        lg_und = _valid_num(getattr(lg, "undPrice", None)) if lg is not None else None
+        lg_stale = bool(has_two_sided and spot and spot > 0 and lg_und is not None and lg_und > 100.0 and abs(lg_und - float(spot)) > 2.5)
+        if lg is not None and not lg_stale:
             l_iv = _valid_num(getattr(lg, "impliedVol", None))
             if l_iv is not None and 0.005 <= l_iv <= 3.0:
                 iv_pct = round(l_iv * 100.0, 2)
@@ -1314,7 +1326,7 @@ def _extract_opt_quote_and_iv(
                 if l_del is not None and -1.0 <= l_del <= 1.0:
                     delta_val = round(l_del, 3)
 
-    if iv_pct is None:
+    if iv_pct is None and not mg_stale:
         bg = getattr(ticker, "bidGreeks", None)
         ag = getattr(ticker, "askGreeks", None)
         b_iv = _valid_num(getattr(bg, "impliedVol", None)) if bg else None
@@ -1334,6 +1346,10 @@ def _extract_opt_quote_and_iv(
             iv_pct = round(bs_iv, 2)
             iv_src = "bs_mid"
 
+    if iv_pct is None and mg_fallback_iv is not None:
+        iv_pct = mg_fallback_iv
+        iv_src = "modelGreeks_stale" if mg_stale else fallback_iv_source
+
     if delta_val is None and iv_pct is not None and iv_pct > 0 and spot > 0 and strike > 0 and t_cal > 0:
         try:
             sig = float(iv_pct) / 100.0
@@ -1344,6 +1360,9 @@ def _extract_opt_quote_and_iv(
             delta_val = round(df_q * (nd1 - 1.0 if right_u == "P" else nd1), 3)
         except Exception:
             pass
+
+    if delta_val is None and mg_fallback_del is not None:
+        delta_val = mg_fallback_del
 
     return iv_pct, bid, ask, mid, delta_val, iv_src
 
@@ -2238,7 +2257,12 @@ async def fetch_expiry_25d_skew(
         return res_live
 
 
-async def fetch_custom_option_quotes(ib_client, legs: List[Dict[str, Any]]) -> Dict[str, Any]:
+async def fetch_custom_option_quotes(
+    ib_client,
+    legs: List[Dict[str, Any]],
+    min_wait_sec: float = 0.75,
+    max_wait_sec: float = 3.0,
+) -> Dict[str, Any]:
     """
     On-demand IBKR live Mid/IV/Delta fetcher for 1 to 4 user-specified (exp, strike, right) legs.
     Temporarily subscribes only the requested contracts under opt_ts_skew_lock and cancels them cleanly in finally.
@@ -2391,20 +2415,41 @@ async def fetch_custom_option_quotes(ib_client, legs: List[Dict[str, Any]]) -> D
 
             temp_tickers = [t_o for (_, t_o, is_t) in stream_by_conid.values() if is_t]
             if temp_tickers:
-                for step_i in range(10):
+                min_steps = max(2, int(round(float(min_wait_sec) / 0.25)))
+                max_steps = max(min_steps, int(round(float(max_wait_sec) / 0.25)))
+                for step_i in range(max_steps):
                     await asyncio.sleep(0.25)
+                    cur_spot, _ = _resolve_live_spx_ref_spot()
+                    spot_chk = float(cur_spot if (cur_spot and cur_spot > 0) else (spot_ref or 0.0))
                     ready_cnt = 0
                     for t_o in temp_tickers:
                         mg = getattr(t_o, "modelGreeks", None)
-                        has_iv = bool(mg and getattr(mg, "impliedVol", None) and not math.isnan(mg.impliedVol) and mg.impliedVol > 0)
+                        mg_iv = getattr(mg, "impliedVol", None) if mg else None
+                        mg_und = getattr(mg, "undPrice", None) if mg else None
+                        has_iv = bool(mg_iv is not None and not math.isnan(mg_iv) and mg_iv > 0)
                         b_px = getattr(t_o, "bid", None)
                         a_px = getattr(t_o, "ask", None)
+                        has_two_sided_tk = bool(
+                            b_px is not None and a_px is not None
+                            and not math.isnan(b_px) and not math.isnan(a_px)
+                            and b_px > 0 and a_px >= b_px
+                        )
                         mg_op = getattr(mg, "optPrice", None) if mg else None
-                        has_px = bool((b_px and a_px and not math.isnan(b_px) and not math.isnan(a_px) and b_px > 0) or (mg_op and not math.isnan(mg_op) and mg_op > 0))
-                        if has_iv and (has_px or step_i >= 4):
+                        has_px = has_two_sided_tk or bool(mg_op is not None and not math.isnan(mg_op) and mg_op > 0)
+                        und_fresh = True
+                        if spot_chk > 0 and mg_und is not None and not math.isnan(mg_und) and mg_und > 100.0:
+                            und_fresh = abs(float(mg_und) - spot_chk) <= 2.5
+                        elif spot_chk > 0 and has_two_sided_tk:
+                            und_fresh = False
+                        if has_iv and ((has_two_sided_tk and und_fresh) or (has_px and step_i >= max_steps - 2)):
                             ready_cnt += 1
-                    if ready_cnt == len(temp_tickers) and step_i >= 1:
+                    if ready_cnt == len(temp_tickers) and (step_i + 1) >= min_steps:
                         break
+
+            fresh_spot, fresh_src = _resolve_live_spx_ref_spot()
+            if fresh_spot and fresh_spot > 0:
+                spot_ref = fresh_spot
+                spot_src = fresh_src
 
             quotes_out: Dict[str, Dict[str, Any]] = {}
             for lid, (item, eff_k, t_obj) in resolved_by_id.items():
@@ -2421,6 +2466,8 @@ async def fetch_custom_option_quotes(ib_client, legs: List[Dict[str, Any]]) -> D
                 iv_v, bid_v, ask_v, mid_v, del_v, src_v = _extract_opt_quote_and_iv(
                     t_obj, spot_ref, eff_k, item["t_cal"], fallback_iv_source="modelGreeks", right=item["right"]
                 )
+                mg_u = getattr(getattr(t_obj, "modelGreeks", None), "undPrice", None)
+                und_p_out = round(float(mg_u), 2) if (isinstance(mg_u, (int, float)) and math.isfinite(mg_u) and mg_u > 0) else None
                 quotes_out[lid] = {
                     "exp": item["exp"],
                     "requested_strike": item["strike"],
@@ -2433,6 +2480,7 @@ async def fetch_custom_option_quotes(ib_client, legs: List[Dict[str, Any]]) -> D
                     "mid": mid_v,
                     "delta": del_v,
                     "iv_source": src_v,
+                    "und_price": und_p_out,
                 }
 
             return {
@@ -8640,6 +8688,44 @@ async def update_spread_trade(trade_id: str, req: SpreadTradeUpdateRequest):
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(ex)})
 
 
+def _detect_stale_mark_legs(
+    legs: List[Dict[str, Any]],
+    quotes_map: Dict[str, Dict[str, Any]],
+    rem_dtes: Dict[str, float],
+    spot_ref: float,
+    prev_snap: Optional[Dict[str, Any]],
+    prev_leg_map: Dict[str, Dict[str, Any]],
+) -> List[Tuple[str, float, str]]:
+    """
+    Detect active two-sided legs whose (bid, ask) matched the previous snapshot byte-for-byte
+    despite a large SPX move (>= 5 pts and |delta * dSpot| >= 1.25 pts).
+    """
+    if not prev_snap or not isinstance(prev_snap, dict):
+        return []
+    prev_spot = prev_snap.get("spot")
+    if not isinstance(prev_spot, (int, float)) or prev_spot <= 0 or not spot_ref or spot_ref <= 0:
+        return []
+    d_spot = abs(float(spot_ref) - float(prev_spot))
+    if d_spot < 5.0:
+        return []
+
+    hits: List[Tuple[str, float, str]] = []
+    for leg in legs:
+        lid = leg.get("id")
+        if not lid or rem_dtes.get(lid, 0.0) <= 0:
+            continue
+        q = quotes_map.get(lid) or {}
+        prev_l = prev_leg_map.get(lid) or {}
+        if not _is_two_sided_quote(q) or not _is_two_sided_quote(prev_l):
+            continue
+        if abs(float(q["bid"]) - float(prev_l["bid"])) < 1e-4 and abs(float(q["ask"]) - float(prev_l["ask"])) < 1e-4:
+            raw_d = prev_l.get("delta") if isinstance(prev_l.get("delta"), (int, float)) else q.get("delta")
+            est_delta = abs(float(raw_d)) if isinstance(raw_d, (int, float)) else 0.25
+            if est_delta >= 0.10 and (est_delta * d_spot) >= 1.25:
+                hits.append((str(lid), d_spot, f"{q['bid']}/{q['ask']}"))
+    return hits
+
+
 async def _mark_spread_trade_impl(trade_id: str, is_auto: bool = False):
     try:
         trades = _load_saved_trades()
@@ -8689,6 +8775,22 @@ async def _mark_spread_trade_impl(trade_id: str, is_auto: bool = False):
         if not spot_ref or spot_ref <= 0:
             return JSONResponse(status_code=503, content={"status": "error", "detail": "Live SPX spot unavailable to mark trade."})
 
+        prev_snap = prev_snaps[-1] if (prev_snaps and isinstance(prev_snaps[-1], dict)) else None
+        stale_hits = _detect_stale_mark_legs(legs, quotes_map, rem_dtes, float(spot_ref), prev_snap, prev_leg_map)
+        if stale_hits and live_req_legs:
+            stale_ids_initial = {h[0] for h in stale_hits}
+            retry_req_legs = [rl for rl in live_req_legs if rl.get("id") in stale_ids_initial]
+            if retry_req_legs:
+                retry_res = await fetch_custom_option_quotes(state.ib, retry_req_legs, min_wait_sec=1.5, max_wait_sec=4.0)
+                if retry_res.get("status") == "ok":
+                    for rlid, rq in (retry_res.get("quotes") or {}).items():
+                        if isinstance(rq, dict) and not rq.get("error"):
+                            quotes_map[rlid] = rq
+                    if retry_res.get("spot_ref") and float(retry_res["spot_ref"]) > 0:
+                        spot_ref = float(retry_res["spot_ref"])
+                    stale_hits = _detect_stale_mark_legs(legs, quotes_map, rem_dtes, float(spot_ref), prev_snap, prev_leg_map)
+
+        stale_by_id = {lid: (d_sp, ba_str) for lid, d_sp, ba_str in stale_hits}
         warnings_list: List[str] = []
         snap_legs: List[Dict[str, Any]] = []
         spread_val_pts = 0.0
@@ -8731,11 +8833,19 @@ async def _mark_spread_trade_impl(trade_id: str, is_auto: bool = False):
                 if not q.get("error") and isinstance(q_mid, (int, float)) and q_mid >= 0:
                     px = float(q_mid)
                     has_two_sided = _is_two_sided_quote(q)
-                    leg_src = "ibkr" if has_two_sided else "ibkr_model"
+                    if lid in stale_by_id:
+                        d_sp_stale, ba_stale = stale_by_id[lid]
+                        leg_src = "ibkr_stale"
+                        has_two_sided = False
+                        warnings_list.append(
+                            f"Stale IBKR quote on {int(round(strike))}{right} (unchanged {ba_stale} despite {d_sp_stale:.1f}pt SPX move)"
+                        )
+                    else:
+                        leg_src = "ibkr" if has_two_sided else "ibkr_model"
                     live_priced_count += 1
                     if has_two_sided:
                         live_two_sided_count += 1
-                    else:
+                    elif lid not in stale_by_id:
                         model_priced_count += 1
                     snap_legs.append({
                         "id": lid,

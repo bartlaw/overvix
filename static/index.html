@@ -2301,6 +2301,7 @@
               <div class="inline-flex items-center gap-0.5 bg-[#131a2a] p-0.5 rounded-md border border-slate-800" role="group" aria-label="History Panel Tab">
                 <button id="sc-btn-hist-tab-checkins" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 cursor-pointer transition">Check-Ins</button>
                 <button id="sc-btn-hist-tab-accuracy" type="button" class="px-2 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-white border border-transparent cursor-pointer transition" title="Zero-hindsight backtest comparing Actual IBKR P&amp;L &amp; IV against Calculator forecasts">Model Accuracy</button>
+                <button id="sc-btn-hist-tab-attribution" type="button" class="px-2 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-white border border-transparent cursor-pointer transition" title="Exact step-repricing P&amp;L attribution: ΔSpot, ΔTime, ΔFront/Back IV, Beta vs. Crush, and Residual">Attribution</button>
               </div>
               <span id="sc-trk-replay-badge" class="text-[10px] sc-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/70">Click row to inspect evolution</span>
               <div class="inline-flex items-center gap-1">
@@ -2406,6 +2407,52 @@
               <table class="w-full text-left border-collapse text-[11px] sc-mono-num">
                 <thead id="sc-acc-thead"></thead>
                 <tbody id="sc-acc-tbody" class="divide-y divide-slate-800/60"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="sc-trk-hist-attribution-pane" class="hidden space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="inline-flex items-center gap-0.5 bg-[#131a2a] p-0.5 rounded-md border border-slate-800" role="group" aria-label="Attribution Horizon">
+                  <button id="sc-btn-attr-mode-cum" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 cursor-pointer transition" title="Chained cumulative P&amp;L attribution from first live IBKR mark">vs. Entry</button>
+                  <button id="sc-btn-attr-mode-step" type="button" class="px-2 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-white border border-transparent cursor-pointer transition" title="Exact P&amp;L attribution between consecutive check-ins">Step (&Delta;Prev)</button>
+                </div>
+                <div class="inline-flex items-center gap-0.5 bg-[#131a2a] p-0.5 rounded-md border border-slate-800" role="group" aria-label="Vol Decomposition">
+                  <button id="sc-btn-attr-vol-total" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 cursor-pointer transition" title="Split vol P&amp;L into Front-leg (A) and Back-leg (B) IV shifts">Total &Delta;Vol</button>
+                  <button id="sc-btn-attr-vol-beta" type="button" class="px-2 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-white border border-transparent cursor-pointer transition" title="Split vol P&amp;L into expected Spot-Vol Beta move vs. unexpected Pure Vol Crush">Beta vs. Crush</button>
+                </div>
+              </div>
+              <span id="sc-attr-context-badge" class="text-[10px] sc-mono-num text-slate-400">--</span>
+            </div>
+
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+              <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
+                <div class="text-[9px] uppercase tracking-wider text-slate-400">&Delta;Spot (&Delta;/&Gamma;)</div>
+                <div id="sc-attr-kpi-spot" class="text-sm font-bold sc-mono-num text-slate-100 mt-0.5">$0</div>
+                <div id="sc-attr-kpi-spot-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+              </div>
+              <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
+                <div class="text-[9px] uppercase tracking-wider text-slate-400">&Delta;Time (Var-T &Theta;)</div>
+                <div id="sc-attr-kpi-time" class="text-sm font-bold sc-mono-num text-emerald-300 mt-0.5">$0</div>
+                <div id="sc-attr-kpi-time-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+              </div>
+              <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
+                <div id="sc-attr-kpi-vol-lbl" class="text-[9px] uppercase tracking-wider text-slate-400">&Delta;Vol (Front / Back)</div>
+                <div id="sc-attr-kpi-vol" class="text-sm font-bold sc-mono-num text-sky-300 mt-0.5">$0</div>
+                <div id="sc-attr-kpi-vol-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+              </div>
+              <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
+                <div id="sc-attr-kpi-pnl-lbl" class="text-[9px] uppercase tracking-wider text-slate-400">Actual P&amp;L &amp; Resid</div>
+                <div id="sc-attr-kpi-pnl" class="text-sm font-bold sc-mono-num text-white mt-0.5">$0</div>
+                <div id="sc-attr-kpi-pnl-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+              </div>
+            </div>
+
+            <div class="overflow-x-auto max-h-44 overflow-y-auto">
+              <table class="w-full text-left border-collapse text-[11px] sc-mono-num">
+                <thead id="sc-attr-thead"></thead>
+                <tbody id="sc-attr-tbody" class="divide-y divide-slate-800/60"></tbody>
               </table>
             </div>
           </div>
@@ -2791,7 +2838,7 @@
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + PROB DIST + DASHBOARD SCRIPT -->
   <script src="/static/var_clock.js?v=1.0"></script>
   <script src="/static/trade_book.js?v=1.1"></script>
-  <script src="/static/spread_calc.js?v=2.14"></script>
+  <script src="/static/spread_calc.js?v=2.17"></script>
   <script src="/static/prob_dist.js?v=1.16"></script>
   <script src="/static/eq_ribbon.js?v=1.7"></script>
   <script src="/static/report_export.js?v=1.2"></script>
