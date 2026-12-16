@@ -2297,7 +2297,11 @@
         <div id="sc-trk-history-box" class="hidden bg-[#0b0f19] border border-slate-800 rounded-lg p-2.5 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">P&amp;L Timeline &amp; Recorded Check-Ins</span>
+              <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-300">P&amp;L Timeline &amp; History</span>
+              <div class="inline-flex items-center gap-0.5 bg-[#131a2a] p-0.5 rounded-md border border-slate-800" role="group" aria-label="History Panel Tab">
+                <button id="sc-btn-hist-tab-checkins" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 cursor-pointer transition">Check-Ins</button>
+                <button id="sc-btn-hist-tab-accuracy" type="button" class="px-2 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-white border border-transparent cursor-pointer transition" title="Zero-hindsight backtest comparing Actual IBKR P&amp;L &amp; IV against Calculator forecasts">Model Accuracy</button>
+              </div>
               <span id="sc-trk-replay-badge" class="text-[10px] sc-mono-num px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400 border border-slate-700/70">Click row to inspect evolution</span>
               <div class="inline-flex items-center gap-1">
                 <button id="sc-btn-trk-hist-prev" type="button" class="px-1.5 py-0.5 rounded text-[10px] sc-mono-num bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed" title="Step to older check-in (Down arrow)">&larr; Older</button>
@@ -2307,7 +2311,8 @@
             </div>
             <div id="sc-trk-sparkline" class="flex items-center"></div>
           </div>
-          <div class="overflow-x-auto max-h-44 overflow-y-auto">
+
+          <div id="sc-trk-hist-checkins-pane" class="overflow-x-auto max-h-44 overflow-y-auto">
             <table class="w-full text-left border-collapse text-[11px] sc-mono-num">
               <thead>
                 <tr class="text-slate-400 border-b border-slate-800">
@@ -2323,6 +2328,80 @@
               </thead>
               <tbody id="sc-trk-history-tbody" class="divide-y divide-slate-800/60"></tbody>
             </table>
+          </div>
+
+          <div id="sc-trk-hist-accuracy-pane" class="hidden space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="inline-flex items-center gap-0.5 bg-[#131a2a] p-0.5 rounded-md border border-slate-800" role="group" aria-label="Backtest Scope">
+                  <button id="sc-btn-acc-scope-trade" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 cursor-pointer transition">This Trade</button>
+                  <button id="sc-btn-acc-scope-all" type="button" class="px-2 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-white border border-transparent cursor-pointer transition">All Trades</button>
+                </div>
+                <div class="inline-flex items-center gap-0.5 bg-[#131a2a] p-0.5 rounded-md border border-slate-800" role="group" aria-label="Forecast Horizon">
+                  <button id="sc-btn-acc-mode-entry" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 cursor-pointer transition" title="Project forward from first live IBKR mark without hindsight">From Entry</button>
+                  <button id="sc-btn-acc-mode-step" type="button" class="px-2 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-white border border-transparent cursor-pointer transition" title="Evaluate each check-in to check-in transition">Step-by-Step</button>
+                </div>
+              </div>
+              <div id="sc-acc-chart-legend" class="flex flex-wrap items-center gap-3 text-[10px] sc-mono-num">
+                <span class="flex items-center gap-1 text-slate-100"><span class="w-2.5 h-0.5 bg-slate-100 inline-block"></span> Actual IBKR</span>
+                <span class="flex items-center gap-1 text-cyan-300"><span class="w-2.5 h-0.5 bg-cyan-400 inline-block"></span> Active Model</span>
+                <span class="flex items-center gap-1 text-amber-300/90"><span class="w-2.5 h-0.5 border-t-2 border-dashed border-amber-400 inline-block"></span> Const Var-T</span>
+                <span class="flex items-center gap-1 text-slate-400"><span class="w-2.5 h-0.5 border-t border-dotted border-slate-400 inline-block"></span> Legacy Cal+&beta;</span>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+              <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
+                <div class="text-[9px] uppercase tracking-wider text-slate-400">Active Model MAE</div>
+                <div id="sc-acc-kpi-active" class="text-sm font-bold sc-mono-num text-cyan-300 mt-0.5">$0</div>
+                <div id="sc-acc-kpi-active-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+              </div>
+              <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
+                <div class="text-[9px] uppercase tracking-wider text-slate-400">Const-IV Baseline MAE</div>
+                <div id="sc-acc-kpi-const" class="text-sm font-bold sc-mono-num text-amber-300 mt-0.5">$0</div>
+                <div id="sc-acc-kpi-const-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">&beta;=0 sticky-strike</div>
+              </div>
+              <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
+                <div class="text-[9px] uppercase tracking-wider text-slate-400">Leg IV MAE (Var-T)</div>
+                <div id="sc-acc-kpi-iv" class="text-sm font-bold sc-mono-num text-slate-100 mt-0.5">A -- &middot; B --</div>
+                <div id="sc-acc-kpi-iv-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+              </div>
+              <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
+                <div class="text-[9px] uppercase tracking-wider text-slate-400">Realized vs Model &beta;</div>
+                <div id="sc-acc-kpi-beta" class="text-sm font-bold sc-mono-num text-teal-300 mt-0.5">A -- &middot; B --</div>
+                <div id="sc-acc-kpi-beta-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+              </div>
+            </div>
+
+            <div id="sc-acc-chart-wrap" class="space-y-1">
+              <div id="sc-acc-chart-container" class="relative w-full h-[185px] bg-[#131a2a]/60 border border-slate-800/80 rounded-lg">
+                <canvas id="sc-acc-canvas" class="block w-full h-full cursor-crosshair rounded-lg"></canvas>
+                <div id="sc-acc-tooltip" class="hidden pointer-events-none absolute top-2 left-2 bg-[#0b0f19]/95 backdrop-blur border border-slate-700/90 rounded-lg py-1.5 px-2 leading-tight shadow-xl text-[10px] sc-mono-num min-w-[205px] z-30">
+                  <div class="flex justify-between gap-3 border-b border-slate-800 pb-1 mb-1">
+                    <span id="sc-acc-tt-time" class="text-slate-300 font-semibold">--</span>
+                    <span id="sc-acc-tt-spot" class="text-cyan-300">--</span>
+                  </div>
+                  <div class="space-y-0.5">
+                    <div class="flex justify-between gap-3"><span class="text-slate-200">Actual IBKR:</span><span id="sc-acc-tt-act" class="font-bold text-white">$0</span></div>
+                    <div class="flex justify-between gap-3"><span class="text-cyan-300">Active Pred:</span><span id="sc-acc-tt-pred" class="text-cyan-200">$0</span></div>
+                    <div class="flex justify-between gap-3"><span class="text-slate-400">Error (Pred-Act):</span><span id="sc-acc-tt-err" class="text-slate-200">$0</span></div>
+                    <div class="flex justify-between gap-3"><span class="text-amber-300/90">Const Var-T:</span><span id="sc-acc-tt-const" class="text-amber-200">$0</span></div>
+                    <div class="flex justify-between gap-3"><span class="text-slate-400">Legacy Cal+&beta;:</span><span id="sc-acc-tt-legacy" class="text-slate-300">$0</span></div>
+                    <div class="border-t border-slate-800/80 pt-0.5 mt-0.5 space-y-0.5">
+                      <div class="flex justify-between gap-3"><span class="text-sky-300">A IV (Act/Pred):</span><span id="sc-acc-tt-iva" class="text-slate-200">--</span></div>
+                      <div class="flex justify-between gap-3"><span class="text-amber-300">B IV (Act/Pred):</span><span id="sc-acc-tt-ivb" class="text-slate-200">--</span></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="overflow-x-auto max-h-44 overflow-y-auto">
+              <table class="w-full text-left border-collapse text-[11px] sc-mono-num">
+                <thead id="sc-acc-thead"></thead>
+                <tbody id="sc-acc-tbody" class="divide-y divide-slate-800/60"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -2636,6 +2715,7 @@
                 <span class="flex items-center gap-1.5 text-cyan-300"><span class="w-3 h-0.5 bg-cyan-400 rounded-full inline-block"></span> Scenario Eval</span>
                 <span class="flex items-center gap-1.5 text-amber-300/90"><span class="w-3 h-0.5 border-t-2 border-dashed border-amber-400 inline-block"></span> <span id="sc-legend-const-iv">Const. Var-T IV</span></span>
                 <span class="flex items-center gap-1.5 text-slate-400"><span class="w-3 h-0.5 border-t border-dashed border-slate-500 inline-block"></span> T+0 Now</span>
+                <button id="sc-btn-toggle-trail" type="button" class="hidden px-1.5 py-0.5 rounded text-[10px] sc-mono-num font-semibold border transition cursor-pointer" title="Overlay actual recorded IBKR check-in (Spot, P&amp;L) trajectory on the payoff chart">Trail</button>
               </div>
             </div>
 
@@ -2705,7 +2785,7 @@
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + PROB DIST + DASHBOARD SCRIPT -->
   <script src="/static/var_clock.js?v=1.0"></script>
   <script src="/static/trade_book.js?v=1.1"></script>
-  <script src="/static/spread_calc.js?v=2.9"></script>
+  <script src="/static/spread_calc.js?v=2.12"></script>
   <script src="/static/prob_dist.js?v=1.16"></script>
   <script src="/static/eq_ribbon.js?v=1.7"></script>
   <script src="/static/report_export.js?v=1.2"></script>
