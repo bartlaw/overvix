@@ -2341,6 +2341,8 @@
                   <button id="sc-btn-acc-mode-entry" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 cursor-pointer transition" title="Project forward from first live IBKR mark without hindsight">From Entry</button>
                   <button id="sc-btn-acc-mode-step" type="button" class="px-2 py-0.5 rounded text-[10px] font-medium text-slate-400 hover:text-white border border-transparent cursor-pointer transition" title="Evaluate each check-in to check-in transition">Step-by-Step</button>
                 </div>
+                <button id="sc-btn-acc-fit-beta" type="button" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-teal-500/15 hover:bg-teal-500/25 text-teal-300 border border-teal-500/40 cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed" title="Find 30D Spot-Vol Beta (0.0–3.0) minimizing Gross Leg-$ MAE for the active scope and horizon">Fit &beta; to History</button>
+                <span id="sc-acc-fit-status" class="hidden text-[10px] sc-mono-num text-teal-300/90"></span>
               </div>
               <div id="sc-acc-chart-legend" class="flex flex-wrap items-center gap-3 text-[10px] sc-mono-num">
                 <span class="flex items-center gap-1 text-slate-100"><span class="w-2.5 h-0.5 bg-slate-100 inline-block"></span> Actual IBKR</span>
@@ -2355,21 +2357,25 @@
                 <div class="text-[9px] uppercase tracking-wider text-slate-400">Active Model MAE</div>
                 <div id="sc-acc-kpi-active" class="text-sm font-bold sc-mono-num text-cyan-300 mt-0.5">$0</div>
                 <div id="sc-acc-kpi-active-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+                <div id="sc-acc-kpi-active-sub2" class="text-[10px] sc-mono-num text-slate-500 truncate">--</div>
               </div>
               <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
-                <div class="text-[9px] uppercase tracking-wider text-slate-400">Const-IV Baseline MAE</div>
+                <div class="text-[9px] uppercase tracking-wider text-slate-400">Const-IV Baseline (&beta;=0)</div>
                 <div id="sc-acc-kpi-const" class="text-sm font-bold sc-mono-num text-amber-300 mt-0.5">$0</div>
                 <div id="sc-acc-kpi-const-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">&beta;=0 sticky-strike</div>
+                <div id="sc-acc-kpi-const-sub2" class="text-[10px] sc-mono-num text-slate-500 truncate">--</div>
               </div>
               <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
-                <div class="text-[9px] uppercase tracking-wider text-slate-400">Leg IV MAE (Var-T)</div>
+                <div class="text-[9px] uppercase tracking-wider text-slate-400">Leg IV MAE (Same Var-T)</div>
                 <div id="sc-acc-kpi-iv" class="text-sm font-bold sc-mono-num text-slate-100 mt-0.5">A -- &middot; B --</div>
                 <div id="sc-acc-kpi-iv-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+                <div id="sc-acc-kpi-iv-sub2" class="text-[10px] sc-mono-num text-slate-500 truncate">--</div>
               </div>
               <div class="bg-[#131a2a]/80 border border-slate-800 rounded-lg p-2">
                 <div class="text-[9px] uppercase tracking-wider text-slate-400">Realized vs Model &beta;</div>
                 <div id="sc-acc-kpi-beta" class="text-sm font-bold sc-mono-num text-teal-300 mt-0.5">A -- &middot; B --</div>
                 <div id="sc-acc-kpi-beta-sub" class="text-[10px] sc-mono-num text-slate-400 truncate">--</div>
+                <div id="sc-acc-kpi-beta-sub2" class="text-[10px] sc-mono-num text-slate-500 truncate">Var-T &Delta;IV per -1% SPX (|&Delta;S|&ge;0.15%)</div>
               </div>
             </div>
 
@@ -2785,7 +2791,7 @@
   <!-- GLOBAL TRADE BOOK + SCENARIO CALCULATOR + PROB DIST + DASHBOARD SCRIPT -->
   <script src="/static/var_clock.js?v=1.0"></script>
   <script src="/static/trade_book.js?v=1.1"></script>
-  <script src="/static/spread_calc.js?v=2.12"></script>
+  <script src="/static/spread_calc.js?v=2.14"></script>
   <script src="/static/prob_dist.js?v=1.16"></script>
   <script src="/static/eq_ribbon.js?v=1.7"></script>
   <script src="/static/report_export.js?v=1.2"></script>

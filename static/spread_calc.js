@@ -97,6 +97,7 @@
     histTab: 'checkins', // 'checkins' | 'accuracy'
     accScope: 'trade',   // 'trade' | 'all'
     accMode: 'entry',    // 'entry' | 'step'
+    accFitStatus: '',
     showPayoffTrail: true,
     savedExpByKey: {},
   };
@@ -3193,6 +3194,9 @@
     const predIvActiveVar = (useVar || !vc || ck <= 1e-8)
       ? predActiveDispIv
       : vc.calIvToVarIv(predActiveDispIv, tCalK, tVarK);
+    const predIvLegacyVar = (vc && ck > 1e-8 && tVarK > 1e-8)
+      ? vc.calIvToVarIv(ivLegacyCal, tCalK, tVarK)
+      : ivLegacyCal;
 
     return {
       dPxActive: pkActive - p0Active,
@@ -3200,12 +3204,13 @@
       dPxLegacy: pkLegacy - p0Legacy,
       predIvActiveVar,
       predIvLegacyCal: ivLegacyCal,
+      predIvLegacyVar,
       iv0Var,
       betaFixedLocal: useBeta ? betaFixedLocal : 0.0,
     };
   }
 
-  function _evaluateTradeForecastAccuracy(trade, mode = 'entry') {
+  function _evaluateTradeForecastAccuracy(trade, mode = 'entry', opts = null) {
     const vc = _vc();
     const snaps = _getCleanIbkrSnaps(trade);
     if (!trade || snaps.length < 2) {
@@ -3216,8 +3221,9 @@
     const legs = Array.isArray(trade.legs) ? trade.legs : [];
     const sortedSmiles = _collectNormalizedSurfaceSmiles();
     const useVar = _isVarClock();
-    const useBeta = sc.spotVolBetaEnabled && sc.spotVolBeta > 0.01;
-    const beta30 = sc.spotVolBeta;
+    const hasOverride = Boolean(opts && typeof opts.betaOverride === 'number' && isFinite(opts.betaOverride));
+    const beta30 = hasOverride ? Math.max(0.0, Number(opts.betaOverride)) : sc.spotVolBeta;
+    const useBeta = hasOverride ? beta30 > 0.01 : (sc.spotVolBetaEnabled && beta30 > 0.01);
 
     const legIvVarAt = (leg, ivCal, etMs) => {
       if (!vc || !leg.iso_date || etMs === null) return ivCal;
@@ -3229,6 +3235,10 @@
 
     const points = [];
     const sFirst = snaps[0];
+    const costBasisUsd = Math.max(
+      100 * qty,
+      Math.abs(entryDebitPts > 0 ? entryDebitPts : Number(sFirst.spread_val_pts || 0)) * MULTIPLIER * qty
+    );
     if (mode === 'entry') {
       const s0Legs = {};
       sFirst.legs.forEach((sl) => { if (sl && sl.id) s0Legs[sl.id] = sl; });
@@ -3252,10 +3262,20 @@
         errActive: 0,
         errConst: 0,
         errLegacy: 0,
+        grossActive: 0,
+        grossConst: 0,
+        grossLegacy: 0,
+        errRoiActive: 0,
+        errRoiConst: 0,
+        errRoiLegacy: 0,
         actFrontIvVar: fIv0Var,
         predFrontIvVar: fIv0Var,
+        predFrontIvConst: fIv0Var,
+        predFrontIvLegVar: fIv0Var,
         actBackIvVar: bIv0Var,
         predBackIvVar: bIv0Var,
+        predBackIvConst: bIv0Var,
+        predBackIvLegVar: bIv0Var,
         actFrontIvCal: fLeg0 && s0Legs[fLeg0.id] ? Number(s0Legs[fLeg0.id].iv) : null,
         predFrontIvLegacy: fLeg0 && s0Legs[fLeg0.id] ? Number(s0Legs[fLeg0.id].iv) : null,
         actBackIvCal: (bLeg0 && bLeg0 !== fLeg0 && s0Legs[bLeg0.id]) ? Number(s0Legs[bLeg0.id].iv) : null,
@@ -3271,9 +3291,18 @@
     let sumErrActive = 0;
     let sumAbsConst = 0;
     let sumAbsLegacy = 0;
+    let sumGrossActive = 0;
+    let sumGrossConst = 0;
+    let sumGrossLegacy = 0;
+    let cntGross = 0;
+    let sumRoiActive = 0;
+    let sumRoiConst = 0;
+    let sumRoiLegacy = 0;
     let sumAbsFrontIv = 0;
+    let sumAbsFrontIvConst = 0;
     let cntFrontIv = 0;
     let sumAbsBackIv = 0;
+    let sumAbsBackIvConst = 0;
     let cntBackIv = 0;
     let sumAbsFrontIvLeg = 0;
     let sumAbsBackIvLeg = 0;
@@ -3304,8 +3333,12 @@
       let dSpreadActive = 0;
       let dSpreadConst = 0;
       let dSpreadLegacy = 0;
-      let fActVarSum = 0; let fPredVarSum = 0; let fActCalSum = 0; let fPredLegSum = 0; let fW = 0; let fBetaSum = 0; let fDvAct = 0;
-      let bActVarSum = 0; let bPredVarSum = 0; let bActCalSum = 0; let bPredLegSum = 0; let bW = 0; let bBetaSum = 0; let bDvAct = 0;
+      let grossLegActive = 0;
+      let grossLegConst = 0;
+      let grossLegLegacy = 0;
+      let hasGrossLegs = false;
+      let fActVarSum = 0; let fPredVarSum = 0; let fPredConstSum = 0; let fActCalSum = 0; let fPredLegSum = 0; let fPredLegVarSum = 0; let fW = 0; let fBetaSum = 0; let fDvAct = 0;
+      let bActVarSum = 0; let bPredVarSum = 0; let bPredConstSum = 0; let bActCalSum = 0; let bPredLegSum = 0; let bPredLegVarSum = 0; let bW = 0; let bBetaSum = 0; let bDvAct = 0;
 
       for (let i = 0; i < legs.length; i++) {
         const leg = legs[i];
@@ -3324,22 +3357,35 @@
         dSpreadConst += mult * res.dPxConst;
         dSpreadLegacy += mult * res.dPxLegacy;
 
+        if (typeof l0.mid === 'number' && isFinite(l0.mid) && typeof lk.mid === 'number' && isFinite(lk.mid)) {
+          const dPxActLeg = Number(lk.mid) - Number(l0.mid);
+          const legMult = ratio * MULTIPLIER * qty;
+          grossLegActive += Math.abs(res.dPxActive - dPxActLeg) * legMult;
+          grossLegConst += Math.abs(res.dPxConst - dPxActLeg) * legMult;
+          grossLegLegacy += Math.abs(res.dPxLegacy - dPxActLeg) * legMult;
+          hasGrossLegs = true;
+        }
+
         const actCalK = Number(lk.iv);
         const actVarK = legIvVarAt(leg, actCalK, tKEtMs);
         const isBack = leg.bucket === 'back';
         if (!isBack) {
           fActVarSum += actVarK * ratio;
           fPredVarSum += res.predIvActiveVar * ratio;
+          fPredConstSum += res.iv0Var * ratio;
           fActCalSum += actCalK * ratio;
           fPredLegSum += res.predIvLegacyCal * ratio;
+          fPredLegVarSum += res.predIvLegacyVar * ratio;
           fBetaSum += res.betaFixedLocal * ratio;
           fDvAct += (actVarK - res.iv0Var) * ratio;
           fW += ratio;
         } else {
           bActVarSum += actVarK * ratio;
           bPredVarSum += res.predIvActiveVar * ratio;
+          bPredConstSum += res.iv0Var * ratio;
           bActCalSum += actCalK * ratio;
           bPredLegSum += res.predIvLegacyCal * ratio;
+          bPredLegVarSum += res.predIvLegacyVar * ratio;
           bBetaSum += res.betaFixedLocal * ratio;
           bDvAct += (actVarK - res.iv0Var) * ratio;
           bW += ratio;
@@ -3357,19 +3403,35 @@
       const errActive = predActive - actPnl;
       const errConst = predConst - actPnl;
       const errLegacy = predLegacy - actPnl;
+      const errRoiActive = (Math.abs(errActive) / costBasisUsd) * 100.0;
+      const errRoiConst = (Math.abs(errConst) / costBasisUsd) * 100.0;
+      const errRoiLegacy = (Math.abs(errLegacy) / costBasisUsd) * 100.0;
       sumAbsActive += Math.abs(errActive);
       sumErrActive += errActive;
       sumAbsConst += Math.abs(errConst);
       sumAbsLegacy += Math.abs(errLegacy);
+      sumRoiActive += errRoiActive;
+      sumRoiConst += errRoiConst;
+      sumRoiLegacy += errRoiLegacy;
+      if (hasGrossLegs) {
+        sumGrossActive += grossLegActive;
+        sumGrossConst += grossLegConst;
+        sumGrossLegacy += grossLegLegacy;
+        cntGross += 1;
+      }
 
       const actFrontIvVar = fW > 0 ? fActVarSum / fW : null;
       const predFrontIvVar = fW > 0 ? fPredVarSum / fW : null;
+      const predFrontIvConst = fW > 0 ? fPredConstSum / fW : null;
       const actBackIvVar = bW > 0 ? bActVarSum / bW : null;
       const predBackIvVar = bW > 0 ? bPredVarSum / bW : null;
+      const predBackIvConst = bW > 0 ? bPredConstSum / bW : null;
       const actFrontIvCal = fW > 0 ? fActCalSum / fW : null;
       const predFrontIvLegacy = fW > 0 ? fPredLegSum / fW : null;
+      const predFrontIvLegVar = fW > 0 ? fPredLegVarSum / fW : null;
       const actBackIvCal = bW > 0 ? bActCalSum / bW : null;
       const predBackIvLegacy = bW > 0 ? bPredLegSum / bW : null;
+      const predBackIvLegVar = bW > 0 ? bPredLegVarSum / bW : null;
       const dFrontIvAct = fW > 0 ? fDvAct / fW : null;
       const dBackIvAct = bW > 0 ? bDvAct / bW : null;
       const modelBetaA = fW > 0 ? fBetaSum / fW : null;
@@ -3377,12 +3439,14 @@
 
       if (actFrontIvVar !== null && predFrontIvVar !== null) {
         sumAbsFrontIv += Math.abs(predFrontIvVar - actFrontIvVar);
-        sumAbsFrontIvLeg += Math.abs(predFrontIvLegacy - actFrontIvCal);
+        if (predFrontIvConst !== null) sumAbsFrontIvConst += Math.abs(predFrontIvConst - actFrontIvVar);
+        if (predFrontIvLegVar !== null) sumAbsFrontIvLeg += Math.abs(predFrontIvLegVar - actFrontIvVar);
         cntFrontIv += 1;
       }
       if (actBackIvVar !== null && predBackIvVar !== null) {
         sumAbsBackIv += Math.abs(predBackIvVar - actBackIvVar);
-        sumAbsBackIvLeg += Math.abs(predBackIvLegacy - actBackIvCal);
+        if (predBackIvConst !== null) sumAbsBackIvConst += Math.abs(predBackIvConst - actBackIvVar);
+        if (predBackIvLegVar !== null) sumAbsBackIvLeg += Math.abs(predBackIvLegVar - actBackIvVar);
         cntBackIv += 1;
       }
       if (modelBetaA !== null) { sumModBetaA += modelBetaA; cntModBetaA += 1; }
@@ -3412,10 +3476,20 @@
         errActive,
         errConst,
         errLegacy,
+        grossActive: hasGrossLegs ? grossLegActive : null,
+        grossConst: hasGrossLegs ? grossLegConst : null,
+        grossLegacy: hasGrossLegs ? grossLegLegacy : null,
+        errRoiActive,
+        errRoiConst,
+        errRoiLegacy,
         actFrontIvVar,
         predFrontIvVar,
+        predFrontIvConst,
+        predFrontIvLegVar,
         actBackIvVar,
         predBackIvVar,
+        predBackIvConst,
+        predBackIvLegVar,
         actFrontIvCal,
         predFrontIvLegacy,
         actBackIvCal,
@@ -3443,8 +3517,16 @@
       biasActive: sumErrActive / n,
       maeConst: sumAbsConst / n,
       maeLegacy: sumAbsLegacy / n,
+      maeGrossActive: cntGross > 0 ? sumGrossActive / cntGross : null,
+      maeGrossConst: cntGross > 0 ? sumGrossConst / cntGross : null,
+      maeGrossLegacy: cntGross > 0 ? sumGrossLegacy / cntGross : null,
+      maeRoiActive: sumRoiActive / n,
+      maeRoiConst: sumRoiConst / n,
+      maeRoiLegacy: sumRoiLegacy / n,
       maeFrontIv: cntFrontIv > 0 ? sumAbsFrontIv / cntFrontIv : null,
       maeBackIv: cntBackIv > 0 ? sumAbsBackIv / cntBackIv : null,
+      maeFrontIvConst: cntFrontIv > 0 ? sumAbsFrontIvConst / cntFrontIv : null,
+      maeBackIvConst: cntBackIv > 0 ? sumAbsBackIvConst / cntBackIv : null,
       maeFrontIvLegacy: cntFrontIv > 0 ? sumAbsFrontIvLeg / cntFrontIv : null,
       maeBackIvLegacy: cntBackIv > 0 ? sumAbsBackIvLeg / cntBackIv : null,
       realBetaA: xxBetaA >= 0.05 ? xyBetaA / xxBetaA : null,
@@ -3455,7 +3537,7 @@
     };
   }
 
-  function _evaluatePortfolioAccuracy(mode = 'entry') {
+  function _evaluatePortfolioAccuracy(mode = 'entry', opts = null) {
     const trades = _tb() ? (_tb().getTrades() || []) : [];
     const rows = [];
     let totCount = 0;
@@ -3463,9 +3545,18 @@
     let sumErrActive = 0;
     let sumAbsConst = 0;
     let sumAbsLegacy = 0;
+    let sumGrossActive = 0;
+    let sumGrossConst = 0;
+    let sumGrossLegacy = 0;
+    let cntGross = 0;
+    let sumRoiActive = 0;
+    let sumRoiConst = 0;
+    let sumRoiLegacy = 0;
     let sumAbsFrontIv = 0;
+    let sumAbsFrontIvConst = 0;
     let cntFrontIv = 0;
     let sumAbsBackIv = 0;
+    let sumAbsBackIvConst = 0;
     let cntBackIv = 0;
     let sumAbsFrontIvLeg = 0;
     let sumAbsBackIvLeg = 0;
@@ -3475,7 +3566,7 @@
     let sumModB = 0; let cntModB = 0;
 
     trades.forEach((t) => {
-      const res = _evaluateTradeForecastAccuracy(t, mode);
+      const res = _evaluateTradeForecastAccuracy(t, mode, opts);
       if (!res.valid) return;
       rows.push({
         id: t.id,
@@ -3490,14 +3581,25 @@
         sumErrActive += p.errActive;
         sumAbsConst += Math.abs(p.errConst);
         sumAbsLegacy += Math.abs(p.errLegacy);
+        sumRoiActive += p.errRoiActive || 0;
+        sumRoiConst += p.errRoiConst || 0;
+        sumRoiLegacy += p.errRoiLegacy || 0;
+        if (p.grossActive !== null && isFinite(p.grossActive)) {
+          sumGrossActive += p.grossActive;
+          sumGrossConst += p.grossConst;
+          sumGrossLegacy += p.grossLegacy;
+          cntGross += 1;
+        }
         if (p.actFrontIvVar !== null && p.predFrontIvVar !== null) {
           sumAbsFrontIv += Math.abs(p.predFrontIvVar - p.actFrontIvVar);
-          sumAbsFrontIvLeg += Math.abs(p.predFrontIvLegacy - p.actFrontIvCal);
+          if (p.predFrontIvConst !== null) sumAbsFrontIvConst += Math.abs(p.predFrontIvConst - p.actFrontIvVar);
+          if (p.predFrontIvLegVar !== null) sumAbsFrontIvLeg += Math.abs(p.predFrontIvLegVar - p.actFrontIvVar);
           cntFrontIv += 1;
         }
         if (p.actBackIvVar !== null && p.predBackIvVar !== null) {
           sumAbsBackIv += Math.abs(p.predBackIvVar - p.actBackIvVar);
-          sumAbsBackIvLeg += Math.abs(p.predBackIvLegacy - p.actBackIvCal);
+          if (p.predBackIvConst !== null) sumAbsBackIvConst += Math.abs(p.predBackIvConst - p.actBackIvVar);
+          if (p.predBackIvLegVar !== null) sumAbsBackIvLeg += Math.abs(p.predBackIvLegVar - p.actBackIvVar);
           cntBackIv += 1;
         }
         if (p.modelBetaA !== null) { sumModA += p.modelBetaA; cntModA += 1; }
@@ -3518,8 +3620,16 @@
       biasActive: totCount > 0 ? sumErrActive / totCount : 0,
       maeConst: totCount > 0 ? sumAbsConst / totCount : 0,
       maeLegacy: totCount > 0 ? sumAbsLegacy / totCount : 0,
+      maeGrossActive: cntGross > 0 ? sumGrossActive / cntGross : null,
+      maeGrossConst: cntGross > 0 ? sumGrossConst / cntGross : null,
+      maeGrossLegacy: cntGross > 0 ? sumGrossLegacy / cntGross : null,
+      maeRoiActive: totCount > 0 ? sumRoiActive / totCount : 0,
+      maeRoiConst: totCount > 0 ? sumRoiConst / totCount : 0,
+      maeRoiLegacy: totCount > 0 ? sumRoiLegacy / totCount : 0,
       maeFrontIv: cntFrontIv > 0 ? sumAbsFrontIv / cntFrontIv : null,
       maeBackIv: cntBackIv > 0 ? sumAbsBackIv / cntBackIv : null,
+      maeFrontIvConst: cntFrontIv > 0 ? sumAbsFrontIvConst / cntFrontIv : null,
+      maeBackIvConst: cntBackIv > 0 ? sumAbsBackIvConst / cntBackIv : null,
       maeFrontIvLegacy: cntFrontIv > 0 ? sumAbsFrontIvLeg / cntFrontIv : null,
       maeBackIvLegacy: cntBackIv > 0 ? sumAbsBackIvLeg / cntBackIv : null,
       realBetaA: xxA >= 0.05 ? xyA / xxA : null,
@@ -3527,6 +3637,47 @@
       avgModelBetaA: cntModA > 0 ? sumModA / cntModA : null,
       avgModelBetaB: cntModB > 0 ? sumModB / cntModB : null,
     };
+  }
+
+  function _fitBetaToHistory() {
+    const evalAt = (b) => (sc.accScope === 'all'
+      ? _evaluatePortfolioAccuracy(sc.accMode, { betaOverride: b })
+      : _evaluateTradeForecastAccuracy(sc.activeTrade, sc.accMode, { betaOverride: b }));
+
+    const probe = evalAt(0.0);
+    if (!probe || !probe.valid) return;
+
+    let bestBeta = 0.0;
+    let bestRes = probe;
+    let bestObjVal = (probe.maeGrossActive !== null && isFinite(probe.maeGrossActive))
+      ? probe.maeGrossActive
+      : probe.maeActive;
+    let bestObjLabel = (probe.maeGrossActive !== null && isFinite(probe.maeGrossActive)) ? 'Gross' : 'Net';
+
+    for (let i = 1; i <= 30; i++) {
+      const b = +(i * 0.1).toFixed(1);
+      const res = evalAt(b);
+      if (!res || !res.valid) continue;
+      const hasGross = res.maeGrossActive !== null && isFinite(res.maeGrossActive);
+      const objVal = hasGross ? res.maeGrossActive : res.maeActive;
+      const objLabel = hasGross ? 'Gross' : 'Net';
+      if (objVal < bestObjVal - 1e-6 || (Math.abs(objVal - bestObjVal) <= 1e-6 && res.maeActive < bestRes.maeActive - 1e-6)) {
+        bestBeta = b;
+        bestRes = res;
+        bestObjVal = objVal;
+        bestObjLabel = objLabel;
+      }
+    }
+
+    sc.spotVolBetaEnabled = true;
+    sc.spotVolBeta = bestBeta;
+    const betaWrap = document.getElementById('sc-beta-wrap');
+    if (betaWrap) betaWrap.style.opacity = '1';
+    sc.accFitStatus = bestObjLabel === 'Net'
+      ? `Fitted β = ${bestBeta.toFixed(1)}v (Net ${fmtDollar(bestRes.maeActive, false)})`
+      : `Fitted β = ${bestBeta.toFixed(1)}v (${bestObjLabel} ${fmtDollar(bestObjVal, false)} · Net ${fmtDollar(bestRes.maeActive, false)})`;
+    syncInputsFromState();
+    recalculateAll();
   }
 
   function _resizeAccuracyCanvas() {
@@ -3694,7 +3845,7 @@
     _setText('sc-acc-tt-spot', `${p.spot.toFixed(1)} (${p.spotMovePct >= 0 ? '+' : ''}${p.spotMovePct.toFixed(2)}%)`);
     _setText('sc-acc-tt-act', fmtDollar(p.actPnl));
     _setText('sc-acc-tt-pred', fmtDollar(p.predActive));
-    _setText('sc-acc-tt-err', fmtDollar(p.errActive));
+    _setText('sc-acc-tt-err', `${fmtDollar(p.errActive)}${p.grossActive !== null ? ` (Gross ${fmtDollar(p.grossActive, false)})` : ''}`);
     _setText('sc-acc-tt-const', fmtDollar(p.predConst));
     _setText('sc-acc-tt-legacy', fmtDollar(p.predLegacy));
     _setText('sc-acc-tt-iva', (p.actFrontIvVar !== null && p.predFrontIvVar !== null) ? `${p.actFrontIvVar.toFixed(1)}% / ${p.predFrontIvVar.toFixed(1)}%` : '--');
@@ -3769,15 +3920,28 @@
     document.getElementById('sc-acc-chart-wrap')?.classList.toggle('hidden', isAll);
     document.getElementById('sc-acc-chart-legend')?.classList.toggle('hidden', isAll);
 
+    const fitBtn = document.getElementById('sc-btn-acc-fit-beta');
+    if (fitBtn) fitBtn.disabled = !stats || !stats.valid;
+    const fitStatusEl = document.getElementById('sc-acc-fit-status');
+    if (fitStatusEl) {
+      const hasFit = Boolean(stats && stats.valid && sc.accFitStatus);
+      fitStatusEl.textContent = hasFit ? sc.accFitStatus : '';
+      fitStatusEl.classList.toggle('hidden', !hasFit);
+    }
+
     if (!stats || !stats.valid) {
       _setText('sc-acc-kpi-active', '--');
       _setText('sc-acc-kpi-active-sub', 'Need >=2 IBKR check-ins');
+      _setText('sc-acc-kpi-active-sub2', '--');
       _setText('sc-acc-kpi-const', '--');
       _setText('sc-acc-kpi-const-sub', 'β=0 sticky-strike');
+      _setText('sc-acc-kpi-const-sub2', '--');
       _setText('sc-acc-kpi-iv', 'A -- · B --');
       _setText('sc-acc-kpi-iv-sub', '--');
+      _setText('sc-acc-kpi-iv-sub2', '--');
       _setText('sc-acc-kpi-beta', 'A -- · B --');
       _setText('sc-acc-kpi-beta-sub', '--');
+      _setText('sc-acc-kpi-beta-sub2', 'Var-T ΔIV per -1% SPX (|ΔS|≥0.15%)');
       accChartData = null;
       _renderAccuracyChart();
       const thead = document.getElementById('sc-acc-thead');
@@ -3789,23 +3953,35 @@
 
     const legPct = stats.maeLegacy > 1 ? ((stats.maeActive - stats.maeLegacy) / stats.maeLegacy) * 100 : 0;
     const vsLegTxt = stats.maeLegacy > 1 ? ` (${legPct >= 0 ? '+' : ''}${legPct.toFixed(0)}% vs Legacy ${fmtDollar(stats.maeLegacy, false)})` : '';
-    _setText('sc-acc-kpi-active', fmtDollar(stats.maeActive, false));
-    _setText('sc-acc-kpi-active-sub', `Bias ${fmtDollar(stats.biasActive)} · ${stats.count} pts${vsLegTxt}`);
+    const kpiActEl = document.getElementById('sc-acc-kpi-active');
+    if (kpiActEl) {
+      kpiActEl.innerHTML = `${_escHtml(fmtDollar(stats.maeActive, false))} <span class="text-[11px] font-normal text-slate-400">(${stats.maeRoiActive.toFixed(1)}% ROI)</span>`;
+    }
+    _setText('sc-acc-kpi-active-sub', `Gross Legs: ${stats.maeGrossActive !== null ? fmtDollar(stats.maeGrossActive, false) : '--'} · Bias ${fmtDollar(stats.biasActive)}`);
+    _setText('sc-acc-kpi-active-sub2', `${stats.count} pts${vsLegTxt}`);
 
     const constWin = stats.maeConst < stats.maeActive ? 'Sticky-strike tighter' : 'Beta adds value';
-    _setText('sc-acc-kpi-const', fmtDollar(stats.maeConst, false));
-    _setText('sc-acc-kpi-const-sub', `${constWin} (Legacy ${fmtDollar(stats.maeLegacy, false)})`);
+    const kpiConEl = document.getElementById('sc-acc-kpi-const');
+    if (kpiConEl) {
+      kpiConEl.innerHTML = `${_escHtml(fmtDollar(stats.maeConst, false))} <span class="text-[11px] font-normal text-slate-400">(${stats.maeRoiConst.toFixed(1)}% ROI)</span>`;
+    }
+    _setText('sc-acc-kpi-const-sub', `Gross Legs: ${stats.maeGrossConst !== null ? fmtDollar(stats.maeGrossConst, false) : '--'} · ${constWin}`);
+    _setText('sc-acc-kpi-const-sub2', `Legacy: Net ${fmtDollar(stats.maeLegacy, false)} · Gross ${stats.maeGrossLegacy !== null ? fmtDollar(stats.maeGrossLegacy, false) : '--'}`);
 
     const ivA = stats.maeFrontIv !== null ? `${stats.maeFrontIv.toFixed(2)}v` : '--';
     const ivB = stats.maeBackIv !== null ? `${stats.maeBackIv.toFixed(2)}v` : '--';
+    const ivAConst = stats.maeFrontIvConst !== null ? `${stats.maeFrontIvConst.toFixed(2)}v` : '--';
+    const ivBConst = stats.maeBackIvConst !== null ? `${stats.maeBackIvConst.toFixed(2)}v` : '--';
     const ivALeg = stats.maeFrontIvLegacy !== null ? `${stats.maeFrontIvLegacy.toFixed(2)}v` : '--';
     const ivBLeg = stats.maeBackIvLegacy !== null ? `${stats.maeBackIvLegacy.toFixed(2)}v` : '--';
     _setText('sc-acc-kpi-iv', `A ${ivA} · B ${ivB}`);
-    _setText('sc-acc-kpi-iv-sub', `Legacy Cal: A ${ivALeg} · B ${ivBLeg}`);
+    _setText('sc-acc-kpi-iv-sub', `Const Var-T: A ${ivAConst} · B ${ivBConst}`);
+    _setText('sc-acc-kpi-iv-sub2', `Legacy (eqVar): A ${ivALeg} · B ${ivBLeg}`);
 
     const fmtB = (v) => (v !== null && isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}v` : '--');
     _setText('sc-acc-kpi-beta', `A ${fmtB(stats.realBetaA)} · B ${fmtB(stats.realBetaB)}`);
     _setText('sc-acc-kpi-beta-sub', `Model Fixed-K: A ${fmtB(stats.avgModelBetaA)} · B ${fmtB(stats.avgModelBetaB)}`);
+    _setText('sc-acc-kpi-beta-sub2', 'Var-T ΔIV per -1% SPX (|ΔS|≥0.15%)');
 
     const thead = document.getElementById('sc-acc-thead');
     const tbody = document.getElementById('sc-acc-tbody');
@@ -3817,9 +3993,10 @@
           <th class="py-1 px-2">Trade</th>
           <th class="py-1 px-2">Pts</th>
           <th class="py-1 px-2">Spot Span</th>
-          <th class="py-1 px-2">Active MAE</th>
-          <th class="py-1 px-2">Const-IV MAE</th>
-          <th class="py-1 px-2">Legacy MAE</th>
+          <th class="py-1 px-2">Active Net (ROI)</th>
+          <th class="py-1 px-2">Gross Leg</th>
+          <th class="py-1 px-2">Const-IV Net (ROI)</th>
+          <th class="py-1 px-2">Legacy Net</th>
           <th class="py-1 px-2">Realized &beta; (A / B)</th>
         </tr>`;
       }
@@ -3830,12 +4007,16 @@
             ? 'bg-cyan-500/10 ring-1 ring-inset ring-cyan-500/40 cursor-pointer hover:bg-cyan-500/15 transition-colors'
             : 'cursor-pointer hover:bg-slate-800/70 transition-colors';
           const beatLeg = r.maeActive <= r.maeLegacy;
+          const grossStr = r.maeGrossActive !== null ? fmtDollar(r.maeGrossActive, false) : '--';
+          const grossTitle = `Const Gross ${r.maeGrossConst !== null ? fmtDollar(r.maeGrossConst, false) : '--'} · Legacy Gross ${r.maeGrossLegacy !== null ? fmtDollar(r.maeGrossLegacy, false) : '--'}`;
+          const maskedErr = r.maeGrossActive !== null && r.maeGrossActive > r.maeActive * 2.5;
           return `<tr data-acc-trade-id="${_escHtml(r.id)}" class="${rowCls}" title="Click to open this trade in calculator">
             <td class="py-1 px-2 text-slate-200 truncate max-w-[200px]">${_escHtml(r.name)}</td>
             <td class="py-1 px-2 text-slate-400">${r.count}</td>
             <td class="py-1 px-2 text-slate-300">${r.spotSpanPct.toFixed(2)}%</td>
-            <td class="py-1 px-2 font-semibold ${beatLeg ? 'text-cyan-300' : 'text-amber-300'}">${fmtDollar(r.maeActive, false)}</td>
-            <td class="py-1 px-2 text-amber-200">${fmtDollar(r.maeConst, false)}</td>
+            <td class="py-1 px-2 font-semibold ${beatLeg ? 'text-cyan-300' : 'text-amber-300'}">${fmtDollar(r.maeActive, false)} <span class="text-[10px] font-normal text-slate-400">(${r.maeRoiActive.toFixed(1)}%)</span></td>
+            <td class="py-1 px-2 ${maskedErr ? 'text-amber-300' : 'text-slate-300'}" title="${_escHtml(grossTitle)}">${_escHtml(grossStr)}</td>
+            <td class="py-1 px-2 text-amber-200">${fmtDollar(r.maeConst, false)} <span class="text-[10px] font-normal text-slate-400">(${r.maeRoiConst.toFixed(1)}%)</span></td>
             <td class="py-1 px-2 text-slate-400">${fmtDollar(r.maeLegacy, false)}</td>
             <td class="py-1 px-2 text-teal-300">${fmtB(r.realBetaA)} / ${fmtB(r.realBetaB)}</td>
           </tr>`;
@@ -3854,6 +4035,7 @@
         <th class="py-1 px-2">Actual P&amp;L</th>
         <th class="py-1 px-2">Pred P&amp;L</th>
         <th class="py-1 px-2">Error</th>
+        <th class="py-1 px-2">Gross Leg</th>
         <th class="py-1 px-2">Const-IV</th>
         <th class="py-1 px-2">A IV (Act/Pred)</th>
         <th class="py-1 px-2">B IV (Act/Pred)</th>
@@ -3869,6 +4051,8 @@
         const actCol = p.actPnl >= 0 ? 'text-emerald-300' : 'text-rose-300';
         const errAbs = Math.abs(p.errActive);
         const errCol = errAbs <= 150 ? 'text-emerald-300' : (errAbs <= 350 ? 'text-amber-300' : 'text-rose-300');
+        const grossStr = p.grossActive !== null ? fmtDollar(p.grossActive, false) : '--';
+        const maskedErr = p.grossActive !== null && p.grossActive > errAbs * 2.5;
         const ivAStr = (p.actFrontIvVar !== null && p.predFrontIvVar !== null) ? `${p.actFrontIvVar.toFixed(1)}/${p.predFrontIvVar.toFixed(1)}` : '--';
         const ivBStr = (p.actBackIvVar !== null && p.predBackIvVar !== null) ? `${p.actBackIvVar.toFixed(1)}/${p.predBackIvVar.toFixed(1)}` : '--';
         return `<tr data-snap-idx="${p.origIdx}" class="${rowCls}" title="Click to inspect check-in in Replay">
@@ -3877,6 +4061,7 @@
           <td class="py-1 px-2 font-semibold ${actCol}">${fmtDollar(p.actPnl)}</td>
           <td class="py-1 px-2 text-cyan-300">${fmtDollar(p.predActive)}</td>
           <td class="py-1 px-2 font-semibold ${errCol}">${fmtDollar(p.errActive)}</td>
+          <td class="py-1 px-2 ${maskedErr ? 'text-amber-300' : 'text-slate-300'}">${_escHtml(grossStr)}</td>
           <td class="py-1 px-2 text-amber-200">${fmtDollar(p.predConst)}</td>
           <td class="py-1 px-2 text-sky-300">${_escHtml(ivAStr)}</td>
           <td class="py-1 px-2 text-amber-300">${_escHtml(ivBStr)}</td>
@@ -4226,6 +4411,7 @@
     sc.activeHistorySnapIdx = null;
     sc.liveSpotBeforeReplay = null;
     accHoverIdx = null;
+    sc.accFitStatus = '';
     sc.activePreset = '';
 
     const legs = trade.legs || [];
@@ -5906,12 +6092,14 @@
     });
     document.getElementById('sc-toggle-beta')?.addEventListener('change', (e) => {
       sc.spotVolBetaEnabled = e.target.checked;
+      sc.accFitStatus = '';
       const wrap = document.getElementById('sc-beta-wrap');
       if (wrap) wrap.style.opacity = sc.spotVolBetaEnabled ? '1' : '0.4';
       recalculateAll();
     });
     document.getElementById('sc-slider-beta')?.addEventListener('input', (e) => {
       sc.spotVolBeta = parseFloat(e.target.value);
+      sc.accFitStatus = '';
       recalculateAll();
     });
 
@@ -5998,24 +6186,29 @@
     });
     document.getElementById('sc-btn-acc-scope-trade')?.addEventListener('click', () => {
       sc.accScope = 'trade';
+      sc.accFitStatus = '';
       _renderAccuracyPanel();
       _scrollActiveHistoryRowIntoView(sc.activeHistorySnapIdx);
     });
     document.getElementById('sc-btn-acc-scope-all')?.addEventListener('click', () => {
       sc.accScope = 'all';
+      sc.accFitStatus = '';
       _renderAccuracyPanel();
       _scrollActiveHistoryRowIntoView(sc.activeHistorySnapIdx);
     });
     document.getElementById('sc-btn-acc-mode-entry')?.addEventListener('click', () => {
       sc.accMode = 'entry';
+      sc.accFitStatus = '';
       _renderAccuracyPanel();
       _scrollActiveHistoryRowIntoView(sc.activeHistorySnapIdx);
     });
     document.getElementById('sc-btn-acc-mode-step')?.addEventListener('click', () => {
       sc.accMode = 'step';
+      sc.accFitStatus = '';
       _renderAccuracyPanel();
       _scrollActiveHistoryRowIntoView(sc.activeHistorySnapIdx);
     });
+    document.getElementById('sc-btn-acc-fit-beta')?.addEventListener('click', _fitBetaToHistory);
     document.getElementById('sc-acc-tbody')?.addEventListener('click', (e) => {
       const tradeTr = e.target && typeof e.target.closest === 'function' ? e.target.closest('tr[data-acc-trade-id]') : null;
       if (tradeTr) {
