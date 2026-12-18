@@ -8654,11 +8654,13 @@ function updateSwingDivUI(data) {
   const volLbl = sd.vol_label || (isNdx ? 'VXN' : 'VIX');
   const act = sd.active;
   const phase = (act && act.phase) || sd.phase || 'INTRADAY_WATCH';
-  const shortPhase = phase === 'CLOSE_CONFIRMED' ? 'CLOSE' : (phase === 'CLOSE_WINDOW' ? 'CLOSE WIN' : 'WATCH');
+  const shortPhase = phase === 'CLOSE_CONFIRMED' ? 'CLOSE'
+    : (phase === 'CLOSE_SETTLING' ? 'SETTLING'
+    : (phase === 'CLOSE_WINDOW' ? 'CLOSE WIN' : 'WATCH'));
 
   if (act) {
     const isBull = (act.direction === 'BULLISH_LONG');
-    const pulseCls = (phase === 'CLOSE_WINDOW') ? ' animate-pulse' : '';
+    const pulseCls = (phase === 'CLOSE_WINDOW' || phase === 'CLOSE_SETTLING') ? ' animate-pulse' : '';
     btn.className = isBull
       ? `flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-bold bg-emerald-950/90 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/80 shadow-sm transition cursor-pointer${pulseCls}`
       : `flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-bold bg-rose-950/90 hover:bg-rose-900 text-rose-300 border border-rose-500/80 shadow-sm transition cursor-pointer${pulseCls}`;

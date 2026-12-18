@@ -10,7 +10,8 @@ Detects multi-session sentiment vs. price non-confirmations on a close-only basi
 Signals carry a Close-Confirmation lifecycle:
   - INTRADAY_WATCH: Active intraday (< 15:00 ET or GTH), awaiting closing auction.
   - CLOSE_WINDOW:   Still holding during 15:00-16:00 ET final hour ("into the close").
-  - CLOSE_CONFIRMED: Locked in at >= 16:00 ET official close or historical replay.
+  - CLOSE_SETTLING: 16:00-16:15 ET curb / awaiting official vol settlement.
+  - CLOSE_CONFIRMED: Locked in after >= 16:15 ET official settlement or historical replay.
 
 Strictly causal (zero look-ahead) and shared across live WS, bootstrap, and replay.
 """
@@ -368,9 +369,12 @@ def _determine_phase(
     is_rth_active: bool,
     is_gth_active: bool,
     is_historical: bool,
+    is_settling: bool = False,
 ) -> str:
     if is_historical:
         return "CLOSE_CONFIRMED"
+    if is_settling:
+        return "CLOSE_SETTLING"
     if now_et_hhmm:
         if now_et_hhmm >= "16:00" and not is_gth_active and not is_rth_active:
             return "CLOSE_CONFIRMED"
@@ -395,10 +399,14 @@ def _format_active_setup(
     ref_s = setup["ref_spot"]
     v_ex = setup["vol_excess_pts"]
     s_mar = setup["spot_margin_pct"]
-    phase_lbl = (
-        "Close Confirmed" if phase == "CLOSE_CONFIRMED"
-        else ("Close Window (15:00-16:00 ET)" if phase == "CLOSE_WINDOW" else "Intraday Watch (Pre-Close)")
-    )
+    if phase == "CLOSE_CONFIRMED":
+        phase_lbl = "Close Confirmed"
+    elif phase == "CLOSE_SETTLING":
+        phase_lbl = "Settling (Awaiting 16:15 ET Close)"
+    elif phase == "CLOSE_WINDOW":
+        phase_lbl = "Close Window (15:00-16:00 ET)"
+    else:
+        phase_lbl = "Intraday Watch (Pre-Close)"
 
     if is_bull:
         headline = f"BULLISH DIVERGENCE ({phase_lbl})"
@@ -425,6 +433,7 @@ def _format_active_setup(
         **setup,
         "phase": phase,
         "is_close_confirmed": phase == "CLOSE_CONFIRMED",
+        "is_close_settling": phase == "CLOSE_SETTLING",
         "is_close_window": phase == "CLOSE_WINDOW",
         "headline": headline,
         "description": description,
@@ -442,6 +451,7 @@ def evaluate_live_swing_divergence(
     is_rth_active: bool = False,
     is_gth_active: bool = False,
     is_historical: bool = False,
+    is_settling: bool = False,
     spot_col: str = "spx",
     vol_col: str = "vix",
     asset_label: str = "SPX",
@@ -454,7 +464,13 @@ def evaluate_live_swing_divergence(
     prior daily closes (< session_date) and return active setup + Watch Radar levels.
     """
     cfg = normalize_swing_config(**kwargs)
-    phase = _determine_phase(now_et_hhmm, is_rth_active, is_gth_active, is_historical)
+    phase = _determine_phase(
+        now_et_hhmm,
+        is_rth_active,
+        is_gth_active,
+        is_historical,
+        is_settling=is_settling,
+    )
 
     empty_resp: Dict[str, Any] = {
         "active": None,

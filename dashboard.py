@@ -3495,6 +3495,34 @@ def classify_market_window(now_et: datetime) -> Dict[str, Any]:
     }
 
 
+def _is_swing_close_settling(
+    now_et: datetime,
+    is_live_rth: bool,
+    session_date: Optional[str],
+) -> bool:
+    """True after 16:00 ET until official VIX/VXN settlement sync (>= 16:16 ET)."""
+    if now_et.weekday() >= 5 or is_live_rth:
+        return False
+    today_et = now_et.strftime('%Y-%m-%d')
+    if (session_date or today_et) != today_et:
+        return False
+    t = now_et.time()
+    if t < dtime(16, 0):
+        return False
+    return (t < dtime(16, 16)) or (t < dtime(17, 15) and state.last_eod_basis_sync_date != today_et)
+
+
+def _get_swing_settled_max_date(now_et: datetime) -> Optional[str]:
+    """Exclude today's unsettled daily bar from Swing Radar history until >= 16:16 ET sync."""
+    if now_et.weekday() >= 5:
+        return None
+    today_et = now_et.strftime('%Y-%m-%d')
+    t = now_et.time()
+    if (t < dtime(16, 16)) or (t < dtime(17, 15) and state.last_eod_basis_sync_date != today_et):
+        return (now_et.date() - timedelta(days=1)).isoformat()
+    return None
+
+
 def filter_cboe_vix_gth(series_vix: pd.Series) -> pd.Series:
     """Keep strictly active CBOE VIX printing minutes (03:15-09:15 and 09:30-16:15 ET)."""
     if series_vix is None or series_vix.empty:
@@ -6766,6 +6794,8 @@ def compute_live_payload() -> Dict[str, Any]:
 
     swing_cfg = state.get_swing_config()
     now_hhmm = curr_time_str[:5]
+    spx_swing_sess_date = state.active_session_date or today_et
+    is_swing_settling = _is_swing_close_settling(now_et, is_live_rth, spx_swing_sess_date)
     spx_swing_ctx = {
         "overvix_resid": round(residual_pts, 2),
         "fair_vix_gap": fair_vix_rth.get("gap_pts"),
@@ -6777,10 +6807,11 @@ def compute_live_payload() -> Dict[str, Any]:
         state.df_daily,
         live_spot=spx_curr,
         live_vol=vix_curr,
-        session_date=state.active_session_date or today_et,
+        session_date=spx_swing_sess_date,
         now_et_hhmm=now_hhmm,
         is_rth_active=is_live_rth,
         is_gth_active=False,
+        is_settling=is_swing_settling,
         spot_col="spx",
         vol_col="vix",
         asset_label="SPX",
@@ -6803,6 +6834,7 @@ def compute_live_payload() -> Dict[str, Any]:
         now_et_hhmm=now_hhmm,
         is_rth_active=is_live_rth,
         is_gth_active=bool(gth_is_active),
+        is_settling=_is_swing_close_settling(now_et, is_live_rth, gth_sess_date or today_et),
         spot_col="spx",
         vol_col="vix",
         asset_label="SPX",
@@ -6819,10 +6851,11 @@ def compute_live_payload() -> Dict[str, Any]:
         state.df_daily,
         live_spot=ndx_curr,
         live_vol=vxn_curr,
-        session_date=state.active_session_date or today_et,
+        session_date=spx_swing_sess_date,
         now_et_hhmm=now_hhmm,
         is_rth_active=is_live_rth,
         is_gth_active=False,
+        is_settling=is_swing_settling,
         spot_col="ndx",
         vol_col="vxn",
         asset_label="NDX",
@@ -7611,6 +7644,7 @@ async def get_bootstrap():
     # Resolve session-aligned Fair VIX model packs for RTH, NDX, and live Pre-Market GTH
     now_et_boot = datetime.now(ET_TZ)
     today_et_boot = now_et_boot.strftime('%Y-%m-%d')
+    sd_settled_max_date = _get_swing_settled_max_date(now_et_boot)
     use_next_rth_boot = bool(
         live.get("session_status") == "REGULAR_RTH"
         and state.active_session_date
@@ -7711,7 +7745,7 @@ async def get_bootstrap():
         "swing_divergence": {
             **(live["ndx"].get("swing_divergence") or {}),
             "historical": get_cached_historical_divergences(
-                state.df_daily, spot_col="ndx", vol_col="vxn", **state.get_swing_config()
+                state.df_daily, spot_col="ndx", vol_col="vxn", max_date=sd_settled_max_date, **state.get_swing_config()
             ),
         },
     }
@@ -7856,7 +7890,7 @@ async def get_bootstrap():
         "swing_divergence": {
             **(live.get("swing_divergence") or {}),
             "historical": get_cached_historical_divergences(
-                state.df_daily, spot_col="spx", vol_col="vix", **state.get_swing_config()
+                state.df_daily, spot_col="spx", vol_col="vix", max_date=sd_settled_max_date, **state.get_swing_config()
             ),
         },
         "skew_eod_fallback": get_latest_skew_history_record(),
